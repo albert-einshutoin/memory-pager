@@ -1,0 +1,28 @@
+[package]
+name = "memory-pager"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Retrieval and bounded LLM context assembly over QZT evidence containers"
+publish = false
+
+[dependencies]
+# Pinned to an exact commit of the public qzt repository (v0.1 technical
+# preview, main after #353). Bump deliberately; see docs/DESIGN.md.
+qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "169e21ae77070f8f0f3b382137794e1ee826cb76" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"

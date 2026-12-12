@@ -1,0 +1,19 @@
+//! Memory Pager: retrieval, ranking and bounded LLM context assembly over
+//! original evidence stored losslessly in QZT containers.
+//!
+//! Dependency direction: Memory Pager uses QZT; QZT does not depend on Memory
+//! Pager. QZT owns original bytes, partial restore and verification. Memory
+//! Pager owns ingest orchestration, segmentation, indexing, ranking, evidence
+//! refs and context assembly. See `docs/DESIGN.md`.
+
+pub mod context;
+pub mod error;
+pub mod evidence;
+pub mod lexical;
+pub mod segment;
+pub mod store;
+
+pub use context::{Context, ContextOptions, Snippet, assemble};
+pub use error::{Error, Result};
+pub use evidence::EvidenceRef;
+pub use store::{Hit, Store};
