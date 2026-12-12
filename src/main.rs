@@ -90,11 +90,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 print!("{}", context.render());
                 eprintln!(
                     "# {} snippets, {}/{} chars, all verified via qzt; skipped {} over budget, {} duplicate",
-                    context.snippets.len(),
-                    context.used_chars,
-                    context.budget_chars,
-                    context.skipped_over_budget,
-                    context.skipped_duplicate,
+                    context.snippets().len(),
+                    context.used_chars(),
+                    context.budget_chars(),
+                    context.skipped_over_budget(),
+                    context.skipped_duplicate(),
                 );
             }
         }

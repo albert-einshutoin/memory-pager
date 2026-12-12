@@ -43,9 +43,9 @@ fn budget_is_never_exceeded() {
         for budget in (0..=1500).step_by(7) {
             let context = context(&store, query, budget);
             let rendered = context.render().chars().count();
-            assert_eq!(rendered, context.used_chars, "{query} @ {budget}");
+            assert_eq!(rendered, context.used_chars(), "{query} @ {budget}");
             assert!(rendered <= budget, "{query}: {rendered} > {budget}");
-            non_empty += usize::from(!context.snippets.is_empty());
+            non_empty += usize::from(!context.snippets().is_empty());
         }
     }
     assert!(
@@ -61,12 +61,12 @@ fn every_snippet_round_trips_byte_exactly_through_qzt() {
     let reader = qzt::QztReader::open(container).unwrap();
     let mut checked = 0;
     for query in QUERIES {
-        for snippet in context(&store, query, 4000).snippets {
-            let evidence = &snippet.evidence;
+        for snippet in context(&store, query, 4000).snippets() {
+            let evidence = snippet.evidence();
             let restored = reader
                 .read_range_verified(evidence.offset, evidence.length, &evidence.checksum())
                 .unwrap();
-            assert_eq!(snippet.text.as_bytes(), restored.as_slice());
+            assert_eq!(snippet.text().as_bytes(), restored.as_slice());
 
             let doc = store
                 .index()
@@ -96,23 +96,23 @@ fn char_budget_counts_chars_not_bytes() {
     const QUERY: &str = "ディスク 容量";
     let (_dir, store) = ingest();
     let full = context(&store, QUERY, 4000);
-    let snippet = &full.snippets[0];
-    assert_eq!(snippet.evidence.doc_id, "notes/memo.ja.txt");
+    let snippet = &full.snippets()[0];
+    assert_eq!(snippet.evidence().doc_id, "notes/memo.ja.txt");
     let cost = snippet.render(1).chars().count();
     assert!(
         snippet.render(1).len() > cost,
         "multibyte text costs chars, not bytes"
     );
     assert_eq!(
-        context(&store, QUERY, cost).snippets[0].evidence,
-        snippet.evidence
+        context(&store, QUERY, cost).snippets()[0].evidence(),
+        snippet.evidence()
     );
     let short = context(&store, QUERY, cost - 1);
     assert!(
         short
-            .snippets
+            .snippets()
             .iter()
-            .all(|s| s.evidence != snippet.evidence)
+            .all(|s| s.evidence() != snippet.evidence())
     );
 }
 
@@ -121,12 +121,12 @@ fn duplicate_content_is_included_once() {
     let (_dir, store) = ingest();
     let context = context(&store, "evidence archive checksum", 4000);
     let hits = context
-        .snippets
+        .snippets()
         .iter()
-        .filter(|s| s.text.starts_with("Never delete the evidence archive"))
+        .filter(|s| s.text().starts_with("Never delete the evidence archive"))
         .count();
     assert_eq!(hits, 1);
-    assert!(context.skipped_duplicate >= 1);
+    assert!(context.skipped_duplicate() >= 1);
 }
 
 fn some_ref(store: &Store) -> EvidenceRef {
@@ -236,16 +236,52 @@ fn non_utf8_input_is_rejected() {
 }
 
 #[test]
-fn reingest_is_deterministic_and_skips_its_own_store() {
+fn ingest_is_deterministic_and_skips_its_own_store() {
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("input");
     fs::create_dir(&input).unwrap();
     fs::write(input.join("a.txt"), "alpha beta\n\ngamma\n").unwrap();
-    let store_dir = input.join(".memory-pager");
-    let first = Store::ingest(&input, &store_dir).unwrap();
-    let second = Store::ingest(&input, &store_dir).unwrap();
-    assert_eq!(first.index().documents.len(), 1);
+    let first = Store::ingest(&input, &dir.path().join("first")).unwrap();
+    let second = Store::ingest(&input, &dir.path().join("second")).unwrap();
     assert_eq!(first.index().evidence, second.index().evidence);
+
+    let inside = Store::ingest(&input, &input.join(".memory-pager")).unwrap();
+    assert_eq!(inside.index().documents.len(), 1);
+    assert_eq!(inside.index().evidence, first.index().evidence);
+}
+
+#[test]
+fn ingest_refuses_to_overwrite_an_existing_store() {
+    let (dir, _store) = ingest();
+    let store_dir = dir.path().join("store");
+    let before = fs::read(store_dir.join(QZT_FILE)).unwrap();
+    let index_before = fs::read(store_dir.join(INDEX_FILE)).unwrap();
+
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("new.txt"), "different evidence\n").unwrap();
+    assert!(matches!(
+        Store::ingest(&other, &store_dir),
+        Err(Error::StoreNotEmpty { .. })
+    ));
+    assert_eq!(fs::read(store_dir.join(QZT_FILE)).unwrap(), before);
+    assert_eq!(fs::read(store_dir.join(INDEX_FILE)).unwrap(), index_before);
+    assert!(Store::open(&store_dir).is_ok());
+}
+
+#[test]
+fn index_from_a_different_indexer_is_refused() {
+    let (dir, _store) = ingest();
+    let store_dir = dir.path().join("store");
+    let index_path = store_dir.join(INDEX_FILE);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    index["indexer"]["model_version"] = "k1=2.0,b=0.75".into();
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    assert!(matches!(
+        Store::open(&store_dir),
+        Err(Error::IndexerMismatch { .. })
+    ));
 }
 
 #[test]
@@ -273,6 +309,10 @@ fn cli_demonstrates_ingest_query_context() {
     let text = String::from_utf8(context.stdout).unwrap();
     assert!(text.starts_with("--- [1] "));
     assert!(text.chars().count() <= 400);
+
+    let reingest = run(&["ingest", corpus().join("ops").to_str().unwrap()]);
+    assert!(!reingest.status.success());
+    assert!(String::from_utf8_lossy(&reingest.stderr).contains("not empty"));
 
     let qzt_path = store.join(QZT_FILE);
     let mut bytes = fs::read(&qzt_path).unwrap();

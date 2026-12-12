@@ -72,6 +72,16 @@ impl IndexerInfo {
     }
 }
 
+impl IndexerInfo {
+    /// One-line identity, e.g. `lexical/bm25@k1=1.2,b=0.75 tok=... seg=...`.
+    pub fn describe(&self) -> String {
+        format!(
+            "{}/{}@{} tok={} seg={}",
+            self.kind, self.model, self.model_version, self.tokenizer, self.segmenter
+        )
+    }
+}
+
 /// One ingested document, mirroring its QZT Document Index entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentRecord {
@@ -116,8 +126,20 @@ impl Store {
     /// Ingests every regular file under `input` (recursively, path order) as
     /// one UTF-8 document, packs them into `<store>/evidence.qzt`, writes
     /// `<store>/index.json`, then reopens the store with identity checks.
+    ///
+    /// `store_dir` must not exist or must be empty: a written container is
+    /// immutable, so ingest never replaces an existing store.
     pub fn ingest(input: &Path, store_dir: &Path) -> Result<Self> {
         fs::create_dir_all(store_dir).map_err(io_at(store_dir))?;
+        let has_entries = fs::read_dir(store_dir)
+            .map_err(io_at(store_dir))?
+            .next()
+            .is_some();
+        if has_entries {
+            return Err(Error::StoreNotEmpty {
+                path: store_dir.to_owned(),
+            });
+        }
         let store_canonical = fs::canonicalize(store_dir).map_err(io_at(store_dir))?;
         let sources = collect_documents(input, &store_canonical)?;
         let mut packed = Vec::new();
@@ -185,7 +207,8 @@ impl Store {
     }
 
     /// Opens a store, refusing it unless the index format is supported, the
-    /// `.qzt` file hash matches the index, and the container id agrees.
+    /// indexer matches this build exactly, the `.qzt` file hash matches the
+    /// index, and the container id agrees.
     pub fn open(store_dir: &Path) -> Result<Self> {
         let index_path = store_dir.join(INDEX_FILE);
         let index: Index =
@@ -195,6 +218,13 @@ impl Store {
                 "{} v{}",
                 index.format, index.format_version
             )));
+        }
+        let expected = IndexerInfo::lexical();
+        if index.indexer != expected {
+            return Err(Error::IndexerMismatch {
+                expected: expected.describe(),
+                actual: index.indexer.describe(),
+            });
         }
         let qzt_path = store_dir.join(&index.evidence.file);
         let bytes = fs::read(&qzt_path).map_err(io_at(&qzt_path))?;

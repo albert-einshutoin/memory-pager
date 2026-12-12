@@ -25,15 +25,31 @@ pub struct ContextOptions {
     pub max_candidates: usize,
 }
 
-/// One verified snippet.
+/// One verified snippet. Only [`assemble`] constructs it, so holding a
+/// `Snippet` means its text came from a verified QZT read.
 #[derive(Debug, Clone, Serialize)]
 pub struct Snippet {
-    pub evidence: EvidenceRef,
-    pub score: f64,
-    pub text: String,
+    evidence: EvidenceRef,
+    score: f64,
+    text: String,
 }
 
 impl Snippet {
+    /// The ref the text was verified against.
+    pub fn evidence(&self) -> &EvidenceRef {
+        &self.evidence
+    }
+
+    /// Retrieval score.
+    pub fn score(&self) -> f64 {
+        self.score
+    }
+
+    /// Exact verified text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Rendered form: a header line naming the ref, then the exact text.
     pub fn render(&self, position: usize) -> String {
         let newline = if self.text.ends_with('\n') { "" } else { "\n" };
@@ -45,20 +61,48 @@ impl Snippet {
     }
 }
 
-/// An assembled context.
+/// An assembled context. Only [`assemble`] constructs it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Context {
-    pub query: String,
-    pub budget_chars: usize,
-    pub used_chars: usize,
-    pub snippets: Vec<Snippet>,
-    /// Candidates dropped because they would exceed the budget.
-    pub skipped_over_budget: usize,
-    /// Candidates dropped as duplicate content or overlapping an included range.
-    pub skipped_duplicate: usize,
+    query: String,
+    budget_chars: usize,
+    used_chars: usize,
+    snippets: Vec<Snippet>,
+    skipped_over_budget: usize,
+    skipped_duplicate: usize,
 }
 
 impl Context {
+    /// The query the context was assembled for.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// The char budget.
+    pub fn budget_chars(&self) -> usize {
+        self.budget_chars
+    }
+
+    /// Chars of [`Self::render`]; never above the budget.
+    pub fn used_chars(&self) -> usize {
+        self.used_chars
+    }
+
+    /// Verified snippets in rank order.
+    pub fn snippets(&self) -> &[Snippet] {
+        &self.snippets
+    }
+
+    /// Candidates dropped because they would exceed the budget.
+    pub fn skipped_over_budget(&self) -> usize {
+        self.skipped_over_budget
+    }
+
+    /// Candidates dropped as duplicate content or overlapping an included range.
+    pub fn skipped_duplicate(&self) -> usize {
+        self.skipped_duplicate
+    }
+
     /// The text handed to a model. Its char count equals `used_chars`.
     pub fn render(&self) -> String {
         self.snippets

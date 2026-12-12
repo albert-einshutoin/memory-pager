@@ -32,6 +32,10 @@ pub enum Error {
     InvalidHex(String),
     /// Verified evidence was not valid UTF-8.
     SnippetNotUtf8 { doc_id: String },
+    /// Ingest target already holds files; containers are never overwritten.
+    StoreNotEmpty { path: PathBuf },
+    /// The index was built by a different indexer than this build runs.
+    IndexerMismatch { expected: String, actual: String },
 }
 
 impl fmt::Display for Error {
@@ -61,6 +65,15 @@ impl fmt::Display for Error {
             Self::SnippetNotUtf8 { doc_id } => {
                 write!(f, "verified evidence in {doc_id:?} is not valid UTF-8")
             }
+            Self::StoreNotEmpty { path } => write!(
+                f,
+                "{} is not empty; refusing to overwrite an existing store (ingest into a new directory)",
+                path.display()
+            ),
+            Self::IndexerMismatch { expected, actual } => write!(
+                f,
+                "index was built by indexer {actual} but this build runs {expected}; re-index required"
+            ),
         }
     }
 }
