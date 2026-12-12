@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn empty_query_or_collection_yields_nothing() {
         let docs = [term_counts("alpha")];
-        assert!(Bm25::new(&docs).rank("  ").is_empty());
-        assert!(Bm25::new(std::iter::empty()).rank("alpha").is_empty());
+        assert_eq!(Bm25::new(&docs).rank("  "), []);
+        assert_eq!(Bm25::new(std::iter::empty()).rank("alpha"), []);
     }
 }
