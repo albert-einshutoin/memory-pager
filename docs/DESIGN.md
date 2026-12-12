@@ -40,7 +40,9 @@ Reasons:
    IPC in the measurement.
 3. Memory Pager parses untrusted files and indexes. Memory safety and
    `unsafe_code = "forbid"` come at no cost.
-4. It ships as one static CLI binary, with no runtime to install.
+4. It ships as one self-contained CLI binary, with no interpreter or runtime
+   to install. (It still links the platform C library dynamically, e.g.
+   libSystem on macOS; fully static builds are not a goal of the skeleton.)
 
 The main argument against Rust: the embedding and ML ecosystem is mostly
 Python. Mitigations:
@@ -91,7 +93,9 @@ Invariants:
 - The index never stores passage text. Snippet text exists only as the return
   value of a qzt verified read.
 - Retrieval work never rewrites a `.qzt` file. Containers are immutable once
-  written. Indexes are derived and disposable.
+  written. Indexes are derived and disposable. `Store::ingest` refuses a
+  non-empty store directory (`StoreNotEmpty`) rather than overwrite
+  `evidence.qzt` or `index.json`; append semantics are open (§4.5, §9).
 - When verification fails, the operation fails closed (see §6).
 
 ## 4. Data model
@@ -133,8 +137,8 @@ Short label form, used in rendered context:
 the whole `.qzt` file, plus `container_id` and `qzt_version`. `Store::open`
 refuses the store if the file hash or container id differs. `container_id`
 alone is not enough: two different packs can share an id when a caller sets
-it. A whole-file hash is exact, but its cost grows with file size. A cheap
-public identity is a qzt proposal (§8).
+it. A whole-file hash is exact, but its cost grows with file size. qzt has no
+cheaper public value that proves whole-container byte identity today (§8).
 
 **Ref verification** (`Verifier::verify`) accepts a ref only if all of these
 hold:
@@ -173,7 +177,9 @@ tokenizer: "unicode-alnum-lower-v1", segmenter: "paragraph-v1/max=480"}`.
 Planned fields for embeddings: model id, a digest of the weights file,
 dimensions, normalisation, pooling, preprocessing version and quantisation. An
 index is usable only if its `indexer` exactly matches the running code's
-indexer.
+indexer. The skeleton enforces this at `Store::open`: any difference in
+kind, model id, model version, tokenizer or segmenter fails closed with
+`IndexerMismatch` ("re-index required").
 
 ### 4.5 Re-index story
 
@@ -189,8 +195,9 @@ The `.qzt` file is the source of truth. An index is a pure function of
 The container is never rewritten. Old refs stay valid because byte ranges and
 checksums do not depend on the indexer. Only the set of passages may change.
 
-Planned: appending evidence writes a **new** container, so a store becomes a
-set of containers keyed by `container_id`. Refs already carry
+Today `ingest` only creates a store; re-ingesting into an existing store is
+refused, never overwritten. Planned: appending evidence writes a **new**
+container, so a store becomes a set of containers keyed by `container_id`. Refs already carry
 `container_id`, so this needs no ref format change.
 
 ## 5. API and CLI surface
@@ -207,6 +214,10 @@ Store::verify(&self, &EvidenceRef) -> Result<Vec<u8>>
 assemble(&Store, query: &str, ContextOptions { budget_chars, max_candidates })
     -> Result<Context>                                    // Context::render()
 ```
+
+`Context` and `Snippet` have private fields with read-only getters, so a
+snippet can only come out of `assemble`, i.e. out of a verified read. Code
+outside the crate cannot build a "verified" snippet with arbitrary text.
 
 ### CLI (skeleton)
 
@@ -330,9 +341,17 @@ request. Plan:
    `#[doc(hidden)] skeleton_details()`, so Memory Pager keeps its own copy in
    `index.json`. With the accessor, refs could be checked against qzt's own
    record and re-indexing would need no Memory Pager metadata.
-2. **Cheap public container identity.** For example a public
-   `footer_checksum()`, which exists as `pub(crate)` for sidecar binding, or a
-   `QztInfo` field. That would replace whole-file hashing at open.
+2. **Container identity at open.** `container_id` is already public
+   (`QztInfo`), and the footer checksum a sidecar binds to is already public
+   on the sidecar side (`SidecarManifest.source_qzt_footer_checksum`). Only a
+   reader-side accessor for that footer checksum is missing (it is
+   `pub(crate)`). Such an accessor would let Memory Pager bind an index to a
+   container the same way a sidecar does. It would **not** replace the
+   whole-file hash: at the pinned rev `footer_checksum` hashes only the footer
+   payload range, so it does not prove the bytes of the whole container. If
+   cheap whole-container byte identity is wanted, that needs a separate
+   proposal (e.g. a whole-container checksum recorded at pack time); until
+   then Memory Pager keeps hashing the whole file at open.
 3. **Batch verified reads.** `read_ranges_verified(&[(offset, len, checksum)])`
    that decodes each chunk once. Context assembly reads many small ranges, and
    a single-chunk cache already exists inside qzt.
