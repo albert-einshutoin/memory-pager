@@ -251,11 +251,14 @@ verification exits non-zero.
   `TokenCounter` (`src/budget.rs`), and the context records which counter
   measured it (`token_counter` in `--json`).
 - **Counters in the skeleton.** Neither needs model files.
-  - `utf8-bytes` (default): one token per UTF-8 byte. For a byte-level BPE
-    tokenizer every token covers at least one input byte, so this never
-    undercounts the text. It is deliberately pessimistic, roughly 3× for
-    Japanese. Special and chat-template tokens sit outside the context and
-    are the caller's frame to budget.
+  - `utf8-bytes` (default): one token per UTF-8 byte. This is an upper bound
+    **only** for byte-level tokenizers whose pre-processing adds no bytes and
+    that add no added/special tokens. It is not a bound in general: GPT-2's
+    `ByteLevel` pre-tokenizer with `add_prefix_space` turns `"\n"` (1 byte)
+    into 2 tokens (`Ġ`, `Ċ`). Common Japanese characters are 3 bytes in UTF-8;
+    that is an encoding fact, not a measured bytes-per-token ratio for any
+    model, and we have measured none. Special and chat-template tokens sit
+    outside the context and are the caller's frame to budget.
   - `chars`: one token per Unicode scalar value. It is **not** an upper bound
     for real tokenizers. It is kept so evaluation can report OneComp-comparable
     "request chars" (§7).
@@ -265,13 +268,21 @@ verification exits non-zero.
   `tokenizer.json` via the `tokenizers` crate, behind a cargo feature) and
   reports its id plus a digest of the file. No network tokenizer or
   token-counting API is called. For models whose tokenizer is not published,
-  `utf8-bytes` stays the safe fallback.
+  `utf8-bytes` is only an approximation, with the limits above.
 - **Invariant.** `counter.count(render()) == used_tokens <= budget_tokens`.
   Assembly picks candidates by per-snippet cost, then re-counts the whole
   render and drops trailing snippets until it fits, so the bound also holds
   for counters that are not additive across snippets (BPE merges at
   boundaries). The e2e test checks this for both counters × 6 queries × 215
   budgets; a unit test covers the re-count path with a non-additive counter.
+- **Any counter, same guarantee.** `TokenCounter` is a public trait, so the
+  bound must not rely on the built-ins. Sums are overflow-checked (an
+  overflowing sum counts as over budget). If even the empty render costs more
+  than the budget (e.g. a counter with a fixed per-call cost and budget 0),
+  assembly returns `BudgetUnsatisfiable` instead of an over-budget context.
+  An `Ok` context therefore never exceeds its budget. Tests:
+  `a_counter_with_fixed_cost_never_yields_a_context_over_budget` and
+  `huge_counts_do_not_overflow_the_budget_sum`.
 - **Selection.** Greedy in rank order. A candidate that does not fit is
   skipped, not truncated. Lower-ranked, smaller candidates may still fill the
   rest of the budget. Planned: truncating an oversized passage to a sub-range
@@ -323,9 +334,12 @@ Memory Pager.
 
 ### 7.2 What Memory Pager adds
 
-Memory Pager produces a final request (the rendered context) under
-`--context-chars`, so it is the qzt-side counterpart of OneComp's compacted
-request. Plan:
+Memory Pager produces a final request (the rendered context) under a budget,
+so it is the qzt-side counterpart of OneComp's compacted request.
+`--context-chars` below is a parameter of the evaluation harness (OneComp's and
+qzt #353's), not a `memory-pager` flag. The product equivalent is
+`memory-pager context … --budget-tokens N --token-counter chars`, which the
+eval binary would call with N = `--context-chars`. Plan:
 
 1. **Same inputs.** Reuse #353's corpus loader, needle sampler and SHA-256
    check. Because they are example code rather than library API, copy them
@@ -401,12 +415,9 @@ request. Plan:
    [`docs/embedding-candidates.md`](embedding-candidates.md). Picking one
    needs a local Japanese retrieval evaluation first (still open, §9.2).
 3. **Budget unit: tokens.** The skeleton now budgets in tokens through a
-   pluggable `TokenCounter`, with `utf8-bytes` as the conservative default and
-   `chars` kept for OneComp-comparable evaluation (§6). A model-tokenizer
-   counter is planned, not built.
-4. **Public/private and license: not decided.** Recorded here only to say
-   that the repo stays private and has no LICENSE file; both remain open in
-   §9.2.
+   pluggable `TokenCounter`, with `utf8-bytes` as the default (an upper bound
+   only under the conditions in §6) and `chars` kept for OneComp-comparable
+   evaluation. A model-tokenizer counter is planned, not built.
 
 ### 9.2 Still open
 
@@ -442,11 +453,10 @@ request. Plan:
 - **言語**: Rust に決定（2026-12-13）。qzt が Rust crate なので、検証経路を qzt 自身のコードのまま in-process で通せる。embedding は trait の後ろに置き、ローカル推論か sidecar で扱う。
 - **データモデル**: evidence ref は `container_id`、`doc_id`、論理 byte の `offset`/`length`、BLAKE3 を持つ。store は `.qzt` のファイル全体の BLAKE3 と container id で index と束縛する。index は派生データで、.qzt を書き換えずに再生成できる。
 - **検証**: `read_range_verified` と `read_document_verified` の両方を通し、範囲が文書内にあって文書の同じ位置と一致する場合だけ採用する。失敗したら context を返さない（fail closed）。
-- **予算**: 単位はトークン（2026-12-13 決定）。トークン数は差し替え可能な `TokenCounter` で数え、既定の `utf8-bytes`（1 byte = 1 token、byte-level BPE を過小評価しない）と、OneComp と比較するための `chars` を同梱する。モデルのトークナイザ（ローカルの tokenizer ファイル）を読む counter は計画のみ。順位順に greedy に詰めたあと全体を数え直し、予算を超えれば末尾から落とすので、レンダリング結果のトークン数は必ず予算以下になる。重複と範囲の重なりは除く。
-- **評価**: OneComp formal-v1 の LogHub 条件と qzt #353 の harness を再利用し、同じ `--context-chars` での最終リクエスト文字数（`--token-counter chars` で測る）、needle の完全一致 recall、checksum 検証付き復元、レイテンシを測る計画。数値はまだ測っていない。
+- **予算**: 単位はトークン（2026-12-13 決定）。トークン数は差し替え可能な `TokenCounter` で数え、既定の `utf8-bytes`（1 byte = 1 token。前処理でバイトを足さず added/special token も足さない byte-level トークナイザに限って上限になる。一般には上限ではなく、例えば GPT-2 の ByteLevel `add_prefix_space` では 1 byte の `"\n"` が 2 token になる。一般的な日本語の文字が UTF-8 で 3 byte というのは符号化の事実で、モデルの実測比ではない）と、OneComp と比較するための `chars` を同梱する。モデルのトークナイザ（ローカルの tokenizer ファイル）を読む counter は計画のみ。順位順に greedy に詰めたあと全体を数え直し、予算を超えれば末尾から落とすので、レンダリング結果のトークン数は必ず予算以下になる。counter は公開 trait なので、加算は overflow 検査付きで行い、空の context ですら予算を超える counter なら `BudgetUnsatisfiable` を返す。よって Ok の context は予算を超えない。重複と範囲の重なりは除く。
+- **評価**: OneComp formal-v1 の LogHub 条件と qzt #353 の harness を再利用し、同じ `--context-chars`（評価 harness 側のパラメータ。製品側で対応するのは `memory-pager context … --budget-tokens N --token-counter chars`）での最終リクエスト文字数（`--token-counter chars` で測る）、needle の完全一致 recall、checksum 検証付き復元、レイテンシを測る計画。数値はまだ測っていない。
 - **決定済み（2026-12-13）**:
   - 言語は Rust。
   - embedding は日本語対応が必須。候補は日本語に強いローカル実行可能なモデルに絞る（hosted API・hosted vector DB は使わない）。最終モデルは未選定で、出典付きの候補一覧は `docs/embedding-candidates.md`。
   - 予算単位はトークン（上記）。
-  - 公開の可否とライセンスは未決定のまま。repo は private、LICENSE なし。
-- **未決事項**: 公開の可否と時期、ライセンス、最終 embedding モデル（日本語検索の自前評価が先）、既定のモデルトークナイザ、失敗時の方針（fail closed か skip-and-report か）、並び順、索引の保存形式、複数 container、QZI 併用、BM25 向けの CJK 分割、qzt の pin 方針。
+- **未決事項**: 公開の可否と時期、ライセンス（現状 repo は private、LICENSE なし）、最終 embedding モデル（日本語検索の自前評価が先）、既定のモデルトークナイザ、失敗時の方針（fail closed か skip-and-report か）、並び順、索引の保存形式、複数 container、QZI 併用、BM25 向けの CJK 分割、qzt の pin 方針。

@@ -28,10 +28,10 @@ harness (DESIGN.md §9.2).
 | `intfloat/multilingual-e5-large` | 560M / 1024 **(unverified)** / 512 **(unverified)** | MIT | 71.65 / 70.98 [1] | Official ONNX in repo; listed in `fastembed-rs` [11] |
 | `intfloat/multilingual-e5-base` | 278M / 768 **(unverified)** / 512 **(unverified)** | MIT | 70.12 / 68.21 [1] | Official ONNX; `fastembed-rs` [11] |
 | `intfloat/multilingual-e5-small` | 118M / 384 **(unverified)** / 512 **(unverified)** | MIT | 69.52 / 67.27 [1] | Official ONNX; `fastembed-rs` [11] |
-| `BAAI/bge-m3` | ~568M **(unverified)** / 1024 / 8192 | MIT | No JMTEB figure found. Card reports MIRACL incl. ja, as an image only [6]. | Official ONNX; `ggml-org/bge-m3-Q8_0-GGUF`; `fastembed-rs` [6][11] |
+| `BAAI/bge-m3` | ~568M **(unverified)** / 1024 / 8192 | MIT | JMTEB not confirmed, and not measured by us. MIRACL-ja Dense 72.8 nDCG@10 (mGTE paper, Table 20) [13]; the card shows MIRACL only as an image [6]. | Official ONNX; `ggml-org/bge-m3-Q8_0-GGUF`; `fastembed-rs` [6][11] |
 | `Qwen/Qwen3-Embedding-0.6B` | 596M / up to 1024 (MRL) / 32k | Apache-2.0 | Retrieval 72.81, avg n/a. The author of the run calls the figure possibly low [9]. | `fastembed-rs` (candle `qwen3` feature) [11]; `onnx-community/Qwen3-Embedding-0.6B-ONNX` |
 | `pkshatech/GLuCoSE-base-ja-v2` | 133M / 768 / 512 | Apache-2.0 | 72.23 / 73.36 [4] | No ONNX in repo; BERT-style export should be easy **(unverified)** |
-| `pfnet/plamo-embedding-1b` | 1.05B / 2048 / 4096 | Apache-2.0 | 76.10 / 79.94 [3] | Needs `trust_remote_code`; no ONNX or GGUF found, so effectively a Python sidecar |
+| `pfnet/plamo-embedding-1b` | 1.05B / 2048 / 4096 | Apache-2.0 | 76.10 / 79.94 [3] | The only official path we confirmed is Python (`trust_remote_code`). Other paths, e.g. an unofficial Core ML conversion [14], are not evaluated. |
 
 ## Notes
 
@@ -41,15 +41,17 @@ harness (DESIGN.md §9.2).
   - ONNX comes from community repos only, so we must pin the revision and check its outputs against the reference model.
 - **multilingual-e5** has the easiest Rust path (official ONNX plus
   `fastembed-rs`), but its Japanese retrieval is clearly below ruri-v3. Use it
-  as the baseline and fallback.
-- **bge-m3** has broad runtime support, but its Japanese retrieval score is
-  unmeasured here. Include it only if our own eval supports it.
+  as the evaluation baseline; it is not a final pick.
+- **bge-m3** has broad runtime support. JMTEB is not confirmed and we have not
+  measured it; the only Japanese figure we cite is MIRACL-ja Dense 72.8
+  nDCG@10 from the mGTE paper [13]. Include it only if our own eval supports it.
 - **Qwen3-Embedding-0.6B** has a permissive license and long context, but its
   only JMTEB figure is provisional [9]. Queries need an instruction prefix.
 - **GLuCoSE-base-ja-v2** is small with a 512-token limit. It is a fallback if
   ruri's runtime path fails.
-- **plamo-embedding-1b** has good scores, but its 1B size and missing
-  ONNX/GGUF make it a sidecar-only option.
+- **plamo-embedding-1b** has good scores and is 1B parameters. The only
+  official path we confirmed is Python (`trust_remote_code`); other paths,
+  e.g. an unofficial Core ML conversion [14], are not evaluated.
 
 ## Not shortlisted
 
@@ -61,9 +63,11 @@ harness (DESIGN.md §9.2).
   search summary of that post **(unverified)**. The qzt plan named
   "EmbeddingGemma 2". We found no primary source for a model by that name
   **(unverified)**, so it would need its own evidence before it is shortlisted.
-- `Alibaba-NLP/gte-multilingual-base`: Apache-2.0, but no Japanese benchmark
-  was found, there is no ONNX in the repo, and the architecture is custom [7].
-  Kept as a low priority only.
+- `Alibaba-NLP/gte-multilingual-base`: Apache-2.0. The mGTE paper reports
+  Japanese retrieval numbers, MLDR-ja 52.1 and MIRACL-ja 65.8 nDCG@10 [13];
+  these are not JMTEB, so they are not comparable with the table above. The
+  card states native support in `transformers>=5.18.0` [7]. We found no ONNX
+  in the repo. Kept as a low priority only.
 
 ## Sources
 
@@ -79,6 +83,8 @@ harness (DESIGN.md §9.2).
 10. https://huggingface.co/jinaai/jina-embeddings-v3
 11. https://github.com/Anush008/fastembed-rs (README, supported models)
 12. https://huggingface.co/onnx-community/ruri-v3-310m-ONNX
+13. https://arxiv.org/html/2407.19669 (mGTE paper; Japanese rows in its MLDR and MIRACL tables, incl. Table 20)
+14. https://huggingface.co/masahiroid/plamo-embedding-1b-coreml (unofficial, not evaluated)
 
 License and file-listing facts were also checked through the Hugging Face model
 API (`https://huggingface.co/api/models/<id>`) for each id above.
