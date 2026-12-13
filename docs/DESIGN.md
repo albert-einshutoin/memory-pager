@@ -1,8 +1,9 @@
 # Memory Pager design
 
 Status: draft, written with the initial skeleton. Everything under "Planned" is
-a proposal, and nothing here locks product direction until the
-[open decisions](#9-open-decisions-for-the-user) are settled.
+a proposal. Decisions the user made on 2026-12-13 are recorded in
+[§9.1](#91-decided-2026-12-13); everything in [§9.2](#92-still-open) is still
+open and locks nothing.
 
 ## 1. Purpose and product split
 
@@ -20,15 +21,16 @@ The split with QZT was decided in qzt. Memory Pager follows it:
 - qzt `tasks/Multimodal_Future_Plan`: Memory Pager owns ingest orchestration,
   embedding generation, model and preprocessing versions, the vector index,
   cross-modal retrieval and ranking, source pointers (hit to original
-  position), and re-indexing. EmbeddingGemma 2 is an evaluation candidate
-  only.
+  position), and re-indexing. That plan names EmbeddingGemma 2 as an
+  evaluation candidate only; Memory Pager's own candidate list is narrowed to
+  models that are good at Japanese (§9.1, `docs/embedding-candidates.md`).
 - qzt `examples/evidence_ref.rs` defines the integration contract:
   `read_range_verified(offset, length, &checksum)` and
   `read_document_verified(doc_id, &checksum)`.
 
 ## 2. Language and stack
 
-**Proposed: Rust (edition 2024, MSRV 1.87, matching qzt).**
+**Decided (2026-12-13): Rust (edition 2024, MSRV 1.87, matching qzt).**
 
 Reasons:
 
@@ -47,7 +49,8 @@ Reasons:
 The main argument against Rust: the embedding and ML ecosystem is mostly
 Python. Mitigations:
 
-- Embeddings sit behind an `Embedder` trait (planned). Local inference can run
+- Embeddings sit behind an `Embedder` trait (planned). Japanese support is a
+  requirement, and inference stays local. It can run
   in-process through ONNX Runtime (`ort`) or `candle`. It can also run in a
   local sidecar process that returns vectors, so the evidence path stays in
   Rust.
@@ -211,8 +214,10 @@ Store::search(&self, query: &str, limit: usize) -> Vec<Hit>
 Store::verifier(&self) -> Verifier                        // caches verified docs
 Verifier::verify(&mut self, &EvidenceRef) -> Result<Vec<u8>>
 Store::verify(&self, &EvidenceRef) -> Result<Vec<u8>>
-assemble(&Store, query: &str, ContextOptions { budget_chars, max_candidates })
-    -> Result<Context>                                    // Context::render()
+assemble(&Store, query: &str, ContextOptions { budget_tokens, max_candidates },
+         &dyn TokenCounter) -> Result<Context>            // Context::render()
+trait TokenCounter { fn id(&self) -> &str; fn count(&self, &str) -> usize }
+Utf8Bytes, Chars                                          // built-in counters
 ```
 
 `Context` and `Snippet` have private fields with read-only getters, so a
@@ -224,7 +229,8 @@ outside the crate cannot build a "verified" snippet with arbitrary text.
 ```text
 memory-pager [--store DIR] ingest <FILE|DIR>
 memory-pager [--store DIR] query "<text>" [--top-k N]
-memory-pager [--store DIR] context "<text>" [--budget-chars N] [--max-candidates N] [--json]
+memory-pager [--store DIR] context "<text>" [--budget-tokens N]
+             [--token-counter utf8-bytes|chars] [--max-candidates N] [--json]
 ```
 
 `context` writes the rendered context to stdout and a one-line summary to
@@ -234,18 +240,38 @@ verification exits non-zero.
 ### Planned
 
 `reindex`, `verify` (re-verify every ref), `add` (new container), an
-`eval onecomp` subcommand or separate binary, `--budget-tokens`, and a
+`eval onecomp` subcommand or separate binary, a model-tokenizer counter
+(`--tokenizer <local tokenizer file>`, see §6), and a
 `Retriever` trait so lexical, vector and QZI-literal channels can be fused.
 
 ## 6. LLM context assembly under a budget
 
-- **Unit.** The skeleton counts Unicode scalar values (`chars`) of the
-  **rendered** context: headers plus text. This matches OneComp's "request
-  chars". A token budget will use the same accounting with a pluggable
-  `Tokenizer` that counts the rendered string. Which model's tokenizer to use
-  is an open decision.
-- **Invariant.** `render().chars().count() == used_chars <= budget_chars`. The
-  e2e test checks this for 6 queries × 215 budgets.
+- **Unit (decided 2026-12-13): tokens.** The budget counts tokens of the
+  **rendered** context: headers plus text. Tokens are counted by a pluggable
+  `TokenCounter` (`src/budget.rs`), and the context records which counter
+  measured it (`token_counter` in `--json`).
+- **Counters in the skeleton.** Neither needs model files.
+  - `utf8-bytes` (default): one token per UTF-8 byte. For a byte-level BPE
+    tokenizer every token covers at least one input byte, so this never
+    undercounts the text. It is deliberately pessimistic, roughly 3× for
+    Japanese. Special and chat-template tokens sit outside the context and
+    are the caller's frame to budget.
+  - `chars`: one token per Unicode scalar value. It is **not** an upper bound
+    for real tokenizers. It is kept so evaluation can report OneComp-comparable
+    "request chars" (§7).
+- **Choosing the tokenizer (planned).** The right counter is the tokenizer of
+  the model that will read the context, so it is configuration, not a product
+  decision: a counter that loads a local tokenizer file (e.g. a Hugging Face
+  `tokenizer.json` via the `tokenizers` crate, behind a cargo feature) and
+  reports its id plus a digest of the file. No network tokenizer or
+  token-counting API is called. For models whose tokenizer is not published,
+  `utf8-bytes` stays the safe fallback.
+- **Invariant.** `counter.count(render()) == used_tokens <= budget_tokens`.
+  Assembly picks candidates by per-snippet cost, then re-counts the whole
+  render and drops trailing snippets until it fits, so the bound also holds
+  for counters that are not additive across snippets (BPE merges at
+  boundaries). The e2e test checks this for both counters × 6 queries × 215
+  budgets; a unit test covers the re-count path with a non-additive counter.
 - **Selection.** Greedy in rank order. A candidate that does not fit is
   skipped, not truncated. Lower-ranked, smaller candidates may still fill the
   rest of the budget. Planned: truncating an oversized passage to a sub-range
@@ -310,8 +336,10 @@ request. Plan:
    query, assemble under `--context-chars` (default 24,000, as published), and
    record the result.
 3. **Metrics.**
-   - *Final request chars*: `used_chars` (plus any fixed prompt frame, if the
-     comparison needs one). Must be ≤ budget.
+   - *Final request chars*: `used_tokens` with `--token-counter chars`, the
+     OneComp-comparable unit (plus any fixed prompt frame, if the comparison
+     needs one). Must be ≤ budget. Token figures under a model tokenizer are
+     reported separately, never in the OneComp column.
    - *Exact needle recall*: the needle line appears byte-exactly inside a
      verified snippet.
    - *Checksum-verified reconstruction*: every body restored with
@@ -360,39 +388,65 @@ request. Plan:
    crate, or publishing them as a dev-only module, would prevent copies
    drifting apart.
 
-## 9. Open decisions for the user
+## 9. Decisions
 
-1. **Language.** Rust is proposed (§2). Confirm, or choose Python or a hybrid.
-2. **Embedding model.** EmbeddingGemma 2 is a candidate only. Others to
-   evaluate, all local, no network service without approval: multilingual
-   small encoders (Japanese matters here), plus dimensions, quantisation and
-   runtime (`ort` or `candle` vs. a sidecar).
-3. **Public or private, and when.** The repo stays private for now. Going
+### 9.1 Decided (2026-12-13)
+
+1. **Language: Rust.** As proposed in §2.
+2. **Embeddings: Japanese support is required.** Candidates are narrowed to
+   models with Japanese evidence, run locally (in-process `ort`/`candle` or a
+   local sidecar). No hosted embedding API and no hosted vector DB. **No final
+   model is chosen.** The cited candidate list, with Japanese benchmark
+   evidence, size, license and Rust runtime path for each, is in
+   [`docs/embedding-candidates.md`](embedding-candidates.md). Picking one
+   needs a local Japanese retrieval evaluation first (still open, §9.2).
+3. **Budget unit: tokens.** The skeleton now budgets in tokens through a
+   pluggable `TokenCounter`, with `utf8-bytes` as the conservative default and
+   `chars` kept for OneComp-comparable evaluation (§6). A model-tokenizer
+   counter is planned, not built.
+4. **Public/private and license: not decided.** Recorded here only to say
+   that the repo stays private and has no LICENSE file; both remain open in
+   §9.2.
+
+### 9.2 Still open
+
+1. **Public or private, and when.** The repo stays private for now. Going
    public would need a license and a scrub of fixtures and history.
-4. **License.** Not added. qzt uses MIT OR Apache-2.0; matching it is the
+2. **License.** Not added. qzt uses MIT OR Apache-2.0; matching it is the
    obvious option, but that is the user's call.
-5. **Budget unit.** Chars only, or chars plus tokens? Which tokenizer?
-6. **Failure policy.** Fail closed (current) or skip-and-report bad refs?
-7. **Context ordering.** Rank order (current) or document/byte order?
-8. **Index storage.** JSON (skeleton) vs. SQLite vs. `tantivy` vs. a custom
+3. **Final embedding model** from the Japanese shortlist, plus dimensions,
+   quantisation and runtime (`ort` or `candle` vs. a sidecar). Needs a local
+   Japanese retrieval eval on our own corpus first.
+4. **Which model tokenizer** to load by default once the model-tokenizer
+   counter exists (it follows the model that consumes the context).
+5. **Failure policy.** Fail closed (current) or skip-and-report bad refs?
+6. **Context ordering.** Rank order (current) or document/byte order?
+7. **Index storage.** JSON (skeleton) vs. SQLite vs. `tantivy` vs. a custom
    binary format. Vector index: brute force first, then an in-process HNSW
-   library. No hosted vector DB without approval.
-9. **Multi-container stores and append semantics** (§4.5).
-10. **QZI as a retrieval channel.** Fuse qzt's literal search with BM25 and
-    vectors, or keep Memory Pager independent of QZI?
-11. **CJK tokenisation.** The skeleton splits on non-alphanumerics, so
-    unspaced Japanese becomes one token per run. Options: character n-grams,
-    a morphological analyser (e.g. `lindera`), or leave it to embeddings.
-12. **qzt pin policy.** The skeleton pins rev `169e21a` (main after #353,
+   library. No hosted vector DB.
+8. **Multi-container stores and append semantics** (§4.5).
+9. **QZI as a retrieval channel.** Fuse qzt's literal search with BM25 and
+   vectors, or keep Memory Pager independent of QZI?
+10. **CJK tokenisation for BM25.** The lexical tokenizer splits on
+    non-alphanumerics, so unspaced Japanese becomes one token per run.
+    Options: character n-grams, a morphological analyser (e.g. `lindera`), or
+    leave it to embeddings. With Japanese now required, this matters for the
+    lexical channel too.
+11. **qzt pin policy.** The skeleton pins rev `169e21a` (main after #353,
     17 commits after tag `v0.1.0-pre.6`). Alternatives: track tags only, or
     bump on a schedule.
 
 ## 10. 日本語サマリ
 
 - **役割分担**: QZT は原本を lossless に保存し、partial restore と検証を担う。Memory Pager は ingest、分割、索引（今は BM25、将来は embedding）、ランキング、evidence ref、予算内の LLM context 組み立てを担う。依存は Memory Pager → QZT の一方向。
-- **言語**: Rust を提案する。qzt が Rust crate なので、検証経路を qzt 自身のコードのまま in-process で通せる。embedding は trait の後ろに置き、ローカル推論か sidecar で扱う。
+- **言語**: Rust に決定（2026-12-13）。qzt が Rust crate なので、検証経路を qzt 自身のコードのまま in-process で通せる。embedding は trait の後ろに置き、ローカル推論か sidecar で扱う。
 - **データモデル**: evidence ref は `container_id`、`doc_id`、論理 byte の `offset`/`length`、BLAKE3 を持つ。store は `.qzt` のファイル全体の BLAKE3 と container id で index と束縛する。index は派生データで、.qzt を書き換えずに再生成できる。
 - **検証**: `read_range_verified` と `read_document_verified` の両方を通し、範囲が文書内にあって文書の同じ位置と一致する場合だけ採用する。失敗したら context を返さない（fail closed）。
-- **予算**: レンダリング後の文字数が必ず予算以下になる。順位順に greedy に詰め、重複と範囲の重なりを除く。
-- **評価**: OneComp formal-v1 の LogHub 条件と qzt #353 の harness を再利用し、同じ `--context-chars` での最終リクエスト文字数、needle の完全一致 recall、checksum 検証付き復元、レイテンシを測る計画。数値はまだ測っていない。
-- **未決事項**: 言語、embedding モデル、公開の可否と時期、ライセンス、予算単位、失敗時の方針、並び順、索引の保存形式、複数 container、QZI 併用、CJK の分割、qzt の pin 方針。
+- **予算**: 単位はトークン（2026-12-13 決定）。トークン数は差し替え可能な `TokenCounter` で数え、既定の `utf8-bytes`（1 byte = 1 token、byte-level BPE を過小評価しない）と、OneComp と比較するための `chars` を同梱する。モデルのトークナイザ（ローカルの tokenizer ファイル）を読む counter は計画のみ。順位順に greedy に詰めたあと全体を数え直し、予算を超えれば末尾から落とすので、レンダリング結果のトークン数は必ず予算以下になる。重複と範囲の重なりは除く。
+- **評価**: OneComp formal-v1 の LogHub 条件と qzt #353 の harness を再利用し、同じ `--context-chars` での最終リクエスト文字数（`--token-counter chars` で測る）、needle の完全一致 recall、checksum 検証付き復元、レイテンシを測る計画。数値はまだ測っていない。
+- **決定済み（2026-12-13）**:
+  - 言語は Rust。
+  - embedding は日本語対応が必須。候補は日本語に強いローカル実行可能なモデルに絞る（hosted API・hosted vector DB は使わない）。最終モデルは未選定で、出典付きの候補一覧は `docs/embedding-candidates.md`。
+  - 予算単位はトークン（上記）。
+  - 公開の可否とライセンスは未決定のまま。repo は private、LICENSE なし。
+- **未決事項**: 公開の可否と時期、ライセンス、最終 embedding モデル（日本語検索の自前評価が先）、既定のモデルトークナイザ、失敗時の方針（fail closed か skip-and-report か）、並び順、索引の保存形式、複数 container、QZI 併用、BM25 向けの CJK 分割、qzt の pin 方針。
