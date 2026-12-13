@@ -421,34 +421,33 @@ eval binary would call with N = `--context-chars`. Plan:
    pluggable `TokenCounter`, with `utf8-bytes` as the default (an upper bound
    only under the conditions in §6) and `chars` kept for OneComp-comparable
    evaluation. A model-tokenizer counter is planned, not built.
+4. **License and visibility (owner decision): MIT, public.** `Cargo.toml`
+   declares `license = "MIT"`; the LICENSE file lands on `main` separately.
+   Fixtures and eval texts must be original or MIT-compatible.
 
 ### 9.2 Still open
 
-1. **Public or private, and when.** The repo stays private for now. Going
-   public would need a license and a scrub of fixtures and history.
-2. **License.** Not added. qzt uses MIT OR Apache-2.0; matching it is the
-   obvious option, but that is the user's call.
-3. **Final embedding model** from the Japanese shortlist, plus dimensions,
+1. **Final embedding model** from the Japanese shortlist, plus dimensions,
    quantisation and runtime (`ort` or `candle` vs. a sidecar). Needs a local
    Japanese retrieval eval on our own corpus first.
-4. **Which model tokenizer** to load by default once the model-tokenizer
+2. **Which model tokenizer** to load by default once the model-tokenizer
    counter exists (it follows the model that consumes the context).
-5. **Failure policy.** Fail closed (current) or skip-and-report bad refs?
-6. **Context ordering.** Rank order (current) or document/byte order?
-7. **Index storage.** JSON (skeleton) vs. SQLite vs. `tantivy` vs. a custom
+3. **Failure policy.** Fail closed (current) or skip-and-report bad refs?
+4. **Context ordering.** Rank order (current) or document/byte order?
+5. **Index storage.** JSON (skeleton) vs. SQLite vs. `tantivy` vs. a custom
    binary format. Vector index: brute force first, then an in-process HNSW
    library. No hosted vector DB.
-8. **Multi-container stores and append semantics** (§4.5).
-9. **QZI as a retrieval channel.** Fuse qzt's literal search with BM25 and
+6. **Multi-container stores and append semantics** (§4.5).
+7. **QZI as a retrieval channel.** Fuse qzt's literal search with BM25 and
    vectors, or keep Memory Pager independent of QZI?
-10. **CJK tokenisation for BM25.** The lexical tokenizer splits on
-    non-alphanumerics, so unspaced Japanese becomes one token per run.
-    Options: character n-grams, a morphological analyser (e.g. `lindera`), or
-    leave it to embeddings. With Japanese now required, this matters for the
-    lexical channel too.
-11. **qzt pin policy.** The skeleton pins rev `169e21a` (main after #353,
-    17 commits after tag `v0.1.0-pre.6`). Alternatives: track tags only, or
-    bump on a schedule.
+8. **CJK tokenisation for BM25.** The lexical tokenizer splits on
+   non-alphanumerics, so unspaced Japanese becomes one token per run.
+   Options: character n-grams, a morphological analyser (e.g. `lindera`), or
+   leave it to embeddings. With Japanese now required, this matters for the
+   lexical channel too.
+9. **qzt pin policy.** The skeleton pins rev `169e21a` (main after #353,
+   17 commits after tag `v0.1.0-pre.6`). Alternatives: track tags only, or
+   bump on a schedule.
 
 ## 10. 日本語サマリ
 
@@ -462,4 +461,5 @@ eval binary would call with N = `--context-chars`. Plan:
   - 言語は Rust。
   - embedding は日本語対応が必須。候補は日本語に強いローカル実行可能なモデルに絞る（hosted API・hosted vector DB は使わない）。最終モデルは未選定で、出典付きの候補一覧は `docs/embedding-candidates.md`。
   - 予算単位はトークン（上記）。
-- **未決事項**: 公開の可否と時期、ライセンス（現状 repo は private、LICENSE なし）、最終 embedding モデル（日本語検索の自前評価が先）、既定のモデルトークナイザ、失敗時の方針（fail closed か skip-and-report か）、並び順、索引の保存形式、複数 container、QZI 併用、BM25 向けの CJK 分割、qzt の pin 方針。
+  - ライセンスと公開: MIT で公開（オーナー決定）。`Cargo.toml` に `license = "MIT"`、LICENSE ファイルは main に別途入る。
+- **未決事項**: 最終 embedding モデル（日本語検索の自前評価が先）、既定のモデルトークナイザ、失敗時の方針（fail closed か skip-and-report か）、並び順、索引の保存形式、複数 container、QZI 併用、BM25 向けの CJK 分割、qzt の pin 方針。
