@@ -57,8 +57,8 @@ mod tests {
     #[test]
     fn handles_missing_final_newline_and_empty_input() {
         assert_eq!(texts("a\nb", &passages("a\nb")), ["a\nb"]);
-        assert!(passages("").is_empty());
-        assert!(passages("\n\n").is_empty());
+        assert_eq!(passages(""), [] as [Range<usize>; 0]);
+        assert_eq!(passages("\n\n"), [] as [Range<usize>; 0]);
     }
 
     #[test]
