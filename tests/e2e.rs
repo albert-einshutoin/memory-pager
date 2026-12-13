@@ -384,6 +384,38 @@ fn a_counter_with_fixed_cost_never_yields_a_context_over_budget() {
     }
 }
 
+/// Charges more for empty text than for any non-empty text.
+struct EmptyCostsMore;
+
+impl TokenCounter for EmptyCostsMore {
+    fn id(&self) -> &'static str {
+        "empty-costs-more"
+    }
+
+    fn count(&self, text: &str) -> usize {
+        if text.is_empty() { 2 } else { 1 }
+    }
+}
+
+#[test]
+fn budget_unsatisfiable_only_when_the_fitted_context_is_empty() {
+    let (_dir, store) = ingest();
+
+    let context = context_with(&store, "disk full", 1, &EmptyCostsMore);
+    assert_eq!(context.snippets().len(), 1);
+    assert_eq!(context.used_tokens(), 1);
+
+    let result = assemble(&store, "zzzqqq-no-such-term", options(1), &EmptyCostsMore);
+    assert!(matches!(
+        result,
+        Err(Error::BudgetUnsatisfiable {
+            budget: 1,
+            empty_cost: 2,
+            ..
+        })
+    ));
+}
+
 /// Charges `usize::MAX` for any non-empty text.
 struct Saturating;
 

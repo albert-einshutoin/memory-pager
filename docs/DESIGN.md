@@ -277,12 +277,15 @@ verification exits non-zero.
   budgets; a unit test covers the re-count path with a non-additive counter.
 - **Any counter, same guarantee.** `TokenCounter` is a public trait, so the
   bound must not rely on the built-ins. Sums are overflow-checked (an
-  overflowing sum counts as over budget). If even the empty render costs more
-  than the budget (e.g. a counter with a fixed per-call cost and budget 0),
-  assembly returns `BudgetUnsatisfiable` instead of an over-budget context.
-  An `Ok` context therefore never exceeds its budget. Tests:
-  `a_counter_with_fixed_cost_never_yields_a_context_over_budget` and
-  `huge_counts_do_not_overflow_the_budget_sum`.
+  overflowing sum counts as over budget). `BudgetUnsatisfiable` is returned
+  only when the result after packing and re-count trimming is empty and that
+  empty render still exceeds the budget (e.g. a counter with a fixed per-call
+  cost and budget 0). A non-empty context that fits is returned even if the
+  counter would charge more for the empty render. Any `Ok` context never
+  exceeds its budget. Tests:
+  `a_counter_with_fixed_cost_never_yields_a_context_over_budget`,
+  `huge_counts_do_not_overflow_the_budget_sum` and
+  `budget_unsatisfiable_only_when_the_fitted_context_is_empty`.
 - **Selection.** Greedy in rank order. A candidate that does not fit is
   skipped, not truncated. Lower-ranked, smaller candidates may still fill the
   rest of the budget. Planned: truncating an oversized passage to a sub-range
@@ -453,7 +456,7 @@ eval binary would call with N = `--context-chars`. Plan:
 - **言語**: Rust に決定（2026-12-13）。qzt が Rust crate なので、検証経路を qzt 自身のコードのまま in-process で通せる。embedding は trait の後ろに置き、ローカル推論か sidecar で扱う。
 - **データモデル**: evidence ref は `container_id`、`doc_id`、論理 byte の `offset`/`length`、BLAKE3 を持つ。store は `.qzt` のファイル全体の BLAKE3 と container id で index と束縛する。index は派生データで、.qzt を書き換えずに再生成できる。
 - **検証**: `read_range_verified` と `read_document_verified` の両方を通し、範囲が文書内にあって文書の同じ位置と一致する場合だけ採用する。失敗したら context を返さない（fail closed）。
-- **予算**: 単位はトークン（2026-12-13 決定）。トークン数は差し替え可能な `TokenCounter` で数え、既定の `utf8-bytes`（1 byte = 1 token。前処理でバイトを足さず added/special token も足さない byte-level トークナイザに限って上限になる。一般には上限ではなく、例えば GPT-2 の ByteLevel `add_prefix_space` では 1 byte の `"\n"` が 2 token になる。一般的な日本語の文字が UTF-8 で 3 byte というのは符号化の事実で、モデルの実測比ではない）と、OneComp と比較するための `chars` を同梱する。モデルのトークナイザ（ローカルの tokenizer ファイル）を読む counter は計画のみ。順位順に greedy に詰めたあと全体を数え直し、予算を超えれば末尾から落とすので、レンダリング結果のトークン数は必ず予算以下になる。counter は公開 trait なので、加算は overflow 検査付きで行い、空の context ですら予算を超える counter なら `BudgetUnsatisfiable` を返す。よって Ok の context は予算を超えない。重複と範囲の重なりは除く。
+- **予算**: 単位はトークン（2026-12-13 決定）。トークン数は差し替え可能な `TokenCounter` で数え、既定の `utf8-bytes`（1 byte = 1 token。前処理でバイトを足さず added/special token も足さない byte-level トークナイザに限って上限になる。一般には上限ではなく、例えば GPT-2 の ByteLevel `add_prefix_space` では 1 byte の `"\n"` が 2 token になる。一般的な日本語の文字が UTF-8 で 3 byte というのは符号化の事実で、モデルの実測比ではない）と、OneComp と比較するための `chars` を同梱する。モデルのトークナイザ（ローカルの tokenizer ファイル）を読む counter は計画のみ。順位順に greedy に詰めたあと全体を数え直し、予算を超えれば末尾から落とすので、レンダリング結果のトークン数は必ず予算以下になる。counter は公開 trait なので、加算は overflow 検査付きで行い、詰め込みと数え直し後の削除で結果が空になり、その空の render ですら予算を超える場合に限って `BudgetUnsatisfiable` を返す（空でない context が収まれば、空の render の方が高くても Ok を返す）。いずれにせよ Ok の context は予算を超えない。重複と範囲の重なりは除く。
 - **評価**: OneComp formal-v1 の LogHub 条件と qzt #353 の harness を再利用し、同じ `--context-chars`（評価 harness 側のパラメータ。製品側で対応するのは `memory-pager context … --budget-tokens N --token-counter chars`）での最終リクエスト文字数（`--token-counter chars` で測る）、needle の完全一致 recall、checksum 検証付き復元、レイテンシを測る計画。数値はまだ測っていない。
 - **決定済み（2026-12-13）**:
   - 言語は Rust。

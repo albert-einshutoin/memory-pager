@@ -128,9 +128,9 @@ impl Context {
 /// lower-ranked candidates may still fill the remainder. The full render is
 /// then re-counted and trailing snippets are dropped until it fits, so the
 /// budget also holds for counters that are not additive across snippets. If
-/// the counter charges more than the budget for an empty render, assembly
-/// fails with [`Error::BudgetUnsatisfiable`] instead of returning a context
-/// over budget. Exact duplicates (same
+/// that leaves no snippet and the counter charges more than the budget for
+/// the empty render, assembly fails with [`Error::BudgetUnsatisfiable`]
+/// instead of returning a context over budget. Exact duplicates (same
 /// checksum) and ranges overlapping an included range are skipped. Any failed
 /// verification aborts assembly: a store that cannot prove its evidence yields
 /// no context.
@@ -190,9 +190,9 @@ pub fn assemble(
 
 /// Re-counts the whole render and drops trailing snippets until it fits.
 ///
-/// Fails with [`Error::BudgetUnsatisfiable`] if even the empty render costs
-/// more than the budget, so an `Ok` context always satisfies
-/// `used_tokens <= budget_tokens`.
+/// Fails with [`Error::BudgetUnsatisfiable`] only when no snippet is left and
+/// the empty render still costs more than the budget, so an `Ok` context
+/// always satisfies `used_tokens <= budget_tokens`.
 fn fit_to_budget(context: &mut Context, counter: &dyn TokenCounter) -> Result<()> {
     loop {
         let used = counter.count(&context.render());

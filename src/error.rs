@@ -36,8 +36,9 @@ pub enum Error {
     StoreNotEmpty { path: PathBuf },
     /// The index was built by a different indexer than this build runs.
     IndexerMismatch { expected: String, actual: String },
-    /// The token counter charges more than the budget even for an empty
-    /// context, so no context can satisfy it.
+    /// Packing and re-count trimming left no snippet, and the token counter
+    /// charges more than the budget for that empty context. Not returned when
+    /// a non-empty context fits, even if the empty render would not.
     BudgetUnsatisfiable {
         counter: String,
         budget: usize,

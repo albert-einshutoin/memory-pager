@@ -10,11 +10,14 @@
 /// Contract with [`crate::assemble`]: any counter is accepted, including ones
 /// that are not additive across snippets (BPE merges) or that charge a fixed
 /// cost even for empty text. Assembly re-counts the full rendered context and
-/// drops trailing snippets until `count(render) <= budget`. If even the empty
-/// render exceeds the budget, assembly returns
-/// [`crate::Error::BudgetUnsatisfiable`]. So an `Ok` context never exceeds its
-/// budget. Per-snippet costs are summed with overflow checks; a sum that
-/// would overflow counts as over budget.
+/// drops trailing snippets until `count(render) <= budget`. The empty render is
+/// counted only when packing and trimming leave no snippet: only then, and
+/// only if that empty render still exceeds the budget, does assembly return
+/// [`crate::Error::BudgetUnsatisfiable`]. A counter that charges more for
+/// empty text than for some snippet can therefore still yield a non-empty
+/// `Ok` context. Either way, an `Ok` context never exceeds its budget.
+/// Per-snippet costs are summed with overflow checks; a sum that would
+/// overflow counts as over budget.
 pub trait TokenCounter {
     /// Stable id recorded in the assembled context, e.g. `utf8-bytes`.
     fn id(&self) -> &str;
