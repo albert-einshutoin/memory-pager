@@ -184,13 +184,24 @@ not read by `open`; `reindex` reads only the fields every version shares
 (`format`, `evidence`, `documents`), so it upgrades any older index.
 
 The `documents` table copies data that qzt already stores. It exists because
-qzt's Document Index has no public accessor yet (§8).
+qzt's Document Index has no public, documented accessor yet (§8).
+`Store::open` and `Store::reindex` require it to equal the container's own
+Document Index entry for entry (id, order, offset, length, BLAKE3), with no
+duplicates and no gaps from byte 0 to the content length; any difference
+fails with `DocumentListMismatch` and `index.json` is left as it was. The
+container's list is read through `qzt::open_skeleton_details`, which is
+`#[doc(hidden)]`; the qzt pin keeps it stable until the accessor exists.
 
 ### 4.4 Model and version tracking
 
 `indexer` names everything that shapes passage features. The skeleton uses
 `{kind: "lexical", model: "bm25", model_version: "k1=1.2,b=0.75",
-tokenizer: "unicode-alnum-lower-v1", segmenter: "paragraph-v1/max=480"}`.
+tokenizer: "unicode-alnum-lower-v1", segmenter: "paragraph-v2/max=480"}`.
+`paragraph-v2` splits at blank lines, then at line ends so that a passage
+never exceeds 480 bytes; a longer single line is cut at a char boundary,
+preferably right after whitespace or punctuation. The hard cap keeps every
+passage inside the embedder's 512-token input, and an embedder refuses a
+passage it would truncate instead of indexing it without its tail.
 
 An index is usable only if its `indexer` exactly matches the running code's
 indexer. `Store::open` enforces this: any difference in kind, model id, model
@@ -205,20 +216,24 @@ and pooling. Semantic or hybrid ranking requires the query embedder's
 `EmbedderMismatch` ("re-index required"). In the CLI this triggers in two ways:
 
 - the configured model (`--embedder` / `MEMORY_PAGER_EMBEDDER`) names a
-  different embedder than the index;
+  different embedder than the index, including an index with no vectors
+  (recorded as `none`). This holds for the default mode too, so a configured
+  model never turns into a silent lexical search;
 - the registry's pins for the same name moved on (new revision or weights).
 
-Lexical ranking keeps working in both cases. A model file whose SHA-256
+An explicit `--mode lexical` keeps working in both cases. A model file whose SHA-256
 differs from the registry pin is refused at load (`ModelFileMismatch`).
 Tests: `changing_the_embedder_requires_a_reindex`,
-`cli_flags_a_model_change_and_reindex_clears_it`.
+`cli_flags_a_model_change_and_reindex_clears_it`,
+`cli_flags_a_configured_model_over_a_lexical_only_index`.
 
 ### 4.5 Re-index story
 
 The `.qzt` file is the source of truth. An index is a pure function of
 (container bytes, indexer). Re-indexing therefore:
 
-1. opens the container and checks the file identity;
+1. opens the container, checks the file identity, and checks the index's
+   document list against the container's Document Index (§4.3);
 2. reads each document with `read_document_verified`;
 3. re-segments it and re-computes features with the current indexer and the
    chosen embedder;
@@ -277,8 +292,10 @@ memory-pager [--store DIR] [--models-dir DIR] context "<text>" [--budget-tokens 
 
 `--embedder` defaults to `ruri-v3-130m` for `ingest`/`reindex` and can be set
 with `MEMORY_PAGER_EMBEDDER`; `--models-dir` with `MEMORY_PAGER_MODELS`.
-`query`/`context` load the embedder recorded in the index. `--mode` defaults
-to hybrid when the index has vectors, else lexical.
+`query`/`context` load the embedder recorded in the index. If an embedder is
+configured and differs from the index's (`none` when it has no vectors),
+they fail with "re-index required" unless `--mode lexical` is given. Otherwise
+`--mode` defaults to hybrid when the index has vectors, else lexical.
 
 `context` writes the rendered context to stdout and a one-line summary to
 stderr. With `--json` it writes snippets, refs, scores and counts. A failed
@@ -430,9 +447,11 @@ eval binary would call with N = `--context-chars`. Plan:
 1. **Public Document Index accessor.** For example
    `QztFileReader::documents() -> Option<&[DocumentEntry]>` or
    `document(doc_id)`. Today it is reachable only through
-   `#[doc(hidden)] skeleton_details()`, so Memory Pager keeps its own copy in
-   `index.json`. With the accessor, refs could be checked against qzt's own
-   record and re-indexing would need no Memory Pager metadata.
+   `#[doc(hidden)] skeleton_details()` / `open_skeleton_details()`, so
+   Memory Pager keeps its own copy in `index.json` and checks it against the
+   hidden accessor at open and re-index (§4.3). With a public accessor, that
+   check would rest on a stable API and re-indexing would need no Memory
+   Pager metadata.
 2. **Container identity at open.** `container_id` is already public
    (`QztInfo`), and the footer checksum a sidecar binds to is already public
    on the sidecar side (`SidecarManifest.source_qzt_footer_checksum`). Only a
@@ -464,8 +483,11 @@ eval binary would call with N = `--context-chars`. Plan:
    pluggable `TokenCounter`, with `utf8-bytes` as the default (an upper bound
    only under the conditions in §6) and `chars` kept for OneComp-comparable
    evaluation. A model-tokenizer counter is planned, not built.
-4. **Swappable embedder; the default is the best Japanese model.** The user
-   asked for a swappable model and, for now, the best one for Japanese.
+4. **Swappable embedder; the default is the best of the evaluated Japanese
+   candidates under the stated rule.** The user asked for a swappable model
+   and, for now, the best one for Japanese. The evidence supports the best
+   choice among the candidates and rule in the comparison, not a general
+   "best Japanese model" claim.
    - Default: `cl-nagoya/ruri-v3-130m` (Apache-2.0), run in-process with
      `candle`. `ruri-v3-30m` is registered as a smaller alternative.
    - Rule, evidence and the comparison table (JMTEB with sources, local eval,
@@ -486,7 +508,8 @@ eval binary would call with N = `--context-chars`. Plan:
 2. **Failure policy.** Fail closed (current) or skip-and-report bad refs?
    The embedder path follows the current policy as well. A missing or
    mismatched model file, or an embedder mismatch, is an error; the CLI never
-   falls back to lexical on its own (`--mode lexical` is explicit).
+   falls back to lexical on its own, including when the index has no vectors
+   but a model is configured (`--mode lexical` is explicit).
 3. **Context ordering.** Rank order (current) or document/byte order?
 4. **Index storage.** JSON (current) vs. SQLite vs. `tantivy` vs. a custom
    binary format. Vector index: brute force first (current), then an
@@ -518,6 +541,6 @@ eval binary would call with N = `--context-chars`. Plan:
   - 言語は Rust。
   - embedding は日本語対応が必須。ローカル実行のみ（hosted API・hosted vector DB は使わない）。
   - 予算単位はトークン（上記）。
-  - embedder は差し替え可能（`--embedder` / `MEMORY_PAGER_EMBEDDER`、変更後は `reindex`。未 reindex のまま別モデルを指定すると "re-index required" で止まる）。既定は日本語で最良の `cl-nagoya/ruri-v3-130m`（Apache-2.0、JMTEB retrieval 81.89 で 310m と同点、サイズは 310m の約 4 割）。小型の `ruri-v3-30m` も選べる。根拠・比較表・再現手順は `docs/embedding-candidates.md`。既定のトークン数え方は `utf8-bytes` のまま（embedder の tokenizer は LLM の読む量を数えないため）。
+  - embedder は差し替え可能（`--embedder` / `MEMORY_PAGER_EMBEDDER`、変更後は `reindex`。未 reindex のまま別モデルを指定すると、ベクトルのない索引に対しても既定モードで "re-index required" で止まる。明示した `--mode lexical` だけは通る）。既定は、比較した候補と定めた選定ルールの範囲で最良の `cl-nagoya/ruri-v3-130m`（Apache-2.0、JMTEB retrieval 81.89 で 310m と同点、サイズは 310m の約 4 割）。小型の `ruri-v3-30m` も選べる。根拠・比較表・再現手順は `docs/embedding-candidates.md`。既定のトークン数え方は `utf8-bytes` のまま（embedder の tokenizer は LLM の読む量を数えないため）。
   - ライセンスと公開: MIT で公開（オーナー決定）。`Cargo.toml` に `license = "MIT"`、LICENSE ファイルは main に別途入る。登録モデルはすべて Apache-2.0、重みは利用者が自分で取得し repo には pin だけを置く。評価用テキストは本プロジェクトで書き下ろしたもの。
 - **未決事項**: 既定のモデルトークナイザ、失敗時の方針（fail closed か skip-and-report か）、並び順、索引の保存形式、複数 container、QZI 併用、BM25 向けの CJK 分割、qzt の pin 方針。

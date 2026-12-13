@@ -7,7 +7,11 @@ why. Sources were accessed on 2026-12-13. Claims we could not confirm from a
 primary source (model card, official repo, paper) are marked
 **(unverified)**.
 
-## Decision rule (written before the local eval)
+## Decision rule
+
+The rule was committed together with the decision, after the eval harness
+(the git history does not show that it predates the eval), so read it as the
+stated basis of the choice, not as a pre-registration.
 
 1. **Gates.** A model must pass both, or it is out:
    - its license allows commercial use and redistribution of outputs, and
@@ -21,8 +25,9 @@ primary source (model card, official repo, paper) are marked
 4. **Our local eval must confirm the pick:** no clear regression against the
    runner-up we could run.
 
-Outcome: **`cl-nagoya/ruri-v3-130m`** is the default. Reasons are in
-[Decision](#decision).
+Outcome: **`cl-nagoya/ruri-v3-130m`** is the default: the best among the
+candidates evaluated here under this rule, not a claim about every Japanese
+model. Reasons are in [Decision](#decision).
 
 ## Comparison
 
@@ -54,11 +59,14 @@ redistribution of outputs):
 - `sbintuitions/sarashina-embedding-v1-1b` and v2: Sarashina Model
   NonCommercial License [2]. Ruled out for an MIT project with commercial use.
 - `jinaai/jina-embeddings-v3`: CC-BY-NC-4.0 [10]. Non-commercial only.
-- `google/embeddinggemma-300m`: Gemma Terms of Use, gated download [5]. Use
-  is bound by Google's Prohibited Use Policy, and every downstream user must
-  accept those terms too, so it is not a plain open license next to MIT. Its
-  public JMTEB retrieval (42.18, secon.dev) is also far below ruri
-  **(unverified)**.
+- `google/embeddinggemma-300m`: Gemma Terms of Use, gated download [5]. Each
+  user who downloads the model must accept the terms, and use of the model is
+  bound by Google's Prohibited Use Policy. The terms separate the model and
+  its derivatives from its outputs (sections 1.1(e), 3.1–3.3), so they do not
+  bind people who only receive embeddings. We still leave it out
+  conservatively: a default that needs a gated, custom-terms download is not
+  a plain open license next to MIT. Its public JMTEB retrieval (42.18,
+  secon.dev) is also far below ruri **(unverified)**.
 
 Not shortlisted for score reasons: `Alibaba-NLP/gte-multilingual-base`
 (Apache-2.0; MIRACL-ja 65.8, MLDR-ja 52.1 nDCG@10 [13], no JMTEB).
@@ -78,7 +86,8 @@ Not shortlisted for score reasons: `Alibaba-NLP/gte-multilingual-base`
   mode because it helps when queries share exact tokens with the text
   (identifiers, English words, numbers), as in the English e2e fixtures.
 - **Speed** is the mean wall time over all queries, on CPU, release build, without `--features accelerate`. Times include embedding the
-  query.
+  query. Ingest times exclude model loading. BM25's ingest is a separate
+  lexical-only store, so it does not include any model's embedding time.
 - **Yardstick caveat.** The JMTEB GitHub README now points to the MTEB
   leaderboard, which we did not read. The scores above come from model cards
   plus one third-party run [9], not from one official table. Scores from
