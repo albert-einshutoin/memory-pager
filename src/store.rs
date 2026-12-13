@@ -4,7 +4,7 @@
 //! retrieval work. `index.json` is derived data (passages, terms, refs) and can
 //! be rebuilt from the container at any time ([`Store::reindex`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -238,7 +238,7 @@ impl Store {
                 ));
             }
         }
-        let reader = open_evidence(store_dir, &index.evidence)?;
+        let reader = open_evidence(store_dir, &index.evidence, &index.documents)?;
         Ok(Self {
             dir: store_dir.to_owned(),
             index,
@@ -260,9 +260,11 @@ impl Store {
     /// back through `read_document_verified`, re-segmenting and re-embedding
     /// them with `embedder` (or none). The `.qzt` file is not touched.
     ///
-    /// Only the index's evidence identity and document list are trusted, and
-    /// both are verified against the container, so this also upgrades an
-    /// index written by another indexer, embedder or index format version.
+    /// Only the index's evidence identity and document list are read, and
+    /// both must match the container exactly (file hash, container id, and
+    /// the container's own Document Index), so this also upgrades an index
+    /// written by another indexer, embedder or index format version, but
+    /// never replaces `index.json` with one that drops or moves a document.
     pub fn reindex(store_dir: &Path, embedder: Option<&dyn Embedder>) -> Result<Self> {
         /// The fields every index format version shares.
         #[derive(Deserialize)]
@@ -277,7 +279,7 @@ impl Store {
         if anchor.format != INDEX_FORMAT {
             return Err(Error::UnsupportedIndex(anchor.format));
         }
-        let reader = open_evidence(store_dir, &anchor.evidence)?;
+        let reader = open_evidence(store_dir, &anchor.evidence, &anchor.documents)?;
         let texts = anchor
             .documents
             .iter()
@@ -500,9 +502,14 @@ fn reciprocal_rank_fusion(rankings: &[Vec<(usize, f64)>]) -> Vec<(usize, f64)> {
     fused
 }
 
-/// Reads the `.qzt` file named by `evidence` and checks its BLAKE3 and
-/// container id against the index.
-fn open_evidence(store_dir: &Path, expected: &EvidenceFile) -> Result<qzt::QztReader> {
+/// Reads the `.qzt` file named by `evidence`, checks its BLAKE3 and
+/// container id against the index, and checks `documents` against the
+/// container's Document Index.
+fn open_evidence(
+    store_dir: &Path,
+    expected: &EvidenceFile,
+    documents: &[DocumentRecord],
+) -> Result<qzt::QztReader> {
     let qzt_path = store_dir.join(&expected.file);
     let bytes = fs::read(&qzt_path).map_err(io_at(&qzt_path))?;
     let actual = evidence::blake3(&bytes);
@@ -512,15 +519,75 @@ fn open_evidence(store_dir: &Path, expected: &EvidenceFile) -> Result<qzt::QztRe
             actual: to_hex(&actual),
         });
     }
+    let details = qzt::open_skeleton_details(&bytes)?;
     let reader = qzt::QztReader::open(bytes)?;
-    let container_id = reader.info().container_id;
-    if container_id != expected.container_id {
+    let info = reader.info();
+    if info.container_id != expected.container_id {
         return Err(Error::ContainerMismatch {
             expected: to_hex(&expected.container_id),
-            actual: to_hex(&container_id),
+            actual: to_hex(&info.container_id),
         });
     }
+    let container = details
+        .document_index
+        .ok_or_else(|| Error::DocumentListMismatch("the container has no Document Index".into()))?;
+    check_documents(documents, &container.documents, info.original_size)?;
     Ok(reader)
+}
+
+/// Requires `documents` to equal the container's Document Index entry for
+/// entry, and both to tile the content: no duplicates, each starting where
+/// the previous one ended, the last ending at `content_len`.
+fn check_documents(
+    documents: &[DocumentRecord],
+    container: &[qzt::DocumentEntry],
+    content_len: u64,
+) -> Result<()> {
+    let mismatch = |reason: String| Err(Error::DocumentListMismatch(reason));
+    if documents.len() != container.len() {
+        return mismatch(format!(
+            "{} documents listed, the container has {}",
+            documents.len(),
+            container.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut end = 0_u64;
+    for (doc, entry) in documents.iter().zip(container) {
+        if !seen.insert(doc.doc_id.as_str()) {
+            return mismatch(format!("{} is listed twice", doc.doc_id));
+        }
+        let same = doc.doc_id == entry.doc_id
+            && doc.offset == entry.logical_offset
+            && doc.length == entry.byte_length
+            && entry.checksum.algorithm == "blake3"
+            && doc.blake3 == entry.checksum.value;
+        if !same {
+            return mismatch(format!(
+                "{}@{}+{} where the container has {}@{}+{}",
+                doc.doc_id,
+                doc.offset,
+                doc.length,
+                entry.doc_id,
+                entry.logical_offset,
+                entry.byte_length
+            ));
+        }
+        if doc.offset != end {
+            return mismatch(format!(
+                "{} starts at {}, not at {end}",
+                doc.doc_id, doc.offset
+            ));
+        }
+        end = doc
+            .offset
+            .checked_add(doc.length)
+            .ok_or_else(|| Error::DocumentListMismatch(format!("{} overflows", doc.doc_id)))?;
+    }
+    if end != content_len {
+        return mismatch(format!("documents cover {end} bytes of {content_len}"));
+    }
+    Ok(())
 }
 
 /// Reads every regular file under `root` as `(doc_id, text)`, sorted by id.

@@ -142,6 +142,13 @@ fn load_embedder(
 
 /// Loads the embedder `mode` needs: the one named in the index, whose
 /// identity [`Store::search`] then checks against the index.
+///
+/// When an embedder is configured (`--embedder` / `MEMORY_PAGER_EMBEDDER`)
+/// and differs from the one the index was built with (`none` when it has no
+/// vectors), every mode except an explicit `--mode lexical` fails with
+/// "re-index required". The default mode is decided only after that check,
+/// so a missing index never turns a configured model into a silent lexical
+/// search.
 fn query_embedder(
     store: &Store,
     mode: Option<Mode>,
@@ -149,14 +156,9 @@ fn query_embedder(
     models_dir: Option<&Path>,
 ) -> memory_pager::Result<(Mode, Option<Box<dyn Embedder>>)> {
     let recorded = store.embedder_info().map(|info| info.name.clone());
-    let mode = mode.unwrap_or(if recorded.is_some() {
-        Mode::Hybrid
-    } else {
-        Mode::Lexical
-    });
     if let Some(expected) = &expected.name {
         let built_by = recorded.as_deref().unwrap_or(NO_EMBEDDER);
-        if !matches!(mode, Mode::Lexical) && expected != built_by {
+        if !matches!(mode, Some(Mode::Lexical)) && expected != built_by {
             return Err(memory_pager::Error::EmbedderMismatch {
                 index: store
                     .embedder_info()
@@ -165,6 +167,11 @@ fn query_embedder(
             });
         }
     }
+    let mode = mode.unwrap_or(if recorded.is_some() {
+        Mode::Hybrid
+    } else {
+        Mode::Lexical
+    });
     let embedder = match (mode, recorded) {
         (Mode::Lexical, _) => None,
         (_, None) => return Err(memory_pager::Error::NoEmbeddings),

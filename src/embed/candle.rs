@@ -150,7 +150,21 @@ impl Embedder for CandleEmbedder {
     fn embed(&self, texts: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
         let prefix = self.info.prefix(kind);
         let prefixed: Vec<String> = texts.iter().map(|text| format!("{prefix}{text}")).collect();
-        self.embed_raw(&prefixed)
+        let encoded = self.encode(&prefixed)?;
+        // A truncated passage would be indexed without its tail, so it could
+        // never be found by that tail. The segmenter keeps passages short
+        // enough; this catches any input that still is not.
+        if kind == TextKind::Document
+            && let Some(index) = encoded.iter().position(|(_, truncated)| *truncated)
+        {
+            return Err(Error::Embedding(format!(
+                "{}: a passage of {} bytes exceeds the {}-token input limit and would be truncated",
+                self.info.name,
+                texts[index].len(),
+                self.info.max_tokens
+            )));
+        }
+        self.run(&encoded.into_iter().map(|(ids, _)| ids).collect::<Vec<_>>())
     }
 }
 
@@ -158,16 +172,28 @@ impl CandleEmbedder {
     /// Embeds texts exactly as given, without the query/document prefix.
     /// For comparing against reference outputs that spell the prefix out.
     pub fn embed_raw(&self, texts: &[impl AsRef<str>]) -> Result<Vec<Vec<f32>>> {
-        let encoded = texts
+        let encoded = self.encode(texts)?;
+        self.run(&encoded.into_iter().map(|(ids, _)| ids).collect::<Vec<_>>())
+    }
+
+    /// Token ids of each text, and whether truncation to `max_tokens` cut it.
+    fn encode(&self, texts: &[impl AsRef<str>]) -> Result<Vec<(Vec<u32>, bool)>> {
+        texts
             .iter()
             .map(|text| {
                 self.tokenizer
                     .encode(text.as_ref(), true)
-                    .map(|encoding| encoding.get_ids().to_vec())
+                    .map(|encoding| {
+                        let truncated = !encoding.get_overflowing().is_empty();
+                        (encoding.get_ids().to_vec(), truncated)
+                    })
                     .map_err(model_error)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
 
+    /// Embeds token rows, batching rows of similar length.
+    fn run(&self, encoded: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         // Shortest first, so each batch pads little and within `max_padding`.
         let mut order: Vec<usize> = (0..encoded.len()).collect();
         order.sort_by_key(|&index| encoded[index].len());

@@ -689,3 +689,99 @@ fn cli_flags_a_model_change_and_reindex_clears_it() {
             .success()
     );
 }
+
+#[test]
+fn cli_flags_a_configured_model_over_a_lexical_only_index() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let run = |embedder: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+            .env_remove("MEMORY_PAGER_MODELS")
+            .env("MEMORY_PAGER_EMBEDDER", embedder)
+            .arg("--store")
+            .arg(&store)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ingest = run("none", &["ingest", corpus().to_str().unwrap()]);
+    assert!(ingest.status.success(), "{ingest:?}");
+    assert!(run("none", &["query", "disk full"]).status.success());
+
+    // A model is configured but the index has no vectors: the default mode
+    // must not quietly fall back to lexical.
+    for command in ["query", "context"] {
+        let output = run("hash-ngram-v1", &[command, "disk full"]);
+        assert!(!output.status.success(), "{command}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("re-index required"), "{stderr}");
+    }
+    let lexical = run(
+        "hash-ngram-v1",
+        &["query", "disk full", "--mode", "lexical"],
+    );
+    assert!(lexical.status.success(), "{lexical:?}");
+    assert!(!lexical.stdout.is_empty());
+
+    assert!(run("hash-ngram-v1", &["reindex"]).status.success());
+    assert!(
+        run("hash-ngram-v1", &["context", "disk full"])
+            .status
+            .success()
+    );
+    // And the reverse: vectors in the index, none configured.
+    let output = run("none", &["query", "disk full"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("re-index required"));
+}
+
+/// Rewrites `index.json`'s document list with `edit` and returns the store dir.
+fn store_with_edited_documents(edit: impl Fn(&mut Vec<serde_json::Value>)) -> (TempDir, PathBuf) {
+    let (dir, _store) = ingest();
+    let store_dir = dir.path().join("store");
+    let index_path = store_dir.join(INDEX_FILE);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    edit(index["documents"].as_array_mut().unwrap());
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    (dir, store_dir)
+}
+
+#[test]
+fn reindex_and_open_refuse_a_document_list_that_disagrees_with_the_container() {
+    type Edit = fn(&mut Vec<serde_json::Value>);
+    let edits: [(&str, Edit); 4] = [
+        ("dropped", |docs| {
+            docs.remove(0);
+        }),
+        ("shifted", |docs| {
+            docs[0]["offset"] = 1.into();
+        }),
+        ("duplicated", |docs| {
+            let first = docs[0].clone();
+            docs.insert(1, first);
+        }),
+        ("reordered", |docs| docs.swap(0, 1)),
+    ];
+    for (name, edit) in edits {
+        let (_dir, store_dir) = store_with_edited_documents(edit);
+        let index_before = fs::read(store_dir.join(INDEX_FILE)).unwrap();
+        for result in [
+            Store::reindex(&store_dir, None).map(drop),
+            Store::open(&store_dir).map(drop),
+        ] {
+            let error = result.expect_err(name);
+            assert!(
+                error
+                    .to_string()
+                    .contains("document list disagrees with the evidence container"),
+                "{name}: {error}"
+            );
+        }
+        assert_eq!(
+            fs::read(store_dir.join(INDEX_FILE)).unwrap(),
+            index_before,
+            "{name}: a refused reindex must not replace index.json"
+        );
+    }
+}

@@ -52,7 +52,8 @@ pub struct EmbedderInfo {
     pub files: BTreeMap<String, String>,
     /// Vector length.
     pub dims: usize,
-    /// Input token cap; longer inputs are truncated.
+    /// Input token cap: longer queries are truncated, longer passages are
+    /// refused at index time.
     pub max_tokens: usize,
     pub query_prefix: String,
     pub document_prefix: String,

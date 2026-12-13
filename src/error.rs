@@ -28,6 +28,10 @@ pub enum Error {
     DocumentRangeMismatch { doc_id: String },
     /// The index file declares an unsupported format or version.
     UnsupportedIndex(String),
+    /// The index's document list is not exactly the container's Document
+    /// Index (same ids, order, offsets, lengths and checksums, covering the
+    /// whole content without gaps).
+    DocumentListMismatch(String),
     /// A hex digest field is malformed.
     InvalidHex(String),
     /// Verified evidence was not valid UTF-8.
@@ -91,6 +95,10 @@ impl fmt::Display for Error {
                 write!(f, "range bytes disagree with verified document {doc_id:?}")
             }
             Self::UnsupportedIndex(reason) => write!(f, "unsupported index: {reason}"),
+            Self::DocumentListMismatch(reason) => write!(
+                f,
+                "index document list disagrees with the evidence container: {reason}"
+            ),
             Self::InvalidHex(field) => write!(f, "invalid hex digest: {field}"),
             Self::SnippetNotUtf8 { doc_id } => {
                 write!(f, "verified evidence in {doc_id:?} is not valid UTF-8")

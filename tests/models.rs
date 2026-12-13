@@ -110,3 +110,42 @@ fn default_model_end_to_end() {
         );
     }
 }
+
+/// The tail of a long unbroken line stays searchable: two documents that
+/// differ only after 2,600 bytes of shared text get different passages, and
+/// the tail query finds its own document. A passage past the model's input
+/// limit is refused instead of being silently truncated.
+#[test]
+#[ignore = "needs ruri-v3-130m model files; set MEMORY_PAGER_MODELS"]
+fn long_lines_keep_their_tail_searchable() {
+    let shared = "猫 ".repeat(650);
+    let docs = tempfile::tempdir().unwrap();
+    std::fs::write(
+        docs.path().join("meal.txt"),
+        format!("{shared}夕食に鍋料理を作った"),
+    )
+    .unwrap();
+    std::fs::write(
+        docs.path().join("move.txt"),
+        format!("{shared}来月に引っ越しをする"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let embedder = load("ruri-v3-130m");
+    let store = Store::ingest(docs.path(), &dir.path().join("store"), Some(&embedder)).unwrap();
+    for (query, doc_id) in [("引っ越しの予定", "move.txt"), ("鍋料理", "meal.txt")] {
+        let hits = store.search(query, 1, Ranker::Semantic(&embedder)).unwrap();
+        assert_eq!(hits[0].evidence.doc_id, doc_id, "{query}");
+    }
+
+    let too_long = shared.repeat(2);
+    let error = embedder
+        .embed(&[too_long.as_str()], TextKind::Document)
+        .unwrap_err();
+    assert!(error.to_string().contains("would be truncated"), "{error}");
+    assert!(
+        embedder
+            .embed(&[too_long.as_str()], TextKind::Query)
+            .is_ok()
+    );
+}
