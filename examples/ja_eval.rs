@@ -1,6 +1,7 @@
 //! Small, reproducible Japanese retrieval eval over `eval/ja`.
 //!
-//! Each embedder ingests `eval/ja/docs` into a fresh temporary store; every
+//! `eval/ja/docs` is ingested once without vectors for BM25 and once per
+//! embedder, each into a fresh temporary store, and timed separately; every
 //! query in `eval/ja/queries.tsv` is then ranked lexically (BM25),
 //! semantically and with hybrid RRF, and scored against its one relevant doc.
 //!
@@ -44,7 +45,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("| embedder | mode | R@1 | R@5 | MRR@10 | ingest s | ms/query |");
     println!("|---|---|---|---|---|---|---|");
-    let mut lexical_done = false;
+    // BM25 gets its own lexical-only store so its ingest time is not the
+    // first model's embedding time.
+    let temp = tempfile::TempDir::new()?;
+    let started = Instant::now();
+    let store = Store::ingest(&root.join("docs"), &temp.path().join("store"), None)?;
+    let ingest = started.elapsed().as_secs_f64();
+    print_row(
+        "bm25",
+        "lexical",
+        &score(&store, &queries, Ranker::Lexical)?,
+        ingest,
+    );
     for name in &names {
         let embedder = embed::load(name, models_dir.as_deref())?;
         let temp = tempfile::TempDir::new()?;
@@ -55,27 +67,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(&*embedder),
         )?;
         let ingest = started.elapsed().as_secs_f64();
-        let mut modes = vec![
+        for (mode, ranker) in [
             ("semantic", Ranker::Semantic(&*embedder)),
             ("hybrid", Ranker::Hybrid(&*embedder)),
-        ];
-        if !lexical_done {
-            modes.insert(0, ("lexical", Ranker::Lexical));
-            lexical_done = true;
-        }
-        for (mode, ranker) in modes {
-            let scores = score(&store, &queries, ranker)?;
-            let label = if mode == "lexical" { "bm25" } else { name };
-            println!(
-                "| {label} | {mode} | {:.3} | {:.3} | {:.3} | {ingest:.2} | {:.1} |",
-                scores.recall_at_1,
-                scores.recall_at_5,
-                scores.mrr_at_10,
-                scores.mean_latency.as_secs_f64() * 1000.0,
-            );
+        ] {
+            print_row(name, mode, &score(&store, &queries, ranker)?, ingest);
         }
     }
     Ok(())
+}
+
+fn print_row(label: &str, mode: &str, scores: &Scores, ingest_secs: f64) {
+    println!(
+        "| {label} | {mode} | {:.3} | {:.3} | {:.3} | {ingest_secs:.2} | {:.1} |",
+        scores.recall_at_1,
+        scores.recall_at_5,
+        scores.mrr_at_10,
+        scores.mean_latency.as_secs_f64() * 1000.0,
+    );
 }
 
 fn read_queries(path: &Path) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
