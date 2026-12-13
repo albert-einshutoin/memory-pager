@@ -7,9 +7,14 @@
 
 /// Counts the tokens a model would see for `text`.
 ///
-/// [`crate::assemble`] re-counts the full rendered context with this counter
-/// and drops trailing snippets until it fits, so the budget holds even when
-/// counts are not additive across snippets (as with BPE merges).
+/// Contract with [`crate::assemble`]: any counter is accepted, including ones
+/// that are not additive across snippets (BPE merges) or that charge a fixed
+/// cost even for empty text. Assembly re-counts the full rendered context and
+/// drops trailing snippets until `count(render) <= budget`. If even the empty
+/// render exceeds the budget, assembly returns
+/// [`crate::Error::BudgetUnsatisfiable`]. So an `Ok` context never exceeds its
+/// budget. Per-snippet costs are summed with overflow checks; a sum that
+/// would overflow counts as over budget.
 pub trait TokenCounter {
     /// Stable id recorded in the assembled context, e.g. `utf8-bytes`.
     fn id(&self) -> &str;
@@ -17,11 +22,15 @@ pub trait TokenCounter {
     fn count(&self, text: &str) -> usize;
 }
 
-/// Conservative default: one token per UTF-8 byte.
+/// Default: one token per UTF-8 byte of the rendered context.
 ///
-/// For byte-level BPE tokenizers every token covers at least one byte of the
-/// input, so this never undercounts the text itself (special or chat-template
-/// tokens are outside the context and not counted).
+/// This is an upper bound only for byte-level tokenizers whose pre-processing
+/// adds no bytes to the input and that add no special tokens: then every token
+/// covers at least one input byte. It is **not** a bound in general. For
+/// example, GPT-2's `ByteLevel` pre-tokenizer with `add_prefix_space` turns
+/// `"\n"` (1 byte) into 2 tokens (`Ġ`, `Ċ`). Chat-template and special tokens
+/// are also outside this count. Use a model tokenizer counter (planned) when
+/// the exact count matters.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Utf8Bytes;
 

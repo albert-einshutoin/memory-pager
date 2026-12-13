@@ -19,5 +19,8 @@ Every snippet in a context is read back from the `.qzt` through
 never exceeds the token budget.
 
 Tokens are counted by a pluggable `TokenCounter`. The default, `utf8-bytes`,
-never undercounts a byte-level BPE tokenizer; `--token-counter chars` matches
-OneComp's "request chars". Model tokenizers are planned (see the design doc).
+counts one token per UTF-8 byte. That is an upper bound only for byte-level
+tokenizers whose pre-processing adds no bytes and that add no special tokens
+(GPT-2 with `add_prefix_space`, for example, makes `"\n"` two tokens).
+`--token-counter chars` matches OneComp's "request chars". Model tokenizers
+are planned (see the design doc).

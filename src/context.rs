@@ -127,7 +127,10 @@ impl Context {
 /// Greedy in rank order: a candidate that does not fit is skipped and smaller
 /// lower-ranked candidates may still fill the remainder. The full render is
 /// then re-counted and trailing snippets are dropped until it fits, so the
-/// budget also holds for counters that are not additive across snippets. Exact duplicates (same
+/// budget also holds for counters that are not additive across snippets. If
+/// the counter charges more than the budget for an empty render, assembly
+/// fails with [`Error::BudgetUnsatisfiable`] instead of returning a context
+/// over budget. Exact duplicates (same
 /// checksum) and ranges overlapping an included range are skipped. Any failed
 /// verification aborts assembly: a store that cannot prove its evidence yields
 /// no context.
@@ -140,7 +143,7 @@ pub fn assemble(
     let mut verifier = store.verifier();
     let mut seen_checksums = HashSet::new();
     let mut snippets: Vec<Snippet> = Vec::new();
-    let (mut used, mut over_budget, mut duplicate) = (0, 0, 0);
+    let (mut used, mut over_budget, mut duplicate) = (0_usize, 0, 0);
 
     for hit in store.search(query, options.max_candidates) {
         let overlaps = snippets
@@ -160,11 +163,14 @@ pub fn assemble(
             text,
         };
         let cost = counter.count(&snippet.render(snippets.len() + 1));
-        if used + cost > options.budget_tokens {
+        let Some(total) = used
+            .checked_add(cost)
+            .filter(|total| *total <= options.budget_tokens)
+        else {
             over_budget += 1;
             continue;
-        }
-        used += cost;
+        };
+        used = total;
         seen_checksums.insert(snippet.evidence.blake3);
         snippets.push(snippet);
     }
@@ -178,19 +184,29 @@ pub fn assemble(
         skipped_over_budget: over_budget,
         skipped_duplicate: duplicate,
     };
-    fit_to_budget(&mut context, counter);
+    fit_to_budget(&mut context, counter)?;
     Ok(context)
 }
 
 /// Re-counts the whole render and drops trailing snippets until it fits.
-fn fit_to_budget(context: &mut Context, counter: &dyn TokenCounter) {
+///
+/// Fails with [`Error::BudgetUnsatisfiable`] if even the empty render costs
+/// more than the budget, so an `Ok` context always satisfies
+/// `used_tokens <= budget_tokens`.
+fn fit_to_budget(context: &mut Context, counter: &dyn TokenCounter) -> Result<()> {
     loop {
         let used = counter.count(&context.render());
-        if used <= context.budget_tokens || context.snippets.is_empty() {
+        if used <= context.budget_tokens {
             context.used_tokens = used;
-            return;
+            return Ok(());
         }
-        context.snippets.pop();
+        if context.snippets.pop().is_none() {
+            return Err(Error::BudgetUnsatisfiable {
+                counter: context.token_counter.clone(),
+                budget: context.budget_tokens,
+                empty_cost: used,
+            });
+        }
         context.skipped_over_budget += 1;
     }
 }
@@ -269,7 +285,7 @@ mod tests {
         };
         assert!(Superadditive.count(&context.render()) > per_snippet);
 
-        fit_to_budget(&mut context, &Superadditive);
+        fit_to_budget(&mut context, &Superadditive).unwrap();
 
         assert_eq!(context.snippets.len(), 1);
         assert_eq!(context.skipped_over_budget, 1);

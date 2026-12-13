@@ -36,6 +36,13 @@ pub enum Error {
     StoreNotEmpty { path: PathBuf },
     /// The index was built by a different indexer than this build runs.
     IndexerMismatch { expected: String, actual: String },
+    /// The token counter charges more than the budget even for an empty
+    /// context, so no context can satisfy it.
+    BudgetUnsatisfiable {
+        counter: String,
+        budget: usize,
+        empty_cost: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -73,6 +80,14 @@ impl fmt::Display for Error {
             Self::IndexerMismatch { expected, actual } => write!(
                 f,
                 "index was built by indexer {actual} but this build runs {expected}; re-index required"
+            ),
+            Self::BudgetUnsatisfiable {
+                counter,
+                budget,
+                empty_cost,
+            } => write!(
+                f,
+                "token counter {counter} charges {empty_cost} tokens for an empty context, above the budget of {budget}"
             ),
         }
     }

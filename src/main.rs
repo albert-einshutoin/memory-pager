@@ -49,7 +49,8 @@ enum Command {
 /// Built-in token counters selectable from the CLI.
 #[derive(Clone, Copy, ValueEnum)]
 enum Counter {
-    /// One token per UTF-8 byte: never undercounts byte-level BPE.
+    /// One token per UTF-8 byte (a bound only for byte-level tokenizers that
+    /// add no bytes or special tokens; see the design doc).
     Utf8Bytes,
     /// One token per char: matches `OneComp` "request chars".
     Chars,

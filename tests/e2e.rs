@@ -350,3 +350,58 @@ fn cli_demonstrates_ingest_query_context() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("identity mismatch"));
 }
+
+/// Charges one token even for empty text.
+struct FixedCost;
+
+impl TokenCounter for FixedCost {
+    fn id(&self) -> &'static str {
+        "fixed-cost"
+    }
+
+    fn count(&self, text: &str) -> usize {
+        1 + text.len()
+    }
+}
+
+#[test]
+fn a_counter_with_fixed_cost_never_yields_a_context_over_budget() {
+    let (_dir, store) = ingest();
+    let result = assemble(&store, "disk full", options(0), &FixedCost);
+    assert!(matches!(
+        result,
+        Err(Error::BudgetUnsatisfiable {
+            budget: 0,
+            empty_cost: 1,
+            ..
+        })
+    ));
+
+    for budget in [1, 50, 400, 4000] {
+        let context = context_with(&store, "disk full", budget, &FixedCost);
+        assert_eq!(context.used_tokens(), FixedCost.count(&context.render()));
+        assert!(context.used_tokens() <= budget, "{budget}");
+    }
+}
+
+/// Charges `usize::MAX` for any non-empty text.
+struct Saturating;
+
+impl TokenCounter for Saturating {
+    fn id(&self) -> &'static str {
+        "saturating"
+    }
+
+    fn count(&self, text: &str) -> usize {
+        if text.is_empty() { 0 } else { usize::MAX }
+    }
+}
+
+#[test]
+fn huge_counts_do_not_overflow_the_budget_sum() {
+    let (_dir, store) = ingest();
+    let context = context_with(&store, "disk full", usize::MAX, &Saturating);
+    assert_eq!(context.snippets().len(), 1);
+    assert!(context.skipped_over_budget() >= 1);
+    assert_eq!(context.used_tokens(), usize::MAX);
+}
