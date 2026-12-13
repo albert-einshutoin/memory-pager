@@ -6,6 +6,7 @@
 //! Pager owns ingest orchestration, segmentation, indexing, ranking, evidence
 //! refs and context assembly. See `docs/DESIGN.md`.
 
+pub mod budget;
 pub mod context;
 pub mod error;
 pub mod evidence;
@@ -13,6 +14,7 @@ pub mod lexical;
 pub mod segment;
 pub mod store;
 
+pub use budget::{Chars, TokenCounter, Utf8Bytes};
 pub use context::{Context, ContextOptions, Snippet, assemble};
 pub use error::{Error, Result};
 pub use evidence::EvidenceRef;

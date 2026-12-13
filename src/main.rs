@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use memory_pager::context::DEFAULT_MAX_CANDIDATES;
-use memory_pager::{ContextOptions, Store, assemble};
+use memory_pager::{Chars, ContextOptions, Store, TokenCounter, Utf8Bytes, assemble};
 
 #[derive(Parser)]
 #[command(name = "memory-pager", version, about)]
@@ -30,17 +30,38 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         top_k: usize,
     },
-    /// Assemble a verified context under a char budget.
+    /// Assemble a verified context under a token budget.
     Context {
         query: String,
         #[arg(long, default_value_t = 2000)]
-        budget_chars: usize,
+        budget_tokens: usize,
+        /// How tokens are counted until a model tokenizer is configured.
+        #[arg(long, value_enum, default_value_t = Counter::Utf8Bytes)]
+        token_counter: Counter,
         #[arg(long, default_value_t = DEFAULT_MAX_CANDIDATES)]
         max_candidates: usize,
         /// Print the full context as JSON instead of rendered text.
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Built-in token counters selectable from the CLI.
+#[derive(Clone, Copy, ValueEnum)]
+enum Counter {
+    /// One token per UTF-8 byte: never undercounts byte-level BPE.
+    Utf8Bytes,
+    /// One token per char: matches `OneComp` "request chars".
+    Chars,
+}
+
+impl Counter {
+    fn counter(self) -> &'static dyn TokenCounter {
+        match self {
+            Self::Utf8Bytes => &Utf8Bytes,
+            Self::Chars => &Chars,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -74,25 +95,27 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Context {
             query,
-            budget_chars,
+            budget_tokens,
+            token_counter,
             max_candidates,
             json,
         } => {
             let store = Store::open(&cli.store)?;
             let options = ContextOptions {
-                budget_chars,
+                budget_tokens,
                 max_candidates,
             };
-            let context = assemble(&store, &query, options)?;
+            let context = assemble(&store, &query, options, token_counter.counter())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&context)?);
             } else {
                 print!("{}", context.render());
                 eprintln!(
-                    "# {} snippets, {}/{} chars, all verified via qzt; skipped {} over budget, {} duplicate",
+                    "# {} snippets, {}/{} tokens ({}), all verified via qzt; skipped {} over budget, {} duplicate",
                     context.snippets().len(),
-                    context.used_chars(),
-                    context.budget_chars(),
+                    context.used_tokens(),
+                    context.budget_tokens(),
+                    context.token_counter(),
                     context.skipped_over_budget(),
                     context.skipped_duplicate(),
                 );

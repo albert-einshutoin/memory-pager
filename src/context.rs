@@ -3,12 +3,14 @@
 //! Candidates come from [`Store::search`] in rank order. Each candidate's text
 //! is obtained only through [`crate::store::Verifier::verify`], so every
 //! snippet in a [`Context`] is byte-identical to verified QZT evidence. The
-//! rendered context never exceeds the char budget.
+//! rendered context never exceeds the token budget, as counted by the
+//! caller's [`TokenCounter`].
 
 use std::collections::HashSet;
 
 use serde::Serialize;
 
+use crate::budget::TokenCounter;
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceRef;
 use crate::store::Store;
@@ -19,8 +21,8 @@ pub const DEFAULT_MAX_CANDIDATES: usize = 64;
 /// Options for [`assemble`].
 #[derive(Debug, Clone, Copy)]
 pub struct ContextOptions {
-    /// Hard cap on `Context::render().chars().count()`.
-    pub budget_chars: usize,
+    /// Hard cap on the token count of `Context::render()`.
+    pub budget_tokens: usize,
     /// Ranked candidates to consider.
     pub max_candidates: usize,
 }
@@ -65,8 +67,9 @@ impl Snippet {
 #[derive(Debug, Clone, Serialize)]
 pub struct Context {
     query: String,
-    budget_chars: usize,
-    used_chars: usize,
+    token_counter: String,
+    budget_tokens: usize,
+    used_tokens: usize,
     snippets: Vec<Snippet>,
     skipped_over_budget: usize,
     skipped_duplicate: usize,
@@ -78,14 +81,19 @@ impl Context {
         &self.query
     }
 
-    /// The char budget.
-    pub fn budget_chars(&self) -> usize {
-        self.budget_chars
+    /// Id of the [`TokenCounter`] that measured the budget.
+    pub fn token_counter(&self) -> &str {
+        &self.token_counter
     }
 
-    /// Chars of [`Self::render`]; never above the budget.
-    pub fn used_chars(&self) -> usize {
-        self.used_chars
+    /// The token budget.
+    pub fn budget_tokens(&self) -> usize {
+        self.budget_tokens
+    }
+
+    /// Tokens of [`Self::render`] per the counter; never above the budget.
+    pub fn used_tokens(&self) -> usize {
+        self.used_tokens
     }
 
     /// Verified snippets in rank order.
@@ -103,7 +111,7 @@ impl Context {
         self.skipped_duplicate
     }
 
-    /// The text handed to a model. Its char count equals `used_chars`.
+    /// The text handed to a model. Its token count equals `used_tokens`.
     pub fn render(&self) -> String {
         self.snippets
             .iter()
@@ -113,14 +121,22 @@ impl Context {
     }
 }
 
-/// Assembles a context for `query` under `options.budget_chars`.
+/// Assembles a context for `query` under `options.budget_tokens`, counted by
+/// `counter`.
 ///
 /// Greedy in rank order: a candidate that does not fit is skipped and smaller
-/// lower-ranked candidates may still fill the remainder. Exact duplicates (same
+/// lower-ranked candidates may still fill the remainder. The full render is
+/// then re-counted and trailing snippets are dropped until it fits, so the
+/// budget also holds for counters that are not additive across snippets. Exact duplicates (same
 /// checksum) and ranges overlapping an included range are skipped. Any failed
 /// verification aborts assembly: a store that cannot prove its evidence yields
 /// no context.
-pub fn assemble(store: &Store, query: &str, options: ContextOptions) -> Result<Context> {
+pub fn assemble(
+    store: &Store,
+    query: &str,
+    options: ContextOptions,
+    counter: &dyn TokenCounter,
+) -> Result<Context> {
     let mut verifier = store.verifier();
     let mut seen_checksums = HashSet::new();
     let mut snippets: Vec<Snippet> = Vec::new();
@@ -143,8 +159,8 @@ pub fn assemble(store: &Store, query: &str, options: ContextOptions) -> Result<C
             score: hit.score,
             text,
         };
-        let cost = snippet.render(snippets.len() + 1).chars().count();
-        if used + cost > options.budget_chars {
+        let cost = counter.count(&snippet.render(snippets.len() + 1));
+        if used + cost > options.budget_tokens {
             over_budget += 1;
             continue;
         }
@@ -153,14 +169,30 @@ pub fn assemble(store: &Store, query: &str, options: ContextOptions) -> Result<C
         snippets.push(snippet);
     }
 
-    Ok(Context {
+    let mut context = Context {
         query: query.to_owned(),
-        budget_chars: options.budget_chars,
-        used_chars: used,
+        token_counter: counter.id().to_owned(),
+        budget_tokens: options.budget_tokens,
+        used_tokens: 0,
         snippets,
         skipped_over_budget: over_budget,
         skipped_duplicate: duplicate,
-    })
+    };
+    fit_to_budget(&mut context, counter);
+    Ok(context)
+}
+
+/// Re-counts the whole render and drops trailing snippets until it fits.
+fn fit_to_budget(context: &mut Context, counter: &dyn TokenCounter) {
+    loop {
+        let used = counter.count(&context.render());
+        if used <= context.budget_tokens || context.snippets.is_empty() {
+            context.used_tokens = used;
+            return;
+        }
+        context.snippets.pop();
+        context.skipped_over_budget += 1;
+    }
 }
 
 fn overlap(a: &EvidenceRef, b: &EvidenceRef) -> bool {
@@ -189,6 +221,60 @@ mod tests {
         assert!(overlap(&evidence(0, 10), &evidence(9, 5)));
         assert!(!overlap(&evidence(0, 10), &evidence(10, 5)));
         assert!(overlap(&evidence(u64::MAX, 2), &evidence(0, 1)));
+    }
+
+    /// Charges extra once a render holds more than one snippet, so per-snippet
+    /// costs undercount the whole render (like a non-additive tokenizer).
+    struct Superadditive;
+
+    impl TokenCounter for Superadditive {
+        fn id(&self) -> &'static str {
+            "superadditive"
+        }
+
+        fn count(&self, text: &str) -> usize {
+            let penalty = if text.matches("--- [").count() > 1 {
+                100
+            } else {
+                0
+            };
+            text.len() + penalty
+        }
+    }
+
+    fn snippet(offset: u64, text: &str) -> Snippet {
+        Snippet {
+            evidence: evidence(offset, text.len() as u64),
+            score: 1.0,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn fit_to_budget_drops_trailing_snippets_for_non_additive_counters() {
+        let snippets = vec![snippet(0, "alpha"), snippet(10, "beta")];
+        let per_snippet: usize = snippets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Superadditive.count(&s.render(i + 1)))
+            .sum();
+        let mut context = Context {
+            query: "q".into(),
+            token_counter: "superadditive".into(),
+            budget_tokens: per_snippet,
+            used_tokens: 0,
+            snippets,
+            skipped_over_budget: 0,
+            skipped_duplicate: 0,
+        };
+        assert!(Superadditive.count(&context.render()) > per_snippet);
+
+        fit_to_budget(&mut context, &Superadditive);
+
+        assert_eq!(context.snippets.len(), 1);
+        assert_eq!(context.skipped_over_budget, 1);
+        assert_eq!(context.used_tokens, Superadditive.count(&context.render()));
+        assert!(context.used_tokens <= context.budget_tokens);
     }
 
     #[test]

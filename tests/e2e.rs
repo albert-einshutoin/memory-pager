@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use memory_pager::store::{INDEX_FILE, QZT_FILE};
-use memory_pager::{Context, ContextOptions, Error, EvidenceRef, Store, assemble};
+use memory_pager::{
+    Chars, Context, ContextOptions, Error, EvidenceRef, Store, TokenCounter, Utf8Bytes, assemble,
+};
 use tempfile::TempDir;
 
 const QUERIES: &[&str] = &[
@@ -27,25 +29,41 @@ fn ingest() -> (TempDir, Store) {
     (dir, store)
 }
 
-fn context(store: &Store, query: &str, budget_chars: usize) -> Context {
-    let options = ContextOptions {
-        budget_chars,
+fn options(budget_tokens: usize) -> ContextOptions {
+    ContextOptions {
+        budget_tokens,
         max_candidates: 64,
-    };
-    assemble(store, query, options).unwrap()
+    }
+}
+
+fn context_with(
+    store: &Store,
+    query: &str,
+    budget_tokens: usize,
+    counter: &dyn TokenCounter,
+) -> Context {
+    assemble(store, query, options(budget_tokens), counter).unwrap()
+}
+
+fn context(store: &Store, query: &str, budget_tokens: usize) -> Context {
+    context_with(store, query, budget_tokens, &Utf8Bytes)
 }
 
 #[test]
 fn budget_is_never_exceeded() {
     let (_dir, store) = ingest();
     let mut non_empty = 0;
-    for query in QUERIES {
-        for budget in (0..=1500).step_by(7) {
-            let context = context(&store, query, budget);
-            let rendered = context.render().chars().count();
-            assert_eq!(rendered, context.used_chars(), "{query} @ {budget}");
-            assert!(rendered <= budget, "{query}: {rendered} > {budget}");
-            non_empty += usize::from(!context.snippets().is_empty());
+    let counters: [&dyn TokenCounter; 2] = [&Utf8Bytes, &Chars];
+    for counter in counters {
+        for query in QUERIES {
+            for budget in (0..=1500).step_by(7) {
+                let context = context_with(&store, query, budget, counter);
+                let used = counter.count(&context.render());
+                assert_eq!(context.token_counter(), counter.id());
+                assert_eq!(used, context.used_tokens(), "{query} @ {budget}");
+                assert!(used <= budget, "{query}: {used} > {budget}");
+                non_empty += usize::from(!context.snippets().is_empty());
+            }
         }
     }
     assert!(
@@ -92,28 +110,27 @@ fn every_snippet_round_trips_byte_exactly_through_qzt() {
 }
 
 #[test]
-fn char_budget_counts_chars_not_bytes() {
+fn the_token_counter_decides_what_fits() {
     const QUERY: &str = "ディスク 容量";
     let (_dir, store) = ingest();
     let full = context(&store, QUERY, 4000);
     let snippet = &full.snippets()[0];
     assert_eq!(snippet.evidence().doc_id, "notes/memo.ja.txt");
-    let cost = snippet.render(1).chars().count();
-    assert!(
-        snippet.render(1).len() > cost,
-        "multibyte text costs chars, not bytes"
-    );
-    assert_eq!(
-        context(&store, QUERY, cost).snippets()[0].evidence(),
-        snippet.evidence()
-    );
-    let short = context(&store, QUERY, cost - 1);
-    assert!(
-        short
+    let rendered = snippet.render(1);
+    let (bytes, chars) = (Utf8Bytes.count(&rendered), Chars.count(&rendered));
+    assert!(bytes > chars, "multibyte text costs more under utf8-bytes");
+
+    let fits = |counter: &dyn TokenCounter, budget: usize| {
+        context_with(&store, QUERY, budget, counter)
             .snippets()
             .iter()
-            .all(|s| s.evidence() != snippet.evidence())
-    );
+            .any(|s| s.evidence() == snippet.evidence())
+    };
+    assert!(fits(&Utf8Bytes, bytes));
+    assert!(!fits(&Utf8Bytes, bytes - 1));
+    assert!(fits(&Chars, chars));
+    assert!(!fits(&Chars, chars - 1));
+    assert!(!fits(&Utf8Bytes, chars), "a char budget would undercount");
 }
 
 #[test]
@@ -201,11 +218,7 @@ fn tampered_index_blocks_context_assembly() {
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
 
     let store = Store::open(&store_dir).unwrap();
-    let options = ContextOptions {
-        budget_chars: 4000,
-        max_candidates: 64,
-    };
-    assert!(assemble(&store, "disk full", options).is_err());
+    assert!(assemble(&store, "disk full", options(4000), &Utf8Bytes).is_err());
 }
 
 #[test]
@@ -304,11 +317,26 @@ fn cli_demonstrates_ingest_query_context() {
     assert!(query.status.success());
     assert_eq!(String::from_utf8_lossy(&query.stdout).lines().count(), 2);
 
-    let context = run(&["context", "disk full", "--budget-chars", "400"]);
+    let context = run(&["context", "disk full", "--budget-tokens", "400"]);
     assert!(context.status.success());
+    assert!(String::from_utf8_lossy(&context.stderr).contains("tokens (utf8-bytes)"));
     let text = String::from_utf8(context.stdout).unwrap();
     assert!(text.starts_with("--- [1] "));
-    assert!(text.chars().count() <= 400);
+    assert!(text.len() <= 400);
+
+    let chars = run(&[
+        "context",
+        "ディスク 容量",
+        "--budget-tokens",
+        "300",
+        "--token-counter",
+        "chars",
+        "--json",
+    ]);
+    assert!(chars.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&chars.stdout).unwrap();
+    assert_eq!(json["token_counter"], "chars");
+    assert!(json["used_tokens"].as_u64().unwrap() <= 300);
 
     let reingest = run(&["ingest", corpus().join("ops").to_str().unwrap()]);
     assert!(!reingest.status.success());
