@@ -2,7 +2,7 @@
 name = "memory-pager"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 description = "Retrieval and bounded LLM context assembly over QZT evidence containers"
 license = "MIT"
 publish = false

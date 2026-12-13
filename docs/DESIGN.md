@@ -30,11 +30,12 @@ The split with QZT was decided in qzt. Memory Pager follows it:
 
 ## 2. Language and stack
 
-**Decided (2026-12-13): Rust (edition 2024, MSRV 1.89).** qzt itself needs
-1.87; the default `candle` feature pulls `zip` 9.x through `candle-core`, and
-every `zip` release that `candle-core` 0.11 accepts needs 1.88 or newer (the
-locked 9.9.0 needs 1.89). CI checks the MSRV with and without default
-features.
+**Decided (2026-12-13): Rust (edition 2024, MSRV 1.94).** qzt itself needs
+1.87; the default `candle` feature raises the floor. Every `zip` release that
+`candle-core` 0.11 accepts needs 1.88 or newer (the locked 9.9.0 needs 1.89),
+and `candle-core` 0.11.1 calls `__cpuid_count` without `unsafe` on x86_64,
+which compiles only from 1.94. CI checks the MSRV on x86_64 Linux with and
+without default features.
 
 Reasons:
 
