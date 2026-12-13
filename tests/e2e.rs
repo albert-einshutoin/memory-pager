@@ -721,7 +721,7 @@ fn cli_flags_a_configured_model_over_a_lexical_only_index() {
         &["query", "disk full", "--mode", "lexical"],
     );
     assert!(lexical.status.success(), "{lexical:?}");
-    assert!(!lexical.stdout.is_empty());
+    assert_ne!(lexical.stdout, [] as [u8; 0]);
 
     assert!(run("hash-ngram-v1", &["reindex"]).status.success());
     assert!(
