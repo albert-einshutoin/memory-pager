@@ -4,13 +4,26 @@ Memory Pager: retrieval and bounded LLM context assembly over evidence stored
 losslessly in [QZT](https://github.com/albert-einshutoin/qzt) containers.
 Memory Pager uses QZT; QZT does not depend on Memory Pager.
 
-Status: early skeleton. Lexical (BM25) retrieval only, no embeddings, no
-network. Design and open decisions: [docs/DESIGN.md](docs/DESIGN.md).
+Status: early skeleton. Hybrid retrieval: BM25 plus local Japanese-capable
+embeddings (default `cl-nagoya/ruri-v3-130m`, run in-process with `candle`;
+swappable). No network at run time. Design and open decisions:
+[docs/DESIGN.md](docs/DESIGN.md); model choice:
+[docs/embedding-candidates.md](docs/embedding-candidates.md).
 
 ```sh
-cargo run -- --store /tmp/mp ingest tests/fixtures/corpus
-cargo run -- --store /tmp/mp query "disk full"
-cargo run -- --store /tmp/mp context "disk full log archives" --budget-tokens 600
+# Model files are fetched once, by you, at a pinned revision (~510 MiB).
+scripts/fetch-model.sh ruri-v3-130m ~/.cache/memory-pager/models
+export MEMORY_PAGER_MODELS=~/.cache/memory-pager/models
+
+cargo run --release -- --store /tmp/mp ingest tests/fixtures/corpus
+cargo run --release -- --store /tmp/mp query "disk full"
+cargo run --release -- --store /tmp/mp context "ディスクの空きがない" --budget-tokens 600
+
+# Switch models: set the embedder, then rebuild the index from the .qzt.
+MEMORY_PAGER_EMBEDDER=ruri-v3-30m cargo run --release -- --store /tmp/mp reindex
+
+# Lexical only, no model files:
+cargo run -- --store /tmp/mp-lex ingest tests/fixtures/corpus --embedder none
 cargo test
 ```
 

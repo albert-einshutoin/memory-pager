@@ -1,77 +1,163 @@
-# Embedding model candidates (Japanese, local)
+# Embedding model choice (Japanese, local)
 
-Decision context: DESIGN.md §9.1 (2026-12-13). Japanese support is required,
-inference stays local, and there is no hosted vector DB. **No model is chosen
-here.** This is a shortlist to evaluate, with sources. Sources were accessed on
-2026-12-13. Claims we could not confirm from a primary source (model card,
-official repo, paper) are marked **(unverified)**.
+Context: DESIGN.md §9.1. Japanese support is required, inference stays local,
+and there is no hosted embedding API or hosted vector DB. Embedders are
+swappable (`src/embed/`); this page records which model is the default and
+why. Sources were accessed on 2026-12-13. Claims we could not confirm from a
+primary source (model card, official repo, paper) are marked
+**(unverified)**.
 
-## Yardstick caveat
+## Decision rule (written before the local eval)
 
-The JMTEB GitHub README no longer hosts its own leaderboard and points to the
-MTEB leaderboard instead, which we did not read. The JMTEB figures below are
-therefore v1-style scores taken from model cards and from one third-party run
-(secon.dev). They do **not** come from a single official table, and versions
-must not be mixed. For example, a later card (sarashina-embedding-v2-1b) lists
-ruri-v3-310m at 75.85 avg / 76.03 retrieval, while the ruri card lists 77.24 /
-81.89. Before picking a model, run our own Japanese retrieval eval on one
-harness (DESIGN.md §9.2).
+1. **Gates.** A model must pass both, or it is out:
+   - its license allows commercial use and redistribution of outputs, and
+     fits an MIT project whose users download the weights themselves (the
+     repo never ships weights);
+   - it runs locally from Rust without Python and without a network at query
+     time, on CPU / Apple Silicon.
+2. **Primary metric: JMTEB retrieval** (the task Memory Pager does), from one
+   consistent source table where possible.
+3. **Within 1.0 retrieval point, prefer the smaller / faster model.**
+4. **Our local eval must confirm the pick:** no clear regression against the
+   runner-up we could run.
 
-## Candidates
+Outcome: **`cl-nagoya/ruri-v3-130m`** is the default. Reasons are in
+[Decision](#decision).
 
-| Model (Hugging Face id) | Params / dims / max seq | License | Japanese evidence (JMTEB v1-style avg / retrieval) | Local Rust path |
-|---|---|---|---|---|
-| `cl-nagoya/ruri-v3-310m` | 315M / 768 / 8192 | Apache-2.0 | 77.24 / 81.89 [1] | Community ONNX `onnx-community/ruri-v3-310m-ONNX` via `ort` [12]. Running its ModernBERT-based architecture through `ort` or `candle` is **(unverified)**. |
-| `cl-nagoya/ruri-v3-130m` | 132M / 512 / 8192 (seq **unverified**) | Apache-2.0 | 76.55 / 81.89 [1] | Same pattern as 310m **(unverified)** |
-| `cl-nagoya/ruri-v3-70m` | 70M / 384 / 8192 (seq **unverified**) | Apache-2.0 | 75.48 / 79.96 [1] | Same pattern **(unverified)** |
-| `cl-nagoya/ruri-v3-30m` | 37M / 256 / 8192 (seq **unverified**) | Apache-2.0 | 74.51 / 78.08 [1] | Same pattern **(unverified)** |
-| `intfloat/multilingual-e5-large` | 560M / 1024 **(unverified)** / 512 **(unverified)** | MIT | 71.65 / 70.98 [1] | Official ONNX in repo; listed in `fastembed-rs` [11] |
-| `intfloat/multilingual-e5-base` | 278M / 768 **(unverified)** / 512 **(unverified)** | MIT | 70.12 / 68.21 [1] | Official ONNX; `fastembed-rs` [11] |
-| `intfloat/multilingual-e5-small` | 118M / 384 **(unverified)** / 512 **(unverified)** | MIT | 69.52 / 67.27 [1] | Official ONNX; `fastembed-rs` [11] |
-| `BAAI/bge-m3` | ~568M **(unverified)** / 1024 / 8192 | MIT | JMTEB not confirmed, and not measured by us. MIRACL-ja Dense 72.8 nDCG@10 (mGTE paper, Table 20) [13]; the card shows MIRACL only as an image [6]. | Official ONNX; `ggml-org/bge-m3-Q8_0-GGUF`; `fastembed-rs` [6][11] |
-| `Qwen/Qwen3-Embedding-0.6B` | 596M / up to 1024 (MRL) / 32k | Apache-2.0 | Retrieval 72.81, avg n/a. The author of the run calls the figure possibly low [9]. | `fastembed-rs` (candle `qwen3` feature) [11]; `onnx-community/Qwen3-Embedding-0.6B-ONNX` |
-| `pkshatech/GLuCoSE-base-ja-v2` | 133M / 768 / 512 | Apache-2.0 | 72.23 / 73.36 [4] | No ONNX in repo; BERT-style export should be easy **(unverified)** |
-| `pfnet/plamo-embedding-1b` | 1.05B / 2048 / 4096 | Apache-2.0 | 76.10 / 79.94 [3] | The only official path we confirmed is Python (`trust_remote_code`). Other paths, e.g. an unofficial Core ML conversion [14], are not evaluated. |
+## Comparison
 
-## Notes
+JMTEB columns are v1-style scores from the ruri-v3 model card table [1]
+unless noted. Local eval: `eval/ja` (40 docs, 40 paraphrased queries, all
+written for this project), release build, candle CPU (no Accelerate), this
+Mac, one run. "Not run locally (disk)" means the model did not fit the
+free-space gate for downloads (≥ 10 GiB + model size + 1 GiB), so only its
+public scores are used.
 
-- **ruri-v3** is the strongest permissively licensed Japanese family found.
-  - 130m equals 310m on retrieval, so it is the likely size/quality sweet spot.
-  - 30m is the low-resource tier.
-  - ONNX comes from community repos only, so we must pin the revision and check its outputs against the reference model.
-- **multilingual-e5** has the easiest Rust path (official ONNX plus
-  `fastembed-rs`), but its Japanese retrieval is clearly below ruri-v3. Use it
-  as the evaluation baseline; it is not a final pick.
-- **bge-m3** has broad runtime support. JMTEB is not confirmed and we have not
-  measured it; the only Japanese figure we cite is MIRACL-ja Dense 72.8
-  nDCG@10 from the mGTE paper [13]. Include it only if our own eval supports it.
-- **Qwen3-Embedding-0.6B** has a permissive license and long context, but its
-  only JMTEB figure is provisional [9]. Queries need an instruction prefix.
-- **GLuCoSE-base-ja-v2** is small with a 512-token limit. It is a fallback if
-  ruri's runtime path fails.
-- **plamo-embedding-1b** has good scores and is 1B parameters. The only
-  official path we confirmed is Python (`trust_remote_code`); other paths,
-  e.g. an unofficial Core ML conversion [14], are not evaluated.
+| Model | Params / dims | Weights (f32 safetensors) | JMTEB avg / retrieval | Local R@1 / R@5 / MRR@10 (semantic) | Ingest 40 docs / query latency | License | MIT project, user-downloaded weights |
+|---|---|---|---|---|---|---|---|
+| **`cl-nagoya/ruri-v3-130m`** (default) | 132M / 512 | 504 MiB | 76.55 / **81.89** [1] | 0.950 / 1.000 / 0.975 | 1.28 s / 39 ms | Apache-2.0 [1] | Compatible. No limit on commercial use or on redistributing embeddings. Keep the NOTICE if weights are ever redistributed (we don't). |
+| `cl-nagoya/ruri-v3-30m` (second, selectable) | 37M / 256 | 140 MiB | 74.51 / 78.08 [1] | 1.000 / 1.000 / 1.000 | 0.25 s / 10 ms | Apache-2.0 [15] | Compatible (as above). |
+| `cl-nagoya/ruri-v3-310m` | 315M / 768 | 1.2 GiB | 77.24 / 81.89 [1] | not run locally (disk) | — | Apache-2.0 [1] | Compatible. |
+| `cl-nagoya/ruri-v3-70m` | 70M / 384 | 267 MiB | 75.48 / 79.96 [1] | not run (between 30m and 130m) | — | Apache-2.0 | Compatible. |
+| `pfnet/plamo-embedding-1b` | 1.05B / 2048 | ~4 GiB **(unverified)** | 76.10 / 79.94 [3] | not run (gate: Python-only path) | — | Apache-2.0 [3] | Compatible, but fails the runtime gate. |
+| `pkshatech/GLuCoSE-base-ja-v2` | 133M / 768 | — | 72.23 / 73.36 [4] | not run (below ruri-v3-30m publicly) | — | Apache-2.0 [4] | Compatible. |
+| `Qwen/Qwen3-Embedding-0.6B` | 596M / ≤1024 | — | n/a / 72.81 (third party, possibly low) [9] | not run locally (disk) | — | Apache-2.0 | Compatible. |
+| `BAAI/bge-m3` | ~568M / 1024 | — | no JMTEB; MIRACL-ja dense 72.8 nDCG@10 [13] | not run locally (disk) | — | MIT [6] | Compatible. |
+| `intfloat/multilingual-e5-large` | 560M / 1024 | — | 71.65 / 70.98 [1] | not run locally (disk) | — | MIT | Compatible. |
+| `intfloat/multilingual-e5-small` (baseline) | 118M / 384 | 449 MiB | 69.52 / 67.27 [1] | not run locally (disk) | — | MIT | Compatible. |
+| BM25 (no model) | — | — | — | 0.000 / 0.000 / 0.000 | 0.01 s / <0.1 ms | — | — |
+| `hash-ngram-v1` (CI fake, not a model) | — / 256 | — | — | 0.200 / 0.325 / 0.265 | 0.01 s / <0.1 ms | — | — |
 
-## Not shortlisted
+Excluded by the license gate (restricts commercial use, or the use and
+redistribution of outputs):
 
-- `sbintuitions/sarashina-embedding-v1-1b` (and v2): the Sarashina Model
-  NonCommercial License [2], plus 1.22B parameters.
-- `jinaai/jina-embeddings-v3`: CC-BY-NC-4.0, from the card metadata [10].
-- `google/embeddinggemma-300m`: Gemma terms, gated download [5]. Its JMTEB
-  v1-style avg is 58.10 and retrieval 42.18, per secon.dev; we saw only a
-  search summary of that post **(unverified)**. The qzt plan named
-  "EmbeddingGemma 2". We found no primary source for a model by that name
-  **(unverified)**, so it would need its own evidence before it is shortlisted.
-- `Alibaba-NLP/gte-multilingual-base`: Apache-2.0. The mGTE paper reports
-  Japanese retrieval numbers, MLDR-ja 52.1 and MIRACL-ja 65.8 nDCG@10 [13];
-  these are not JMTEB, so they are not comparable with the table above. The
-  card states native support in `transformers>=5.18.0` [7]. We found no ONNX
-  in the repo. Kept as a low priority only.
+- `sbintuitions/sarashina-embedding-v1-1b` and v2: Sarashina Model
+  NonCommercial License [2]. Ruled out for an MIT project with commercial use.
+- `jinaai/jina-embeddings-v3`: CC-BY-NC-4.0 [10]. Non-commercial only.
+- `google/embeddinggemma-300m`: Gemma Terms of Use, gated download [5]. Use
+  is bound by Google's Prohibited Use Policy, and every downstream user must
+  accept those terms too, so it is not a plain open license next to MIT. Its
+  public JMTEB retrieval (42.18, secon.dev) is also far below ruri
+  **(unverified)**.
+
+Not shortlisted for score reasons: `Alibaba-NLP/gte-multilingual-base`
+(Apache-2.0; MIRACL-ja 65.8, MLDR-ja 52.1 nDCG@10 [13], no JMTEB).
+
+### Notes on the numbers
+
+- **Local eval saturates.** It is 40 single-passage docs with one relevant doc
+  per query. ruri-v3-130m misses two queries at rank 1, and both are still at
+  rank ≤ 5 ("レプリカの同期が追いついていない" ranks d02 above d12; "オフィスの緑の
+  世話" ranks d35 above d38). ruri-v3-30m gets all 40. A 1-query difference
+  on 40 queries is noise. The eval shows that both models work end to end on
+  Japanese text BM25 cannot match at all. It cannot separate 30m from 130m;
+  JMTEB (thousands of queries over six retrieval sets) can.
+- **BM25 scores 0** because its tokenizer splits on non-alphanumerics, so an
+  unspaced Japanese sentence is one token (DESIGN.md §9.2, CJK tokenisation).
+  Hybrid therefore equals semantic on this set. Hybrid is still the default
+  mode because it helps when queries share exact tokens with the text
+  (identifiers, English words, numbers), as in the English e2e fixtures.
+- **Speed** is the mean wall time over all queries, on CPU, release build, without `--features accelerate`. Times include embedding the
+  query.
+- **Yardstick caveat.** The JMTEB GitHub README now points to the MTEB
+  leaderboard, which we did not read. The scores above come from model cards
+  plus one third-party run [9], not from one official table. Scores from
+  different JMTEB versions must not be mixed: a later card
+  (sarashina-embedding-v2-1b) lists ruri-v3-310m at 75.85 / 76.03, while the
+  ruri card lists 77.24 / 81.89.
+
+## Decision
+
+**Default: `cl-nagoya/ruri-v3-130m` at revision `e3114c6e…`.**
+
+- **Gates.** Apache-2.0, so it passes the license gate: commercial use and
+  distribution of embeddings are allowed, and nothing blocks the public MIT
+  release. Users fetch the weights with `scripts/fetch-model.sh`; the repo
+  stores only SHA-256 pins. It runs in-process through candle, with no Python
+  or network.
+- **Primary metric.** It has the highest JMTEB retrieval (81.89) among
+  models that pass the gates, tied with ruri-v3-310m.
+- **Tie rule.** 310m is +0.69 avg and ±0 retrieval at 2.4× the weights
+  (1.2 GiB). On average retrieval and the rule it loses to the smaller 130m.
+  Per dataset the two trade places (jagovfaqs 76.64 vs 77.88, jaqket 73.28 vs
+  70.39, mrtydi 47.43 vs 49.07) [1]. 310m was not run locally (disk). If
+  long-document or FAQ-style retrieval matters more than size later, 310m is
+  the swap to try: it is the same architecture and needs only a registry
+  entry.
+- **vs. ruri-v3-30m.** 130m is +3.81 retrieval on JMTEB, beyond the 1-point
+  tie band, at ~4× the latency (39 vs 10 ms/query here, both well under
+  interactive limits). The local eval cannot separate them (see notes), so it
+  does not overturn the public margin. 30m stays registered as the low-resource
+  option: `--embedder ruri-v3-30m` or `MEMORY_PAGER_EMBEDDER=ruri-v3-30m`, then
+  `reindex`.
+
+## Runtime: candle
+
+`candle` 0.11 (pure Rust) loads the official `model.safetensors` and
+`tokenizer.json` through the `tokenizers` crate. It ships the ModernBERT
+architecture that ruri-v3 uses, so no conversion step and no third-party ONNX
+export are needed.
+
+- `ort` was not chosen. It would need a community ONNX export of ruri-v3
+  [12] (another artifact to pin and check) and the ONNX Runtime native
+  library.
+- A sidecar process was not chosen. It would bring back Python or a second
+  runtime, and an IPC hop on every query.
+
+The cost of candle is build time and binary size, so it sits behind the
+default-on `candle` cargo feature. `--no-default-features` builds a
+lexical-only binary. `--features accelerate` turns on Apple Accelerate BLAS.
+
+Correctness checks (`tests/models.rs`, run with `MEMORY_PAGER_MODELS` set):
+the 5×5 similarity matrix printed on the ruri-v3-130m card is reproduced
+within 2e-3, and batched embeddings equal one-at-a-time embeddings. Batches
+are built so padding never exceeds half of ModernBERT's 128-token local
+attention window. Past that point a padded position has no visible key, and
+its NaN leaks into real tokens.
+
+## Default token counter
+
+Unchanged: `utf8-bytes`. The embedder's tokenizer counts what the *embedder*
+reads. The context budget counts what the *LLM reader* reads, which is a
+different model (DESIGN.md §6). Following the embedder's tokenizer would
+measure the wrong thing, so the model-tokenizer counter stays a separate
+feature.
+
+## Reproduce
+
+```sh
+scripts/fetch-model.sh ruri-v3-130m <models-dir>
+scripts/fetch-model.sh ruri-v3-30m  <models-dir>   # optional
+MEMORY_PAGER_MODELS=<models-dir> cargo run --release --example ja_eval -- \
+    hash-ngram-v1 ruri-v3-30m ruri-v3-130m
+```
+
+The eval texts in `eval/ja/` were written for this project and are under the
+repository's MIT license; none are scraped or copied.
 
 ## Sources
 
-1. https://huggingface.co/cl-nagoya/ruri-v3-310m (card with the JMTEB comparison table)
+1. https://huggingface.co/cl-nagoya/ruri-v3-130m and https://huggingface.co/cl-nagoya/ruri-v3-310m (cards with the same JMTEB comparison table and per-dataset retrieval)
 2. https://huggingface.co/sbintuitions/sarashina-embedding-v1-1b and https://huggingface.co/sbintuitions/sarashina-embedding-v2-1b
 3. https://huggingface.co/pfnet/plamo-embedding-1b
 4. https://huggingface.co/pkshatech/GLuCoSE-base-ja-v2
@@ -85,6 +171,9 @@ harness (DESIGN.md §9.2).
 12. https://huggingface.co/onnx-community/ruri-v3-310m-ONNX
 13. https://arxiv.org/html/2407.19669 (mGTE paper; Japanese rows in its MLDR and MIRACL tables, incl. Table 20)
 14. https://huggingface.co/masahiroid/plamo-embedding-1b-coreml (unofficial, not evaluated)
+15. https://huggingface.co/cl-nagoya/ruri-v3-30m
 
-License and file-listing facts were also checked through the Hugging Face model
-API (`https://huggingface.co/api/models/<id>`) for each id above.
+License, revision, file sizes and LFS SHA-256 values were read from the
+Hugging Face model API (`https://huggingface.co/api/models/<id>` and
+`.../tree/<revision>`). The SHA-256 of every file we load was checked again
+locally after download.
