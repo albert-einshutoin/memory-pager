@@ -11,9 +11,24 @@ publish = false
 # Pinned to an exact commit of the public qzt repository (v0.1 technical
 # preview, main after #353). Bump deliberately; see docs/DESIGN.md.
 qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "169e21ae77070f8f0f3b382137794e1ee826cb76" }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Local embedding inference (feature `candle`, on by default). No network and
+# no Python: weights and tokenizer files are read from a local directory.
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
+candle-transformers = { version = "0.11", optional = true }
+tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
+# Model files are pinned by SHA-256, the digest Hugging Face publishes as the
+# LFS oid, so pins can be checked against upstream without downloading.
+sha2 = { version = "0.10", optional = true }
+
+[features]
+default = ["candle"]
+candle = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:sha2"]
+# Apple Accelerate BLAS for faster CPU inference on macOS.
+accelerate = ["candle", "candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
 
 [dev-dependencies]
 tempfile = "3"

@@ -6,7 +6,8 @@ use std::process::Command;
 
 use memory_pager::store::{INDEX_FILE, QZT_FILE};
 use memory_pager::{
-    Chars, Context, ContextOptions, Error, EvidenceRef, Store, TokenCounter, Utf8Bytes, assemble,
+    Chars, Context, ContextOptions, Embedder, Error, EvidenceRef, HashEmbedder, Ranker, Store,
+    TokenCounter, Utf8Bytes, assemble,
 };
 use tempfile::TempDir;
 
@@ -25,7 +26,7 @@ fn corpus() -> PathBuf {
 
 fn ingest() -> (TempDir, Store) {
     let dir = TempDir::new().unwrap();
-    let store = Store::ingest(&corpus(), &dir.path().join("store")).unwrap();
+    let store = Store::ingest(&corpus(), &dir.path().join("store"), None).unwrap();
     (dir, store)
 }
 
@@ -42,7 +43,14 @@ fn context_with(
     budget_tokens: usize,
     counter: &dyn TokenCounter,
 ) -> Context {
-    assemble(store, query, options(budget_tokens), counter).unwrap()
+    assemble(
+        store,
+        query,
+        Ranker::Lexical,
+        options(budget_tokens),
+        counter,
+    )
+    .unwrap()
 }
 
 fn context(store: &Store, query: &str, budget_tokens: usize) -> Context {
@@ -147,7 +155,11 @@ fn duplicate_content_is_included_once() {
 }
 
 fn some_ref(store: &Store) -> EvidenceRef {
-    store.search("disk full", 1).remove(0).evidence
+    store
+        .search("disk full", 1, Ranker::Lexical)
+        .unwrap()
+        .remove(0)
+        .evidence
 }
 
 #[test]
@@ -218,7 +230,16 @@ fn tampered_index_blocks_context_assembly() {
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
 
     let store = Store::open(&store_dir).unwrap();
-    assert!(assemble(&store, "disk full", options(4000), &Utf8Bytes).is_err());
+    assert!(
+        assemble(
+            &store,
+            "disk full",
+            Ranker::Lexical,
+            options(4000),
+            &Utf8Bytes
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -243,7 +264,7 @@ fn non_utf8_input_is_rejected() {
     fs::create_dir(&input).unwrap();
     fs::write(input.join("bad.bin"), [0xff, 0xfe, 0x00]).unwrap();
     assert!(matches!(
-        Store::ingest(&input, &dir.path().join("store")),
+        Store::ingest(&input, &dir.path().join("store"), None),
         Err(Error::NotUtf8 { .. })
     ));
 }
@@ -254,11 +275,11 @@ fn ingest_is_deterministic_and_skips_its_own_store() {
     let input = dir.path().join("input");
     fs::create_dir(&input).unwrap();
     fs::write(input.join("a.txt"), "alpha beta\n\ngamma\n").unwrap();
-    let first = Store::ingest(&input, &dir.path().join("first")).unwrap();
-    let second = Store::ingest(&input, &dir.path().join("second")).unwrap();
+    let first = Store::ingest(&input, &dir.path().join("first"), None).unwrap();
+    let second = Store::ingest(&input, &dir.path().join("second"), None).unwrap();
     assert_eq!(first.index().evidence, second.index().evidence);
 
-    let inside = Store::ingest(&input, &input.join(".memory-pager")).unwrap();
+    let inside = Store::ingest(&input, &input.join(".memory-pager"), None).unwrap();
     assert_eq!(inside.index().documents.len(), 1);
     assert_eq!(inside.index().evidence, first.index().evidence);
 }
@@ -274,7 +295,7 @@ fn ingest_refuses_to_overwrite_an_existing_store() {
     fs::create_dir(&other).unwrap();
     fs::write(other.join("new.txt"), "different evidence\n").unwrap();
     assert!(matches!(
-        Store::ingest(&other, &store_dir),
+        Store::ingest(&other, &store_dir, None),
         Err(Error::StoreNotEmpty { .. })
     ));
     assert_eq!(fs::read(store_dir.join(QZT_FILE)).unwrap(), before);
@@ -303,15 +324,24 @@ fn cli_demonstrates_ingest_query_context() {
     let store = dir.path().join("store");
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+            .env_remove("MEMORY_PAGER_MODELS")
+            .env_remove("MEMORY_PAGER_EMBEDDER")
             .arg("--store")
             .arg(&store)
             .args(args)
             .output()
             .unwrap()
     };
-    let ingest = run(&["ingest", corpus().to_str().unwrap()]);
+    let ingest = run(&[
+        "ingest",
+        corpus().to_str().unwrap(),
+        "--embedder",
+        "hash-ngram-v1",
+    ]);
     assert!(ingest.status.success(), "{ingest:?}");
-    assert!(String::from_utf8_lossy(&ingest.stdout).contains("ingested 4 documents"));
+    let summary = String::from_utf8_lossy(&ingest.stdout);
+    assert!(summary.contains("ingested 4 documents"), "{summary}");
+    assert!(summary.contains("embedder: hash-ngram-v1"), "{summary}");
 
     let query = run(&["query", "disk full", "--top-k", "2"]);
     assert!(query.status.success());
@@ -338,7 +368,15 @@ fn cli_demonstrates_ingest_query_context() {
     assert_eq!(json["token_counter"], "chars");
     assert!(json["used_tokens"].as_u64().unwrap() <= 300);
 
-    let reingest = run(&["ingest", corpus().join("ops").to_str().unwrap()]);
+    let lexical = run(&["query", "disk full", "--mode", "lexical"]);
+    assert!(lexical.status.success());
+
+    let reingest = run(&[
+        "ingest",
+        corpus().join("ops").to_str().unwrap(),
+        "--embedder",
+        "none",
+    ]);
     assert!(!reingest.status.success());
     assert!(String::from_utf8_lossy(&reingest.stderr).contains("not empty"));
 
@@ -367,7 +405,7 @@ impl TokenCounter for FixedCost {
 #[test]
 fn a_counter_with_fixed_cost_never_yields_a_context_over_budget() {
     let (_dir, store) = ingest();
-    let result = assemble(&store, "disk full", options(0), &FixedCost);
+    let result = assemble(&store, "disk full", Ranker::Lexical, options(0), &FixedCost);
     assert!(matches!(
         result,
         Err(Error::BudgetUnsatisfiable {
@@ -405,7 +443,13 @@ fn budget_unsatisfiable_only_when_the_fitted_context_is_empty() {
     assert_eq!(context.snippets().len(), 1);
     assert_eq!(context.used_tokens(), 1);
 
-    let result = assemble(&store, "zzzqqq-no-such-term", options(1), &EmptyCostsMore);
+    let result = assemble(
+        &store,
+        "zzzqqq-no-such-term",
+        Ranker::Lexical,
+        options(1),
+        &EmptyCostsMore,
+    );
     assert!(matches!(
         result,
         Err(Error::BudgetUnsatisfiable {
@@ -436,4 +480,212 @@ fn huge_counts_do_not_overflow_the_budget_sum() {
     assert_eq!(context.snippets().len(), 1);
     assert!(context.skipped_over_budget() >= 1);
     assert_eq!(context.used_tokens(), usize::MAX);
+}
+
+fn ingest_embedded(embedder: &dyn Embedder) -> (TempDir, Store) {
+    let dir = TempDir::new().unwrap();
+    let store = Store::ingest(&corpus(), &dir.path().join("store"), Some(embedder)).unwrap();
+    (dir, store)
+}
+
+#[test]
+fn embedded_store_ranks_semantically_and_hybrid_with_verified_context() {
+    let embedder = HashEmbedder::new();
+    let (_dir, store) = ingest_embedded(&embedder);
+    let embedding = store.index().embedding.as_ref().unwrap();
+    assert_eq!(embedding.embedder, *embedder.info());
+    assert_eq!(embedding.vectors.len(), store.index().passages.len());
+
+    for ranker in [Ranker::Semantic(&embedder), Ranker::Hybrid(&embedder)] {
+        let hits = store.search("disk full alert", 5, ranker).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
+        for budget in [0, 120, 400, 2000] {
+            let context = assemble(
+                &store,
+                "ディスク容量の警告",
+                ranker,
+                options(budget),
+                &Utf8Bytes,
+            )
+            .unwrap();
+            assert!(context.used_tokens() <= budget);
+            for snippet in context.snippets() {
+                assert_eq!(
+                    store.verify(snippet.evidence()).unwrap(),
+                    snippet.text().as_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hybrid_fuses_lexical_and_semantic_ranks() {
+    let embedder = HashEmbedder::new();
+    let (_dir, store) = ingest_embedded(&embedder);
+    let lexical = store.search("disk full", 1, Ranker::Lexical).unwrap();
+    let hybrid = store
+        .search("disk full", 64, Ranker::Hybrid(&embedder))
+        .unwrap();
+    // A passage ranked first by both lists scores 2/(60+1); one listed by
+    // only one ranking can score at most 1/61.
+    assert!(hybrid[0].score <= 2.0 / 61.0 + 1e-12);
+    assert!(hybrid.iter().any(|hit| hit.evidence == lexical[0].evidence));
+}
+
+#[test]
+fn changing_the_embedder_requires_a_reindex() {
+    let original = HashEmbedder::new();
+    let (dir, store) = ingest_embedded(&original);
+    let store_dir = dir.path().join("store");
+    let qzt_before = fs::read(store_dir.join(QZT_FILE)).unwrap();
+
+    let replacement = HashEmbedder::with_dims(128);
+    for ranker in [Ranker::Semantic(&replacement), Ranker::Hybrid(&replacement)] {
+        assert!(matches!(
+            store.search("disk full", 3, ranker),
+            Err(Error::EmbedderMismatch { .. })
+        ));
+    }
+    let error = assemble(
+        &store,
+        "disk full",
+        Ranker::Hybrid(&replacement),
+        options(400),
+        &Utf8Bytes,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("re-index required"), "{error}");
+
+    let store = Store::reindex(&store_dir, Some(&replacement)).unwrap();
+    assert_eq!(store.embedder_info(), Some(replacement.info()));
+    assert_eq!(
+        store
+            .search("disk full", 3, Ranker::Hybrid(&replacement))
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(matches!(
+        store.search("disk full", 3, Ranker::Semantic(&original)),
+        Err(Error::EmbedderMismatch { .. })
+    ));
+    assert_eq!(fs::read(store_dir.join(QZT_FILE)).unwrap(), qzt_before);
+
+    let lexical_only = Store::reindex(&store_dir, None).unwrap();
+    assert!(lexical_only.embedder_info().is_none());
+    assert!(matches!(
+        lexical_only.search("disk full", 3, Ranker::Semantic(&replacement)),
+        Err(Error::NoEmbeddings)
+    ));
+}
+
+#[test]
+fn reindex_refuses_a_tampered_evidence_file() {
+    let (dir, _store) = ingest_embedded(&HashEmbedder::new());
+    let store_dir = dir.path().join("store");
+    let qzt_path = store_dir.join(QZT_FILE);
+    let mut bytes = fs::read(&qzt_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    fs::write(&qzt_path, bytes).unwrap();
+    assert!(matches!(
+        Store::reindex(&store_dir, None),
+        Err(Error::StoreIdentityMismatch { .. })
+    ));
+}
+
+#[test]
+fn index_vectors_that_do_not_match_passages_are_refused() {
+    let (dir, _store) = ingest_embedded(&HashEmbedder::new());
+    let store_dir = dir.path().join("store");
+    let index_path = store_dir.join(INDEX_FILE);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    index["embedding"]["vectors"].as_array_mut().unwrap().pop();
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    assert!(matches!(
+        Store::open(&store_dir),
+        Err(Error::UnsupportedIndex(_))
+    ));
+}
+
+#[test]
+fn cli_flags_a_model_change_and_reindex_clears_it() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+            .env_remove("MEMORY_PAGER_MODELS")
+            .env("MEMORY_PAGER_EMBEDDER", "hash-ngram-v1")
+            .arg("--store")
+            .arg(&store)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ingest = run(&["ingest", corpus().to_str().unwrap()]);
+    assert!(ingest.status.success(), "{ingest:?}");
+    assert!(run(&["query", "disk full"]).status.success());
+
+    // Switching the configured model without re-indexing is flagged.
+    let switched = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+            .env_remove("MEMORY_PAGER_MODELS")
+            .env("MEMORY_PAGER_EMBEDDER", "ruri-v3-30m")
+            .arg("--store")
+            .arg(&store)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for command in ["query", "context"] {
+        let output = switched(&[command, "disk full"]);
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("re-index required"), "{stderr}");
+        assert!(stderr.contains("hash-ngram-v1"), "{stderr}");
+    }
+    assert!(
+        switched(&["query", "disk full", "--mode", "lexical"])
+            .status
+            .success()
+    );
+
+    // Simulate a build whose pinned model revision moved on.
+    let index_path = store.join(INDEX_FILE);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    index["embedding"]["embedder"]["revision"] = "0".into();
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+
+    let stale = run(&["context", "disk full"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("re-index required"));
+    assert!(
+        run(&["query", "disk full", "--mode", "lexical"])
+            .status
+            .success()
+    );
+
+    let reindex = run(&["reindex"]);
+    assert!(reindex.status.success(), "{reindex:?}");
+    assert!(String::from_utf8_lossy(&reindex.stdout).contains("re-indexed 4 documents"));
+    assert!(
+        run(&["context", "disk full", "--mode", "semantic"])
+            .status
+            .success()
+    );
+
+    let model = run(&["reindex", "--embedder", "ruri-v3-130m"]);
+    assert!(!model.status.success());
+    assert!(String::from_utf8_lossy(&model.stderr).contains("MEMORY_PAGER_MODELS"));
+    let unknown = run(&["reindex", "--embedder", "no-such-model"]);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown embedder"));
+    assert!(
+        run(&["query", "disk full", "--mode", "hybrid"])
+            .status
+            .success()
+    );
 }

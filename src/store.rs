@@ -2,7 +2,7 @@
 //!
 //! The `.qzt` file holds the original bytes and is never rewritten by
 //! retrieval work. `index.json` is derived data (passages, terms, refs) and can
-//! be rebuilt from the container at any time.
+//! be rebuilt from the container at any time ([`Store::reindex`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::embed::{self, Embedder, EmbedderInfo, TextKind};
 use crate::error::{Error, Result, io_at};
 use crate::evidence::{self, EvidenceRef, checksum_from, to_hex};
 use crate::lexical::{self, Bm25};
@@ -21,8 +22,11 @@ pub const QZT_FILE: &str = "evidence.qzt";
 pub const INDEX_FILE: &str = "index.json";
 /// Index format tag.
 pub const INDEX_FORMAT: &str = "memory-pager-index";
-/// Index format version.
-pub const INDEX_FORMAT_VERSION: u32 = 1;
+/// Index format version. v2 added the optional `embedding` section; older
+/// indexes are not read, only rebuilt by [`Store::reindex`].
+pub const INDEX_FORMAT_VERSION: u32 = 2;
+/// Reciprocal rank fusion constant for [`Ranker::Hybrid`] (Cormack et al.).
+pub const RRF_K: f64 = 60.0;
 
 /// Derived index over one evidence container.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +37,27 @@ pub struct Index {
     pub indexer: IndexerInfo,
     pub documents: Vec<DocumentRecord>,
     pub passages: Vec<PassageRecord>,
+    /// Passage vectors and the embedder that made them, if any.
+    pub embedding: Option<EmbeddingIndex>,
+}
+
+/// Passage vectors (one per passage, in passage order) plus the identity of
+/// the embedder that produced them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingIndex {
+    pub embedder: EmbedderInfo,
+    pub vectors: Vec<Vec<f32>>,
+}
+
+/// How [`Store::search`] ranks passages.
+#[derive(Clone, Copy)]
+pub enum Ranker<'a> {
+    /// BM25 over the lexical terms.
+    Lexical,
+    /// Cosine similarity between the query vector and passage vectors.
+    Semantic(&'a dyn Embedder),
+    /// Reciprocal rank fusion of the lexical and semantic rankings.
+    Hybrid(&'a dyn Embedder),
 }
 
 /// Identity of the `.qzt` file the index was built from.
@@ -128,8 +153,10 @@ impl Store {
     /// `<store>/index.json`, then reopens the store with identity checks.
     ///
     /// `store_dir` must not exist or must be empty: a written container is
-    /// immutable, so ingest never replaces an existing store.
-    pub fn ingest(input: &Path, store_dir: &Path) -> Result<Self> {
+    /// immutable, so ingest never replaces an existing store. With an
+    /// `embedder`, every passage is also embedded and the vectors are stored
+    /// with the embedder's identity.
+    pub fn ingest(input: &Path, store_dir: &Path, embedder: Option<&dyn Embedder>) -> Result<Self> {
         fs::create_dir_all(store_dir).map_err(io_at(store_dir))?;
         let has_entries = fs::read_dir(store_dir)
             .map_err(io_at(store_dir))?
@@ -164,39 +191,14 @@ impl Store {
             .document_spans(spans)
             .pack(&packed)?;
         let container_id = qzt::QztReader::open(&container)?.info().container_id;
-
-        let passages = sources
-            .iter()
-            .zip(&documents)
-            .flat_map(|((doc_id, text), doc)| {
-                segment::passages(text).into_iter().map(move |range| {
-                    let bytes = &text.as_bytes()[range.clone()];
-                    PassageRecord {
-                        evidence: EvidenceRef {
-                            container_id,
-                            doc_id: doc_id.clone(),
-                            offset: doc.offset + range.start as u64,
-                            length: bytes.len() as u64,
-                            blake3: evidence::blake3(bytes),
-                        },
-                        terms: lexical::term_counts(&text[range]),
-                    }
-                })
-            })
-            .collect();
-        let index = Index {
-            format: INDEX_FORMAT.to_owned(),
-            format_version: INDEX_FORMAT_VERSION,
-            evidence: EvidenceFile {
-                file: QZT_FILE.to_owned(),
-                container_id,
-                file_blake3: evidence::blake3(&container),
-                qzt_version: qzt::version().to_owned(),
-            },
-            indexer: IndexerInfo::lexical(),
-            documents,
-            passages,
+        let evidence_file = EvidenceFile {
+            file: QZT_FILE.to_owned(),
+            container_id,
+            file_blake3: evidence::blake3(&container),
+            qzt_version: qzt::version().to_owned(),
         };
+        let texts: Vec<&str> = sources.iter().map(|(_, text)| text.as_str()).collect();
+        let index = build_index(evidence_file, documents, &texts, embedder)?;
 
         write_atomic(&store_dir.join(QZT_FILE), &container)?;
         write_atomic(
@@ -226,23 +228,17 @@ impl Store {
                 actual: index.indexer.describe(),
             });
         }
-        let qzt_path = store_dir.join(&index.evidence.file);
-        let bytes = fs::read(&qzt_path).map_err(io_at(&qzt_path))?;
-        let actual = evidence::blake3(&bytes);
-        if actual != index.evidence.file_blake3 {
-            return Err(Error::StoreIdentityMismatch {
-                expected: to_hex(&index.evidence.file_blake3),
-                actual: to_hex(&actual),
-            });
+        if let Some(embedding) = &index.embedding {
+            let dims = embedding.embedder.dims;
+            if embedding.vectors.len() != index.passages.len()
+                || embedding.vectors.iter().any(|vector| vector.len() != dims)
+            {
+                return Err(Error::UnsupportedIndex(
+                    "embedding vectors do not match the passages".to_owned(),
+                ));
+            }
         }
-        let reader = qzt::QztReader::open(bytes)?;
-        let container_id = reader.info().container_id;
-        if container_id != index.evidence.container_id {
-            return Err(Error::ContainerMismatch {
-                expected: to_hex(&index.evidence.container_id),
-                actual: to_hex(&container_id),
-            });
-        }
+        let reader = open_evidence(store_dir, &index.evidence)?;
         Ok(Self {
             dir: store_dir.to_owned(),
             index,
@@ -260,17 +256,98 @@ impl Store {
         &self.index
     }
 
-    /// Ranks passages for `query` and returns at most `limit` hits.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
-        let bm25 = Bm25::new(self.index.passages.iter().map(|p| &p.terms));
-        bm25.rank(query)
+    /// Rebuilds `index.json` from the documents in `evidence.qzt`, each read
+    /// back through `read_document_verified`, re-segmenting and re-embedding
+    /// them with `embedder` (or none). The `.qzt` file is not touched.
+    ///
+    /// Only the index's evidence identity and document list are trusted, and
+    /// both are verified against the container, so this also upgrades an
+    /// index written by another indexer, embedder or index format version.
+    pub fn reindex(store_dir: &Path, embedder: Option<&dyn Embedder>) -> Result<Self> {
+        /// The fields every index format version shares.
+        #[derive(Deserialize)]
+        struct Anchor {
+            format: String,
+            evidence: EvidenceFile,
+            documents: Vec<DocumentRecord>,
+        }
+        let index_path = store_dir.join(INDEX_FILE);
+        let anchor: Anchor =
+            serde_json::from_slice(&fs::read(&index_path).map_err(io_at(&index_path))?)?;
+        if anchor.format != INDEX_FORMAT {
+            return Err(Error::UnsupportedIndex(anchor.format));
+        }
+        let reader = open_evidence(store_dir, &anchor.evidence)?;
+        let texts = anchor
+            .documents
+            .iter()
+            .map(|doc| {
+                let bytes =
+                    reader.read_document_verified(&doc.doc_id, &checksum_from(doc.blake3))?;
+                String::from_utf8(bytes).map_err(|_| Error::SnippetNotUtf8 {
+                    doc_id: doc.doc_id.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let index = build_index(anchor.evidence, anchor.documents, &texts, embedder)?;
+        write_atomic(&index_path, &serde_json::to_vec_pretty(&index)?)?;
+        Self::open(store_dir)
+    }
+
+    /// Identity of the embedder that made the index vectors, if any.
+    pub fn embedder_info(&self) -> Option<&EmbedderInfo> {
+        self.index
+            .embedding
+            .as_ref()
+            .map(|embedding| &embedding.embedder)
+    }
+
+    /// Ranks passages for `query` with `ranker` and returns at most `limit`
+    /// hits, best first.
+    ///
+    /// Semantic and hybrid ranking fail with [`Error::NoEmbeddings`] when the
+    /// index has no vectors, and with [`Error::EmbedderMismatch`] unless the
+    /// query embedder's identity equals the one recorded in the index.
+    pub fn search(&self, query: &str, limit: usize, ranker: Ranker<'_>) -> Result<Vec<Hit>> {
+        let order = match ranker {
+            Ranker::Lexical => self.lexical(query),
+            Ranker::Semantic(embedder) => self.semantic(query, embedder)?,
+            Ranker::Hybrid(embedder) => {
+                reciprocal_rank_fusion(&[self.lexical(query), self.semantic(query, embedder)?])
+            }
+        };
+        Ok(order
             .into_iter()
             .take(limit)
             .map(|(index, score)| Hit {
                 evidence: self.index.passages[index].evidence.clone(),
                 score,
             })
-            .collect()
+            .collect())
+    }
+
+    fn lexical(&self, query: &str) -> Vec<(usize, f64)> {
+        Bm25::new(self.index.passages.iter().map(|p| &p.terms)).rank(query)
+    }
+
+    fn semantic(&self, query: &str, embedder: &dyn Embedder) -> Result<Vec<(usize, f64)>> {
+        let embedding = self.index.embedding.as_ref().ok_or(Error::NoEmbeddings)?;
+        if embedder.info() != &embedding.embedder {
+            return Err(Error::EmbedderMismatch {
+                index: embedding.embedder.describe(),
+                query: embedder.info().describe(),
+            });
+        }
+        let query = embed_checked(embedder, &[query], TextKind::Query)?.remove(0);
+        let mut scored: Vec<(usize, f64)> = embedding
+            .vectors
+            .iter()
+            .enumerate()
+            .map(|(index, vector)| (index, f64::from(embed::cosine(&query, vector))))
+            .collect();
+        sort_ranked(&mut scored);
+        Ok(scored)
     }
 
     /// A verifier that caches verified documents across refs.
@@ -342,6 +419,108 @@ impl Verifier<'_> {
         }
         Ok(bytes)
     }
+}
+
+/// Segments documents, extracts lexical terms and (optionally) embeds every
+/// passage. `texts[i]` is the verified text of `documents[i]`.
+fn build_index(
+    evidence_file: EvidenceFile,
+    documents: Vec<DocumentRecord>,
+    texts: &[&str],
+    embedder: Option<&dyn Embedder>,
+) -> Result<Index> {
+    let container_id = evidence_file.container_id;
+    let mut passages = Vec::new();
+    let mut passage_texts = Vec::new();
+    for (doc, text) in documents.iter().zip(texts) {
+        for range in segment::passages(text) {
+            let passage = &text[range.clone()];
+            passages.push(PassageRecord {
+                evidence: EvidenceRef {
+                    container_id,
+                    doc_id: doc.doc_id.clone(),
+                    offset: doc.offset + range.start as u64,
+                    length: passage.len() as u64,
+                    blake3: evidence::blake3(passage.as_bytes()),
+                },
+                terms: lexical::term_counts(passage),
+            });
+            passage_texts.push(passage);
+        }
+    }
+    let embedding = embedder
+        .map(|embedder| {
+            Ok::<_, Error>(EmbeddingIndex {
+                embedder: embedder.info().clone(),
+                vectors: embed_checked(embedder, &passage_texts, TextKind::Document)?,
+            })
+        })
+        .transpose()?;
+    Ok(Index {
+        format: INDEX_FORMAT.to_owned(),
+        format_version: INDEX_FORMAT_VERSION,
+        evidence: evidence_file,
+        indexer: IndexerInfo::lexical(),
+        documents,
+        passages,
+        embedding,
+    })
+}
+
+/// Embeds `texts`, refusing output whose shape disagrees with the embedder's
+/// declared identity.
+fn embed_checked(embedder: &dyn Embedder, texts: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
+    let vectors = embedder.embed(texts, kind)?;
+    let dims = embedder.info().dims;
+    if vectors.len() != texts.len() || vectors.iter().any(|vector| vector.len() != dims) {
+        return Err(Error::Embedding(format!(
+            "{} returned vectors of the wrong count or length",
+            embedder.info().name
+        )));
+    }
+    Ok(vectors)
+}
+
+/// Sorts best first, ties broken by passage index.
+fn sort_ranked(ranked: &mut [(usize, f64)]) {
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
+/// Fuses rankings: each passage scores `sum 1 / (RRF_K + rank)` over the
+/// rankings it appears in (rank starts at 1).
+fn reciprocal_rank_fusion(rankings: &[Vec<(usize, f64)>]) -> Vec<(usize, f64)> {
+    let mut fused: HashMap<usize, f64> = HashMap::new();
+    for ranking in rankings {
+        for (rank, (index, _)) in ranking.iter().enumerate() {
+            *fused.entry(*index).or_insert(0.0) += 1.0 / (RRF_K + (rank + 1) as f64);
+        }
+    }
+    let mut fused: Vec<(usize, f64)> = fused.into_iter().collect();
+    sort_ranked(&mut fused);
+    fused
+}
+
+/// Reads the `.qzt` file named by `evidence` and checks its BLAKE3 and
+/// container id against the index.
+fn open_evidence(store_dir: &Path, expected: &EvidenceFile) -> Result<qzt::QztReader> {
+    let qzt_path = store_dir.join(&expected.file);
+    let bytes = fs::read(&qzt_path).map_err(io_at(&qzt_path))?;
+    let actual = evidence::blake3(&bytes);
+    if actual != expected.file_blake3 {
+        return Err(Error::StoreIdentityMismatch {
+            expected: to_hex(&expected.file_blake3),
+            actual: to_hex(&actual),
+        });
+    }
+    let reader = qzt::QztReader::open(bytes)?;
+    let container_id = reader.info().container_id;
+    if container_id != expected.container_id {
+        return Err(Error::ContainerMismatch {
+            expected: to_hex(&expected.container_id),
+            actual: to_hex(&container_id),
+        });
+    }
+    Ok(reader)
 }
 
 /// Reads every regular file under `root` as `(doc_id, text)`, sorted by id.
