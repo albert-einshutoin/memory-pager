@@ -30,7 +30,11 @@ The split with QZT was decided in qzt. Memory Pager follows it:
 
 ## 2. Language and stack
 
-**Decided (2026-12-13): Rust (edition 2024, MSRV 1.87, matching qzt).**
+**Decided (2026-12-13): Rust (edition 2024, MSRV 1.89).** qzt itself needs
+1.87; the default `candle` feature pulls `zip` 9.x through `candle-core`, and
+every `zip` release that `candle-core` 0.11 accepts needs 1.88 or newer (the
+locked 9.9.0 needs 1.89). CI checks the MSRV with and without default
+features.
 
 Reasons:
 
@@ -71,7 +75,7 @@ No network at runtime: model files are fetched once, by the user, with
 
 ```text
             ┌──────────────────────── Memory Pager ────────────────────────┐
- files ──▶  │ Ingest ─▶ Segmenter ─▶ Indexer (lexical now, embedder later)  │
+ files ──▶  │ Ingest ─▶ Segmenter ─▶ Indexer (BM25 + optional embedder)     │
             │   │                         │                                 │
             │   ▼ spans                    ▼ passage records + refs         │
             │ ┌──────────┐            Index (derived, rebuildable)          │
@@ -531,7 +535,7 @@ eval binary would call with N = `--context-chars`. Plan:
 
 ## 10. 日本語サマリ
 
-- **役割分担**: QZT は原本を lossless に保存し、partial restore と検証を担う。Memory Pager は ingest、分割、索引（今は BM25、将来は embedding）、ランキング、evidence ref、予算内の LLM context 組み立てを担う。依存は Memory Pager → QZT の一方向。
+- **役割分担**: QZT は原本を lossless に保存し、partial restore と検証を担う。Memory Pager は ingest、分割、索引（BM25 と、設定時は embedding による semantic / hybrid）、ランキング、evidence ref、予算内の LLM context 組み立てを担う。依存は Memory Pager → QZT の一方向。
 - **言語**: Rust に決定（2026-12-13）。qzt が Rust crate なので、検証経路を qzt 自身のコードのまま in-process で通せる。embedding は `Embedder` trait の後ろに置き、既定モデルは `candle`（pure Rust）で in-process 実行する。
 - **データモデル**: evidence ref は `container_id`、`doc_id`、論理 byte の `offset`/`length`、BLAKE3 を持つ。store は `.qzt` のファイル全体の BLAKE3 と container id で index と束縛する。index は派生データで、.qzt を書き換えずに再生成できる。
 - **検証**: `read_range_verified` と `read_document_verified` の両方を通し、範囲が文書内にあって文書の同じ位置と一致する場合だけ採用する。失敗したら context を返さない（fail closed）。
