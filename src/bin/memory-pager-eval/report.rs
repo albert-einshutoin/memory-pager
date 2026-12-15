@@ -128,9 +128,10 @@ pub fn render(result: &Value) -> String {
     let _ = writeln!(out, "## Comparability\n");
     if published {
         out.push_str(concat!(
-            "Corpus SHA-256, observation ids, seed and `--context-chars` match the published LogHub ",
-            "run, so OneComp's published column is shown. The two systems still measure different ",
-            "things in some rows; the last column says which.\n\n",
+            "The corpus SHA-256 matches the LogHub files qzt #353 pinned (OneComp publishes no ",
+            "corpus hash), and the total chars, observation ids, seed and `--context-chars` match ",
+            "the published run, so OneComp's published column is shown. The two systems still ",
+            "measure different things in some rows; the last column says which.\n\n",
         ));
     } else {
         out.push_str("OneComp's published column is not shown because:\n\n");
@@ -290,7 +291,7 @@ fn recall_cell(set: &Value) -> String {
     if to_needle["count"].as_u64().unwrap_or(0) > 0 {
         let _ = write!(
             cell,
-            "; chars to needle p50 {}, max {}",
+            "; chars to end of hit snippet p50 {}, max {} (hits only)",
             n(&to_needle["p50"]),
             n(&to_needle["max"])
         );

@@ -89,8 +89,9 @@ impl PathSpec<'_> {
 }
 
 /// Runs one path. `corpus_dir` holds one file per observation, named by its
-/// id; stores are created under `work_dir`. `before_timing` runs before each
-/// timed phase (it waits out other timing jobs).
+/// id; stores are created under `work_dir`. `before_timing` runs at the start
+/// of each timed phase (it waits out other timing jobs, or fails when a guard
+/// cannot be checked).
 pub fn run_path(
     items: &[Observation],
     corpus_dir: &Path,
@@ -98,11 +99,11 @@ pub fn run_path(
     path: &PathSpec<'_>,
     sets: &[QuerySet],
     settings: Settings,
-    before_timing: &dyn Fn(),
+    before_timing: &dyn Fn() -> Result<()>,
 ) -> Result<Value> {
     let label = path.label();
     eprintln!("[{label}] ingest");
-    before_timing();
+    before_timing()?;
     let store_dir = work_dir.join(format!("{label}-store"));
     let started = Instant::now();
     let store = Store::ingest(corpus_dir, &store_dir, path.embedder())?;
@@ -110,6 +111,7 @@ pub fn run_path(
     let mut ingest_warm = Vec::new();
     for repeat in 1..=settings.ingest_repeats {
         let dir = work_dir.join(format!("{label}-store-repeat-{repeat}"));
+        before_timing()?;
         let started = Instant::now();
         let again = Store::ingest(corpus_dir, &dir, path.embedder())?;
         ingest_warm.push(ms(started));
@@ -121,13 +123,14 @@ pub fn run_path(
     }
 
     let catalog = catalog(&store, items);
+    before_timing()?;
     let reconstruction = reconstruction(&store, items)?;
     let mut rankers = Vec::new();
     for (name, ranker) in path.rankers() {
         let mut set_results = Vec::new();
         for set in sets {
             eprintln!("[{label}/{name}] {} queries", set.kind.name());
-            before_timing();
+            before_timing()?;
             set_results.push(run_set(&store_dir, items, set, ranker, settings)?);
         }
         rankers.push(json!({ "ranker": name, "sets": set_results }));
@@ -225,8 +228,11 @@ pub struct Outcome {
     pub rank: Option<usize>,
     /// The needle appears in some snippet, from any observation.
     pub found_anywhere: bool,
-    /// Rendered chars up to and including the snippet at `rank`: the smallest
-    /// budget that would still have carried the needle in this ranking.
+    /// Rendered chars (headers included) from the start of the context to
+    /// the end of the snippet at `rank`; `None` on a miss. This is the
+    /// smallest budget that would still have carried the hit snippet in this
+    /// ranking, not the needle's start offset. The JSON key stays
+    /// `chars_to_needle` so earlier `result.json` files read the same.
     pub chars_to_needle: Option<usize>,
 }
 
@@ -289,6 +295,7 @@ fn run_set(
 ) -> Result<Value> {
     let (mut open, mut query_cold, mut assemble_cold) = (Vec::new(), Vec::new(), Vec::new());
     let mut outcomes = Vec::new();
+    let mut cold_contexts = Vec::new();
     for query in &set.queries {
         let started = Instant::now();
         let store = Store::open(store_dir)?;
@@ -302,6 +309,7 @@ fn run_set(
             &items[query.observation],
             settings.context_chars,
         )?);
+        cold_contexts.push(fingerprint(&context));
     }
 
     let store = Store::open(store_dir)?;
@@ -310,13 +318,14 @@ fn run_set(
     }
     let (mut query_warm, mut assemble_warm) = (Vec::new(), Vec::new());
     for _ in 0..settings.warm_rounds {
-        for (query, cold) in set.queries.iter().zip(&outcomes) {
+        for (query, cold) in set.queries.iter().zip(&cold_contexts) {
             let (query_ms, assemble_ms, context) = timed_query(&store, query, ranker, settings)?;
             query_warm.push(query_ms);
             assemble_warm.push(assemble_ms);
             // Ranking and assembly are deterministic; a different warm result
-            // would make the cold quality figures meaningless.
-            if Chars.count(&context.render()) != cold.request_chars {
+            // would make the cold quality figures meaningless. The rendered
+            // text and the evidence refs (order included) must both match.
+            if &fingerprint(&context) != cold {
                 return Err("a warm run assembled a different context than the cold run".into());
             }
         }
@@ -338,6 +347,16 @@ fn run_set(
             },
         }),
     ))
+}
+
+/// What a warm context must reproduce from its cold run.
+fn fingerprint(context: &Context) -> (String, Vec<EvidenceRef>) {
+    let refs = context
+        .snippets()
+        .iter()
+        .map(|s| s.evidence().clone())
+        .collect();
+    (context.render(), refs)
 }
 
 fn timed_query(

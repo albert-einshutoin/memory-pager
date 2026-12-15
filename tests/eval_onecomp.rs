@@ -176,3 +176,26 @@ fn refuses_a_non_empty_output_dir() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("must be new or empty"));
     assert_eq!(fs::read_to_string(dir.path().join("keep")).unwrap(), "x");
 }
+
+#[test]
+fn a_guard_that_cannot_be_checked_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    fs::write(&plain, "x").unwrap();
+    let out = dir.path().join("out");
+    // stat fails with ENOTDIR here; treating that as "absent" would time
+    // phases the report then calls guarded.
+    let output = eval(&[
+        "--output-dir",
+        out.to_str().unwrap(),
+        "--observations",
+        "2",
+        "--body-chars",
+        "200",
+        "--wait-while-exists",
+        plain.join("guard").to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot check guard"));
+    assert!(!out.join("result.json").exists());
+}

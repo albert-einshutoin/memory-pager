@@ -95,7 +95,8 @@ struct OnecompArgs {
     #[arg(long, default_value_t = 5)]
     warm_rounds: usize,
     /// Before each timed phase, wait while this file exists (another timing
-    /// job runs). Repeatable. Only "absent before every phase" is recorded.
+    /// job runs). Repeatable. Only a missing file counts as absent; a path
+    /// that cannot be checked (e.g. under a regular file) stops the run.
     #[arg(long = "wait-while-exists")]
     guards: Vec<PathBuf>,
 }
@@ -128,7 +129,7 @@ fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
     let corpus_dir = work.join("corpus");
     write_corpus(&items, &corpus_dir)?;
     let guard = || wait_for_guards(&args.guards);
-    guard();
+    guard()?;
     let load_before = load_average();
     eprintln!("measuring {} observations ({mode})", items.len());
 
@@ -142,7 +143,7 @@ fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
         &guard,
     )?];
     for name in &args.embedders {
-        guard();
+        guard()?;
         let started = Instant::now();
         let embedder = embed::load(name, args.models_dir.as_deref())?;
         let load_ms = started.elapsed().as_secs_f64() * 1_000.0;
@@ -273,10 +274,29 @@ fn prepare_output_dir(dir: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn wait_for_guards(guards: &[PathBuf]) {
-    while guards.iter().any(|guard| guard.exists()) {
+/// Waits while any guard file exists.
+fn wait_for_guards(guards: &[PathBuf]) -> Result<(), Box<dyn Error>> {
+    loop {
+        let mut present = false;
+        for guard in guards {
+            present |= guard_present(guard)?;
+        }
+        if !present {
+            return Ok(());
+        }
         eprintln!("another timing job is running; checking again in 60 s");
         std::thread::sleep(GUARD_POLL);
+    }
+}
+
+/// Only `NotFound` means absent. Any other stat error (`ENOTDIR`, no
+/// permission) leaves the guard unknown, and timing while another job may
+/// run would record a figure the report claims was guarded.
+fn guard_present(guard: &Path) -> Result<bool, Box<dyn Error>> {
+    match fs::metadata(guard) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot check guard {}: {e}", guard.display()).into()),
     }
 }
 
@@ -285,6 +305,10 @@ fn wait_for_guards(guards: &[PathBuf]) {
 // 169e21ae77070f8f0f3b382137794e1ee826cb76 (qzt PR #353), MIT OR Apache-2.0,
 // used under MIT. memory-pager: added RAM, OS version, features, threads and
 // the timing guard.
+
+/// What `--wait-while-exists` checked, phase by phase.
+const GUARD_CHECKED: &str = "guard files checked and absent at the start of each ingest (cold and \
+     warm), model load, restore pass and query set";
 
 /// Machine facts without host names, user names or paths.
 fn environment(load_before: &str, guarded: bool) -> Value {
@@ -309,7 +333,7 @@ fn environment(load_before: &str, guarded: bool) -> Value {
         "rayon_num_threads": std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
         "load_average_before": load_before,
         "load_average_after": load_average(),
-        "timing_guard": if guarded { "guard file absent before every timed phase" } else { "none" },
+        "timing_guard": if guarded { GUARD_CHECKED } else { "none" },
     })
 }
 
@@ -373,4 +397,21 @@ fn command_line(program: &str, args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_guard_is_absent_and_an_unreadable_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(wait_for_guards(&[dir.path().join("missing")]).is_ok());
+
+        // A path below a regular file fails with ENOTDIR, not NotFound.
+        let file = dir.path().join("plain");
+        fs::write(&file, "x").unwrap();
+        let err = wait_for_guards(&[file.join("guard")]).unwrap_err();
+        assert!(err.to_string().contains("cannot check guard"), "{err}");
+    }
 }

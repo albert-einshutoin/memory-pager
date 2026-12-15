@@ -165,8 +165,9 @@ mod tests {
     #[test]
     fn partial_drops_digit_tokens_and_keeps_the_message() {
         assert_eq!(
-            partial_query("081110 135645 13 INFO dfs.DataBlockScanner: Verification succeeded"),
-            "INFO dfs.DataBlockScanner: Verification succeeded"
+            // Made-up line in the LogHub shape; corpus text stays out of the repo.
+            partial_query("251216 093012 42 WARN mp.PageCache: slot 7 eviction deferred"),
+            "WARN mp.PageCache: slot eviction deferred"
         );
     }
 
