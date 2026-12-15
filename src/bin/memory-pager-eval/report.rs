@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn pinned_loghub_run_shows_published_figures() {
         let result = pinned_loghub_result();
-        assert!(mismatches(&result["corpus"]).is_empty());
+        assert_eq!(mismatches(&result["corpus"]), Vec::<String>::new());
         let report = render(&result);
         assert!(report.contains("| OneComp published |"), "{report}");
         assert!(report.contains("6392"));

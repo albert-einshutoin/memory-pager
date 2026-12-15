@@ -121,11 +121,12 @@ impl Sha256 {
             self.compress(&block);
             self.buffered = 0;
         }
-        let mut blocks = data.chunks_exact(64);
-        for block in &mut blocks {
-            self.compress(block.try_into().expect("64-byte block"));
+        // memory-pager: `as_chunks` instead of `chunks_exact` (clippy
+        // `chunks_exact_to_as_chunks`); same blocks, no fallible conversion.
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
         }
-        let rest = blocks.remainder();
         self.buffer[..rest.len()].copy_from_slice(rest);
         self.buffered = rest.len();
     }
@@ -151,8 +152,9 @@ impl Sha256 {
     #[allow(clippy::many_single_char_names)] // FIPS 180-4 names.
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0_u32; 64];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(word.try_into().expect("4-byte word"));
+        // memory-pager: `as_chunks` instead of `chunks_exact`, as above.
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
