@@ -1,0 +1,178 @@
+//! End-to-end check of `memory-pager-eval onecomp` on small corpora, with the
+//! model-free `hash-ngram-v1` embedder so CI needs no weights.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn eval(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_memory-pager-eval"))
+        .arg("onecomp")
+        .args(args)
+        .output()
+        .expect("run memory-pager-eval")
+}
+
+fn run_ok(args: &[&str], out: &Path) -> Value {
+    let mut all = vec!["--output-dir", out.to_str().unwrap()];
+    all.extend_from_slice(args);
+    let output = eval(&all);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!out.join("work").exists(), "stores are removed");
+    serde_json::from_str(&fs::read_to_string(out.join("result.json")).unwrap()).unwrap()
+}
+
+fn sets(result: &Value) -> Vec<(String, &Value)> {
+    let mut out = Vec::new();
+    for path in result["paths"].as_array().unwrap() {
+        for ranker in path["rankers"].as_array().unwrap() {
+            for set in ranker["sets"].as_array().unwrap() {
+                let label = format!(
+                    "{}/{}/{}",
+                    path["path"].as_str().unwrap(),
+                    ranker["ranker"].as_str().unwrap(),
+                    set["set"].as_str().unwrap()
+                );
+                out.push((label, set));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn generated_run_stays_in_budget_and_recalls_exact_needles_lexically() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let result = run_ok(
+        &[
+            "--observations",
+            "6",
+            "--body-chars",
+            "3000",
+            "--context-chars",
+            "4000",
+            "--embedder",
+            "hash-ngram-v1",
+            "--ingest-repeats",
+            "1",
+            "--warm-rounds",
+            "1",
+        ],
+        &out,
+    );
+
+    let paths = result["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2, "lexical + one embedder");
+    for path in paths {
+        assert_eq!(path["catalog"]["catalog_completeness_rate"], 1.0);
+        assert_eq!(path["catalog"]["extra_documents"], 0);
+        assert_eq!(path["reconstruction"]["exact_reconstruction_rate"], 1.0);
+        assert_eq!(path["reconstruction"]["checksum_verification_rate"], 1.0);
+    }
+    for (label, set) in sets(&result) {
+        assert_eq!(set["queries"], 6, "{label}");
+        assert_eq!(set["all_within_budget"], true, "{label}");
+        assert_eq!(set["all_snippets_reverified"], true, "{label}");
+        assert!(
+            set["request_chars"]["max"].as_f64().unwrap() <= 4000.0,
+            "{label}"
+        );
+        assert_eq!(set["latency"]["warm"]["query_ms"]["count"], 6, "{label}");
+    }
+    // The markers are unique tokens, so BM25 must put each first.
+    let (_, lexical_exact) = &sets(&result)[0];
+    assert_eq!(lexical_exact["needle_recall_rate"], 1.0);
+
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(!report.contains("| OneComp published |"), "{report}");
+    assert!(report.contains("corpus mode is `generated`"));
+    // No body text leaks into the outputs: needles appear only as hashes.
+    let json = fs::read_to_string(out.join("result.json")).unwrap();
+    assert!(!json.contains("VERIFY-20260829-0000"));
+}
+
+#[test]
+fn corpus_run_uses_paraphrases_pinned_to_their_needles() {
+    let dir = tempfile::tempdir().unwrap();
+    let corpus = dir.path().join("corpus");
+    fs::create_dir(&corpus).unwrap();
+    // One qualifying line per file, so each needle is known in advance.
+    fs::write(
+        corpus.join("a.log"),
+        "short\nalpha service started on port 8080\n",
+    )
+    .unwrap();
+    fs::write(
+        corpus.join("b.log"),
+        "tiny\nbeta worker failed to connect\n",
+    )
+    .unwrap();
+    // SHA-256 of the two needles above (`printf %s '<needle>' | shasum -a 256`).
+    let a = "6a991cd9dd73c7cc15dbcb09f87262b5c67ad749fb069c305f4f58d5d73b3a54";
+    let b = "c44151fdbec7b9e3061ba39247e54af70582f2ada579e919f1d338de92e353b6";
+    let tsv = dir.path().join("p.tsv");
+    fs::write(
+        &tsv,
+        format!(
+            "# test\na.log\t{a}\tservice alpha listening, port 8080\nb.log\t{b}\tconnection failure in the beta worker\n"
+        ),
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    let result = run_ok(
+        &[
+            "--corpus",
+            corpus.to_str().unwrap(),
+            "--paraphrases",
+            tsv.to_str().unwrap(),
+            "--ingest-repeats",
+            "0",
+            "--warm-rounds",
+            "1",
+        ],
+        &out,
+    );
+    assert_eq!(result["corpus"]["mode"], "corpus");
+    assert_eq!(result["corpus"]["files"][0]["id"], "a.log");
+    let names: Vec<&str> = result["query_sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["set"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["exact", "partial", "paraphrase"]);
+    for (label, set) in sets(&result) {
+        assert_eq!(set["all_within_budget"], true, "{label}");
+        assert_eq!(set["needle_recall_rate"], 1.0, "{label}");
+    }
+
+    // A paraphrase written for another needle is rejected, not scored.
+    fs::write(&tsv, format!("a.log\t{b}\tx\nb.log\t{b}\ty\n")).unwrap();
+    let rejected = eval(&[
+        "--output-dir",
+        dir.path().join("out2").to_str().unwrap(),
+        "--corpus",
+        corpus.to_str().unwrap(),
+        "--paraphrases",
+        tsv.to_str().unwrap(),
+    ]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("written for needle"));
+}
+
+#[test]
+fn refuses_a_non_empty_output_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("keep"), "x").unwrap();
+    let output = eval(&["--output-dir", dir.path().to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be new or empty"));
+    assert_eq!(fs::read_to_string(dir.path().join("keep")).unwrap(), "x");
+}

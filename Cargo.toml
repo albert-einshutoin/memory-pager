@@ -6,6 +6,8 @@ rust-version = "1.94"
 description = "Retrieval and bounded LLM context assembly over QZT evidence containers"
 license = "MIT"
 publish = false
+# `src/bin/memory-pager-eval` is the evaluation harness; `cargo run` stays the CLI.
+default-run = "memory-pager"
 
 [dependencies]
 # Pinned to an exact commit of the public qzt repository (v0.1 technical
