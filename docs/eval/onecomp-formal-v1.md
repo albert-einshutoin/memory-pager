@@ -1,0 +1,261 @@
+# memory-pager under OneComp formal-v1 conditions
+
+This is DESIGN §7, measured. The `memory-pager-eval onecomp` binary
+(`src/bin/memory-pager-eval/`) runs the 8 LogHub 2k observations that
+[OneCompression `benchmark/compaction`](https://github.com/FujitsuResearch/OneCompression/tree/main/benchmark/compaction)
+(`formal-v1`) uses:
+
+- the same seed (20260829), the same needles and `--context-chars 24000`;
+- the observations are ingested into one `.qzt` store;
+- each needle is used as a query, and a context is assembled under a char
+  budget and checked.
+
+The corpus loader, needle sampler and SHA-256 come from qzt PR #353
+(`examples/onecomp-comparable` at qzt `169e21a`). They are copied with
+attribution headers; qzt itself is unchanged.
+
+All figures are from single runs on one machine (see [Machine](#machine-and-build)).
+The raw `result.json` and `report.md` files live outside git.
+
+## Headline: LogHub, exact needles
+
+Corpus SHA-256, observation ids, seed and `--context-chars` all match the
+published run (see [Comparability](#comparability-caveats)), so OneComp's
+published column is shown.
+
+| Metric | lexical (BM25) | ruri-v3-130m semantic | ruri-v3-130m hybrid (RRF) | OneComp published |
+|---|---|---|---|---|
+| Final request chars, p50 / p95 / max (budget 24,000) | 23,858 / 23,982 / 23,982 | 23,683 / 23,911 / 23,911 | 23,788 / 23,997 / 23,997 | 6,392 (one request for all 8) |
+| All contexts ≤ budget | yes (8/8) | yes (8/8) | yes (8/8) | yes |
+| Exact needle recall | **8/8** | 7/8 | **8/8** | 8/8 |
+| Chars into the context before the needle, p50 / max | 429 / 1,930 | 10,942 / 21,628 | 2,071 / 6,717 | — |
+| Every snippet re-verified (qzt BLAKE3) | yes | yes | yes | — |
+| Checksum-verified reconstruction | 8/8 exact, 8/8 SHA-256 | same | same | every body exact |
+| Catalog completeness | 8/8, no extra documents | same | same | not published |
+| Ingest, cold / warm p50 | 77.5 ms / 64.8 ms | 1,079 s / 981 s (one store serves both rankers) | same | compaction + dispatch ~10 ms |
+| Query (`search`) p50 / p95, cold | 7.0 / 9.3 ms | 68.9 / 107.1 ms | 91.9 / 131.4 ms | not published |
+| Query p50 / p95, warm | 6.9 / 9.3 ms | 67.6 / 107.3 ms | 81.1 / 113.5 ms | not published |
+| Assemble p50 / p95, cold | 111.7 / 114.5 ms | 175.9 / 215.5 ms | 199.8 / 222.7 ms | not published |
+| Assemble p50 / p95, warm | 111.5 / 114.3 ms | 175.9 / 214.8 ms | 182.3 / 223.1 ms | not published |
+| Store open (cold, per query) p50 | 17.4 ms | 74.1 ms | 75.1 ms | — |
+| Restore one whole body p50 / p95 | 3.46 / 3.69 ms | 3.46 / 4.57 ms | same | not published |
+
+Store size: the `.qzt` is 221,135 B for 2,079,045 B of logs. The `index.json`
+is 5.3 MB for lexical and 62.8 MB with ruri vectors. There are 5,214 passages.
+The ruri model load took 1.75 s.
+
+### Second query set: partial and paraphrased needles (reported separately)
+
+These sets are never merged into the headline.
+
+- **Partial:** each needle with its digit-bearing tokens removed (timestamps,
+  ids, IPs).
+- **Paraphrase:** a hand-written rewording that keeps the key facts, in
+  [`eval/onecomp/paraphrases.tsv`](../../eval/onecomp/paraphrases.tsv).
+  Each line is pinned to its needle's SHA-256.
+
+| Set | lexical | ruri semantic | ruri hybrid |
+|---|---|---|---|
+| Partial: needle recall | 4/8 | 6/8 | **7/8** |
+| Paraphrase: needle recall | **8/8** | 6/8 | **8/8** |
+| Paraphrase: chars before the needle, p50 / max | 429 / 951 | 11,067 / 13,233 | 1,733 / 11,919 |
+
+In every set, every context stayed within 24,000 chars, and every snippet
+re-verified.
+
+## Scale configuration
+
+OneComp's scale command is `--observations 8 --body-chars 1600000
+--context-chars 32000`, run in generated mode. The corpus is 12,800,000 chars
+(15,929,567 B). Its SHA-256 is `1fae7a3b…077aba`, the same digest qzt #353
+recorded. OneComp published no figures for this configuration, so there is
+no OneComp column (the report says so).
+
+| Metric (exact needles, lexical) | value |
+|---|---|
+| Final request chars p50 / max (budget 32,000) | 3,436 / 3,436, all ≤ budget |
+| Exact needle recall | 8/8; chars before the needle p50 1,875 / max 3,436 |
+| Reconstruction / catalog | 8/8 exact + SHA-256 / 8/8 |
+| Ingest cold / warm p50 | 642 ms / 636 ms (40,097 passages; `.qzt` 10.4 MB, index 45 MB) |
+| Store open (cold) p50 / p95 | 158 / 162 ms |
+| Query p50 / p95, cold / warm | 102 / 108 ms; 100 / 104 ms |
+| Assemble p50 / p95, cold / warm | 218 / 219 ms; 218 / 222 ms |
+| Restore one 1.6M-char body p50 / p95 | 14.2 / 26.3 ms |
+| Partial-needle recall | 0/8 (empty contexts, see below) |
+
+The ruri-v3-130m path on this configuration is still running (cold ingest only, `--ingest-repeats 0`); its figures will be added here.
+
+Compared with LogHub, the corpus is 6.2 times larger: ingest grows 8.3 times,
+open 9.1 times, query 14.6 times and assemble 2.0 times. Query cost is a
+linear BM25 scan over every passage. There is no inverted index yet, so this
+is the super-linear risk DESIGN §7 asked the scale run to expose. Assemble
+grows less because its verified reads are bounded by `max_candidates`.
+
+The generated bodies are random alphanumerics with the needle marker
+`VERIFY-20260829-NNNN` glued into them, so the tokenizer sees `…xVERIFY`, a
+shared `20260829`, and `0003…`. Only the shared seed token matches. Each
+context therefore holds the same 8 marker passages, so every needle is
+present, but in an order set by BM25 length normalisation rather than by the
+query. The partial queries (the marker's second half, `60829-0003`) share no
+whole token with the bodies, so lexical returns nothing. qzt's trigram QZI
+search would find them; memory-pager's word tokenizer cannot. This shows the
+limits of whole-token BM25 on id-like substrings; it is not a budget failure.
+
+## Where we win, where we lose, and why
+
+**Win: bounded request with a verified needle.** Every assembled context stays
+within `--context-chars`. This holds for 72 out of 72 query × ranker × set
+combinations on LogHub.
+
+`assemble` counts the rendered context with the same `chars` counter and
+refuses to exceed the budget. The eval re-counts the render independently and
+re-verifies every snippet against the container.
+
+The needle arrives byte-exact inside the request itself:
+
+- lexical and hybrid: 8/8;
+- semantic: 7/8.
+
+**Win: the needle sits early in the request.** For lexical it is within the
+first 1,930 chars in every case, and within 429 chars at the median. For
+hybrid the maximum is 6,717 chars. So a budget well under OneComp's 6,392-char
+request would still have carried every lexical needle. This is an observation
+about these 8 queries, not a tuned setting.
+
+**Win: integrity and catalog.**
+
+- Every body is restored byte-exactly through qzt's verified reads.
+- Every restored body matches the source SHA-256.
+- All 8 ids are listed and nothing extra.
+
+This matches OneComp's "every body exact" and adds per-snippet verification.
+
+**Lose: request size per question.** OneComp's 6,392 chars is a single
+compacted request that stands in for all 8 bodies; it gets needles back from
+its archive with separate recall calls. memory-pager fills the budget per
+question: about 23.9k chars, roughly 3.7 times larger. Our request carries
+evidence, not a summary, and the assembler always fills the budget up to
+`max_candidates`. It has no stop rule such as "stop after the top hit".
+
+**Lose: ingest latency.**
+
+- Lexical ingest takes 65–78 ms against OneComp's ~10 ms compaction. It
+  compresses, verifies and indexes every byte, while OneComp writes a summary.
+- ruri ingest takes ~16–18 minutes. It embeds 5,214 passages with a 130M
+  model on CPU (candle, no Accelerate feature).
+
+This is the largest cost in the run. It is also why semantic store open and
+query are 4–10 times slower than lexical. The 62.8 MB JSON index holds every
+vector, and each query is embedded at query time.
+
+**Lose: assemble is ~110 ms, against a ~7 ms query.** Assembly re-ranks, then
+proves each candidate. Up to 64 candidates go through `read_range_verified`,
+and each touched document goes through `read_document_verified`; at
+3.5 ms per 260 KB body, that is most of the time. This is the price of
+"verified before it enters the prompt".
+
+**Mixed: semantic-only retrieval is the weakest path on logs.**
+
+- It misses the Hadoop needle in every set.
+- It ranks exact needles deep: the median is ~11k chars into the context.
+- Hybrid recovers all exact and paraphrased needles.
+
+Lexical struggles with partial needles (4/8): once the digits are gone, what
+remains ("INFO", class names) repeats across thousands of near-identical log
+lines. Semantic and hybrid do better there (6/8 and 7/8). The paraphrase set
+is easy for lexical because the paraphrases keep the ids and IPs; that is a
+property of these hand-written queries.
+
+## Comparability caveats
+
+- **OneComp published no corpus SHA-256.** "Matches theirs" here means:
+  - the corpus qzt #353 pinned (loghub `dd61d09`) and checked file by file and
+    needle by needle against the Python reference;
+  - the published total of 2,079,045 chars;
+  - the same 8 ids in path order, seed 20260829 and `--context-chars 24000`.
+
+  The gate in `src/bin/memory-pager-eval/report.rs` checks all of these. Any
+  difference removes the OneComp column and lists the reasons (unit-tested).
+- **Request chars measure different requests.**
+  - OneComp's request covers 8 observations, and its needles come from the
+    archive.
+  - Ours covers one question; the needle must be inside the request.
+  - Our figure is `used_tokens` with the `chars` counter, as DESIGN §7
+    specifies, so it excludes the query and any system prompt.
+  - The 8 exact queries add 1,002 chars in total (≤ 200 each). With them, the
+    request would still be below 24,200 chars.
+- **Latency is comparable only in kind.** OneComp's ~10 ms is compaction plus
+  dispatch. Our ingest packs, verifies, segments, indexes and (for ruri)
+  embeds. OneComp published no query or assemble latency.
+- **Cold and warm mean the following:**
+  - Cold: each query runs on a freshly opened store. Opening hashes the whole
+    `.qzt` and parses the index, and that time is reported separately. The OS
+    page cache is not dropped.
+  - Warm: one open store, one unrecorded warm-up pass, then 5 recorded passes.
+  - Warm results must equal the cold ones, and the run checks this.
+- **Percentiles** follow the reference: p50 is `statistics.median`, and p95 is
+  its `_percentile` (nearest rank with round-half-even). With 8 queries, the
+  cold p95 is the maximum.
+- **The 72 quality checks are deterministic. Timings are single runs.** No
+  other timing job was running: the ORIGAMI R24 guard file was absent before
+  every timed phase. The machine was not otherwise idle: the load average was
+  5.8 before and 8.6 after, raised partly by our own multi-threaded
+  embedding.
+- **Recall is strict.** A needle counts only when the needle line appears
+  byte-exactly in a snippet from its own observation. Passages are capped at
+  480 bytes and split at line boundaries. A longer single line would be split
+  and could never match; no LogHub needle is that long.
+
+## Machine and build
+
+- Apple M4, 10 logical CPUs, 32 GiB RAM, macOS 27.0 (aarch64).
+- rustc 1.96.0. `cargo build --release --locked` (profile `release`: opt-level
+  3, no LTO changes). Default features (`candle`), no `accelerate`.
+- `RAYON_NUM_THREADS` unset: candle uses its default thread pool. Measurement
+  itself is single-threaded.
+- memory-pager at this PR; qzt `169e21ae77070f8f0f3b382137794e1ee826cb76`;
+  ruri-v3-130m at the revision pinned in `src/embed/registry.rs`.
+
+## Reproduce
+
+```sh
+# 1. Pinned, hash-checked LogHub corpus (qzt #353's script, unchanged).
+git clone https://github.com/albert-einshutoin/qzt && git -C qzt checkout 169e21ae77070f8f0f3b382137794e1ee826cb76
+qzt/examples/onecomp-comparable/fetch-loghub.sh "$CORPUS"
+# 2. Model files (pinned by SHA-256).
+scripts/fetch-model.sh ruri-v3-130m "$MODELS"
+# 3. Build and run.
+cargo build --release --locked --bin memory-pager-eval
+target/release/memory-pager-eval onecomp --output-dir "$OUT/loghub" \
+  --corpus "$CORPUS" --seed 20260829 --context-chars 24000 \
+  --embedder ruri-v3-130m --models-dir "$MODELS" \
+  --paraphrases eval/onecomp/paraphrases.tsv
+target/release/memory-pager-eval onecomp --output-dir "$OUT/scale-lexical" \
+  --observations 8 --body-chars 1600000 --context-chars 32000
+target/release/memory-pager-eval onecomp --output-dir "$OUT/scale-ruri" \
+  --observations 8 --body-chars 1600000 --context-chars 32000 \
+  --embedder ruri-v3-130m --models-dir "$MODELS" --ingest-repeats 0
+```
+
+Add `--wait-while-exists FILE` to pause before each timed phase while another
+timing job runs. Each run writes `result.json` (ids, lengths, hashes and
+figures; no corpus text, no paths) and `report.md`. It removes its stores.
+`cargo test` runs the same pipeline on small generated and fixture corpora
+with the model-free `hash-ngram-v1` embedder.
+
+## Proposals for qzt (not applied; qzt is unchanged)
+
+1. **A reusable home for the OneComp-comparable inputs.** The corpus loader,
+   CPython-compatible MT19937 and needle sampler are example code in qzt.
+   memory-pager had to copy them, so each copy can drift from the other. A
+   small published crate or a `qzt::bench` module behind a feature would let
+   both repositories share one verified implementation.
+2. **Percentile rounding.** qzt's `examples/onecomp-comparable` p95 uses
+   Rust's `round` (half away from zero). The reference uses Python's `round`
+   (half to even). They differ when `(n - 1) * 0.95` ends in .5 (for example
+   n = 11 or 31). memory-pager uses half-to-even.
+3. **Verified range reads without whole-document hashing.** memory-pager
+   proves a snippet with `read_range_verified` plus `read_document_verified`.
+   The second call decodes and hashes the whole document, and that dominates
+   assemble time. A chunk-level proof that ties a range to the document
+   checksum would cut it. This is a design question for qzt, not a defect.
