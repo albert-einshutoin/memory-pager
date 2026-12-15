@@ -1,0 +1,8 @@
+2031-01-01T00:00:01Z INFO  scheduler started with 4 worker nodes
+2031-01-01T00:00:05Z INFO  cache warm-up began
+2031-01-01T00:04:12Z WARN  cache replication lag 41s on replica b
+2031-01-01T00:09:30Z ERROR worker node w3 disk full; job placement paused
+2031-01-01T00:09:31Z INFO  log shipper restart requested on w3
+
+2031-01-01T00:12:00Z INFO  log archives rotated on w3, disk usage 62%
+2031-01-01T00:12:02Z INFO  job placement resumed on w3

@@ -1,0 +1,7 @@
+Review notes for a fictional maintenance window.
+
+The disk full alarm on w3 fired at 00:09. Rotation of log archives freed
+enough space within three minutes.
+
+Never delete the evidence archive by hand. Restore single ranges instead and
+verify each range against its recorded checksum.

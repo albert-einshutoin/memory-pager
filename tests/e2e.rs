@@ -1,0 +1,439 @@
+//! End-to-end: ingest -> query -> context over the synthetic fixture corpus.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use memory_pager::store::{INDEX_FILE, QZT_FILE};
+use memory_pager::{
+    Chars, Context, ContextOptions, Error, EvidenceRef, Store, TokenCounter, Utf8Bytes, assemble,
+};
+use tempfile::TempDir;
+
+const QUERIES: &[&str] = &[
+    "disk full",
+    "cache replication lag",
+    "evidence archive checksum",
+    "log archives rotated",
+    "ディスク 容量",
+    "no such term anywhere",
+];
+
+fn corpus() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus")
+}
+
+fn ingest() -> (TempDir, Store) {
+    let dir = TempDir::new().unwrap();
+    let store = Store::ingest(&corpus(), &dir.path().join("store")).unwrap();
+    (dir, store)
+}
+
+fn options(budget_tokens: usize) -> ContextOptions {
+    ContextOptions {
+        budget_tokens,
+        max_candidates: 64,
+    }
+}
+
+fn context_with(
+    store: &Store,
+    query: &str,
+    budget_tokens: usize,
+    counter: &dyn TokenCounter,
+) -> Context {
+    assemble(store, query, options(budget_tokens), counter).unwrap()
+}
+
+fn context(store: &Store, query: &str, budget_tokens: usize) -> Context {
+    context_with(store, query, budget_tokens, &Utf8Bytes)
+}
+
+#[test]
+fn budget_is_never_exceeded() {
+    let (_dir, store) = ingest();
+    let mut non_empty = 0;
+    let counters: [&dyn TokenCounter; 2] = [&Utf8Bytes, &Chars];
+    for counter in counters {
+        for query in QUERIES {
+            for budget in (0..=1500).step_by(7) {
+                let context = context_with(&store, query, budget, counter);
+                let used = counter.count(&context.render());
+                assert_eq!(context.token_counter(), counter.id());
+                assert_eq!(used, context.used_tokens(), "{query} @ {budget}");
+                assert!(used <= budget, "{query}: {used} > {budget}");
+                non_empty += usize::from(!context.snippets().is_empty());
+            }
+        }
+    }
+    assert!(
+        non_empty > 100,
+        "budgets should admit snippets: {non_empty}"
+    );
+}
+
+#[test]
+fn every_snippet_round_trips_byte_exactly_through_qzt() {
+    let (dir, store) = ingest();
+    let container = fs::read(dir.path().join("store").join(QZT_FILE)).unwrap();
+    let reader = qzt::QztReader::open(container).unwrap();
+    let mut checked = 0;
+    for query in QUERIES {
+        for snippet in context(&store, query, 4000).snippets() {
+            let evidence = snippet.evidence();
+            let restored = reader
+                .read_range_verified(evidence.offset, evidence.length, &evidence.checksum())
+                .unwrap();
+            assert_eq!(snippet.text().as_bytes(), restored.as_slice());
+
+            let doc = store
+                .index()
+                .documents
+                .iter()
+                .find(|doc| doc.doc_id == evidence.doc_id)
+                .unwrap();
+            let doc_bytes = reader
+                .read_document_verified(
+                    &doc.doc_id,
+                    &qzt::Checksum::blake3(&fs::read(corpus().join(&doc.doc_id)).unwrap()),
+                )
+                .unwrap();
+            let start = usize::try_from(evidence.offset - doc.offset).unwrap();
+            assert_eq!(
+                &doc_bytes[start..start + restored.len()],
+                restored.as_slice()
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 8, "expected several snippets, got {checked}");
+}
+
+#[test]
+fn the_token_counter_decides_what_fits() {
+    const QUERY: &str = "ディスク 容量";
+    let (_dir, store) = ingest();
+    let full = context(&store, QUERY, 4000);
+    let snippet = &full.snippets()[0];
+    assert_eq!(snippet.evidence().doc_id, "notes/memo.ja.txt");
+    let rendered = snippet.render(1);
+    let (bytes, chars) = (Utf8Bytes.count(&rendered), Chars.count(&rendered));
+    assert!(bytes > chars, "multibyte text costs more under utf8-bytes");
+
+    let fits = |counter: &dyn TokenCounter, budget: usize| {
+        context_with(&store, QUERY, budget, counter)
+            .snippets()
+            .iter()
+            .any(|s| s.evidence() == snippet.evidence())
+    };
+    assert!(fits(&Utf8Bytes, bytes));
+    assert!(!fits(&Utf8Bytes, bytes - 1));
+    assert!(fits(&Chars, chars));
+    assert!(!fits(&Chars, chars - 1));
+    assert!(!fits(&Utf8Bytes, chars), "a char budget would undercount");
+}
+
+#[test]
+fn duplicate_content_is_included_once() {
+    let (_dir, store) = ingest();
+    let context = context(&store, "evidence archive checksum", 4000);
+    let hits = context
+        .snippets()
+        .iter()
+        .filter(|s| s.text().starts_with("Never delete the evidence archive"))
+        .count();
+    assert_eq!(hits, 1);
+    assert!(context.skipped_duplicate() >= 1);
+}
+
+fn some_ref(store: &Store) -> EvidenceRef {
+    store.search("disk full", 1).remove(0).evidence
+}
+
+#[test]
+fn tampered_refs_are_rejected() {
+    let (_dir, store) = ingest();
+    let good = some_ref(&store);
+    assert!(store.verify(&good).is_ok());
+
+    let mut bad_checksum = good.clone();
+    bad_checksum.blake3[0] ^= 1;
+    assert!(matches!(
+        store.verify(&bad_checksum),
+        Err(Error::Qzt(qzt::QztError::VerifiedChecksumMismatch))
+    ));
+
+    let mut shifted = good.clone();
+    shifted.offset += 1;
+    assert!(store.verify(&shifted).is_err());
+
+    let mut longer = good.clone();
+    longer.length += 1;
+    assert!(store.verify(&longer).is_err());
+
+    let mut other_container = good.clone();
+    other_container.container_id[0] ^= 1;
+    assert!(matches!(
+        store.verify(&other_container),
+        Err(Error::ContainerMismatch { .. })
+    ));
+
+    let mut unknown = good.clone();
+    unknown.doc_id = "missing.txt".into();
+    assert!(matches!(
+        store.verify(&unknown),
+        Err(Error::UnknownDocument(_))
+    ));
+}
+
+#[test]
+fn a_correct_checksum_under_the_wrong_document_is_rejected() {
+    let (_dir, store) = ingest();
+    let good = some_ref(&store);
+    let other = store
+        .index()
+        .documents
+        .iter()
+        .find(|doc| doc.doc_id != good.doc_id)
+        .unwrap();
+    let mut misattributed = good.clone();
+    misattributed.doc_id = other.doc_id.clone();
+    assert!(matches!(
+        store.verify(&misattributed),
+        Err(Error::RangeOutsideDocument { .. })
+    ));
+}
+
+#[test]
+fn tampered_index_blocks_context_assembly() {
+    let (dir, _store) = ingest();
+    let store_dir = dir.path().join("store");
+    let index_path = store_dir.join(INDEX_FILE);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    for passage in index["passages"].as_array_mut().unwrap() {
+        let offset = passage["evidence"]["offset"].as_u64().unwrap();
+        passage["evidence"]["offset"] = (offset + 1).into();
+    }
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+
+    let store = Store::open(&store_dir).unwrap();
+    assert!(assemble(&store, "disk full", options(4000), &Utf8Bytes).is_err());
+}
+
+#[test]
+fn tampered_evidence_file_is_refused_at_open() {
+    let (dir, _store) = ingest();
+    let store_dir = dir.path().join("store");
+    let qzt_path = store_dir.join(QZT_FILE);
+    let mut bytes = fs::read(&qzt_path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    fs::write(&qzt_path, bytes).unwrap();
+    assert!(matches!(
+        Store::open(&store_dir),
+        Err(Error::StoreIdentityMismatch { .. })
+    ));
+}
+
+#[test]
+fn non_utf8_input_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("bad.bin"), [0xff, 0xfe, 0x00]).unwrap();
+    assert!(matches!(
+        Store::ingest(&input, &dir.path().join("store")),
+        Err(Error::NotUtf8 { .. })
+    ));
+}
+
+#[test]
+fn ingest_is_deterministic_and_skips_its_own_store() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("a.txt"), "alpha beta\n\ngamma\n").unwrap();
+    let first = Store::ingest(&input, &dir.path().join("first")).unwrap();
+    let second = Store::ingest(&input, &dir.path().join("second")).unwrap();
+    assert_eq!(first.index().evidence, second.index().evidence);
+
+    let inside = Store::ingest(&input, &input.join(".memory-pager")).unwrap();
+    assert_eq!(inside.index().documents.len(), 1);
+    assert_eq!(inside.index().evidence, first.index().evidence);
+}
+
+#[test]
+fn ingest_refuses_to_overwrite_an_existing_store() {
+    let (dir, _store) = ingest();
+    let store_dir = dir.path().join("store");
+    let before = fs::read(store_dir.join(QZT_FILE)).unwrap();
+    let index_before = fs::read(store_dir.join(INDEX_FILE)).unwrap();
+
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("new.txt"), "different evidence\n").unwrap();
+    assert!(matches!(
+        Store::ingest(&other, &store_dir),
+        Err(Error::StoreNotEmpty { .. })
+    ));
+    assert_eq!(fs::read(store_dir.join(QZT_FILE)).unwrap(), before);
+    assert_eq!(fs::read(store_dir.join(INDEX_FILE)).unwrap(), index_before);
+    assert!(Store::open(&store_dir).is_ok());
+}
+
+#[test]
+fn index_from_a_different_indexer_is_refused() {
+    let (dir, _store) = ingest();
+    let store_dir = dir.path().join("store");
+    let index_path = store_dir.join(INDEX_FILE);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    index["indexer"]["model_version"] = "k1=2.0,b=0.75".into();
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    assert!(matches!(
+        Store::open(&store_dir),
+        Err(Error::IndexerMismatch { .. })
+    ));
+}
+
+#[test]
+fn cli_demonstrates_ingest_query_context() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+            .arg("--store")
+            .arg(&store)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ingest = run(&["ingest", corpus().to_str().unwrap()]);
+    assert!(ingest.status.success(), "{ingest:?}");
+    assert!(String::from_utf8_lossy(&ingest.stdout).contains("ingested 4 documents"));
+
+    let query = run(&["query", "disk full", "--top-k", "2"]);
+    assert!(query.status.success());
+    assert_eq!(String::from_utf8_lossy(&query.stdout).lines().count(), 2);
+
+    let context = run(&["context", "disk full", "--budget-tokens", "400"]);
+    assert!(context.status.success());
+    assert!(String::from_utf8_lossy(&context.stderr).contains("tokens (utf8-bytes)"));
+    let text = String::from_utf8(context.stdout).unwrap();
+    assert!(text.starts_with("--- [1] "));
+    assert!(text.len() <= 400);
+
+    let chars = run(&[
+        "context",
+        "ディスク 容量",
+        "--budget-tokens",
+        "300",
+        "--token-counter",
+        "chars",
+        "--json",
+    ]);
+    assert!(chars.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&chars.stdout).unwrap();
+    assert_eq!(json["token_counter"], "chars");
+    assert!(json["used_tokens"].as_u64().unwrap() <= 300);
+
+    let reingest = run(&["ingest", corpus().join("ops").to_str().unwrap()]);
+    assert!(!reingest.status.success());
+    assert!(String::from_utf8_lossy(&reingest.stderr).contains("not empty"));
+
+    let qzt_path = store.join(QZT_FILE);
+    let mut bytes = fs::read(&qzt_path).unwrap();
+    bytes[0] ^= 0x01;
+    fs::write(&qzt_path, bytes).unwrap();
+    let refused = run(&["context", "disk full"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("identity mismatch"));
+}
+
+/// Charges one token even for empty text.
+struct FixedCost;
+
+impl TokenCounter for FixedCost {
+    fn id(&self) -> &'static str {
+        "fixed-cost"
+    }
+
+    fn count(&self, text: &str) -> usize {
+        1 + text.len()
+    }
+}
+
+#[test]
+fn a_counter_with_fixed_cost_never_yields_a_context_over_budget() {
+    let (_dir, store) = ingest();
+    let result = assemble(&store, "disk full", options(0), &FixedCost);
+    assert!(matches!(
+        result,
+        Err(Error::BudgetUnsatisfiable {
+            budget: 0,
+            empty_cost: 1,
+            ..
+        })
+    ));
+
+    for budget in [1, 50, 400, 4000] {
+        let context = context_with(&store, "disk full", budget, &FixedCost);
+        assert_eq!(context.used_tokens(), FixedCost.count(&context.render()));
+        assert!(context.used_tokens() <= budget, "{budget}");
+    }
+}
+
+/// Charges more for empty text than for any non-empty text.
+struct EmptyCostsMore;
+
+impl TokenCounter for EmptyCostsMore {
+    fn id(&self) -> &'static str {
+        "empty-costs-more"
+    }
+
+    fn count(&self, text: &str) -> usize {
+        if text.is_empty() { 2 } else { 1 }
+    }
+}
+
+#[test]
+fn budget_unsatisfiable_only_when_the_fitted_context_is_empty() {
+    let (_dir, store) = ingest();
+
+    let context = context_with(&store, "disk full", 1, &EmptyCostsMore);
+    assert_eq!(context.snippets().len(), 1);
+    assert_eq!(context.used_tokens(), 1);
+
+    let result = assemble(&store, "zzzqqq-no-such-term", options(1), &EmptyCostsMore);
+    assert!(matches!(
+        result,
+        Err(Error::BudgetUnsatisfiable {
+            budget: 1,
+            empty_cost: 2,
+            ..
+        })
+    ));
+}
+
+/// Charges `usize::MAX` for any non-empty text.
+struct Saturating;
+
+impl TokenCounter for Saturating {
+    fn id(&self) -> &'static str {
+        "saturating"
+    }
+
+    fn count(&self, text: &str) -> usize {
+        if text.is_empty() { 0 } else { usize::MAX }
+    }
+}
+
+#[test]
+fn huge_counts_do_not_overflow_the_budget_sum() {
+    let (_dir, store) = ingest();
+    let context = context_with(&store, "disk full", usize::MAX, &Saturating);
+    assert_eq!(context.snippets().len(), 1);
+    assert!(context.skipped_over_budget() >= 1);
+    assert_eq!(context.used_tokens(), usize::MAX);
+}
