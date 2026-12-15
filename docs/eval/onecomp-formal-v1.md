@@ -182,8 +182,8 @@ property of these hand-written queries.
   - Ours covers one question; the needle must be inside the request.
   - Our figure is `used_tokens` with the `chars` counter, as DESIGN §7
     specifies, so it excludes the query and any system prompt.
-  - The 8 exact queries add 1,002 chars in total (≤ 200 each). With them, the
-    request would still be below 24,200 chars.
+  - The 8 exact queries add 1,002 chars in total (≤ 208 each). With them, the
+    largest exact request is 24,133 chars, still below 24,200.
 - **Latency is comparable only in kind.** OneComp's ~10 ms is compaction plus
   dispatch. Our ingest packs, verifies, segments, indexes and (for ruri)
   embeds. OneComp published no query or assemble latency.
@@ -209,8 +209,8 @@ property of these hand-written queries.
 ## Machine and build
 
 - Apple M4, 10 logical CPUs, 32 GiB RAM, macOS 27.0 (aarch64).
-- rustc 1.96.0. `cargo build --release --locked` (profile `release`: opt-level
-  3, no LTO changes). Default features (`candle`), no `accelerate`.
+- rustc 1.96.0. `cargo build --release --locked` (default `release` profile;
+  `Cargo.toml` sets no `[profile]` overrides). Default features (`candle`), no `accelerate`.
 - `RAYON_NUM_THREADS` unset: candle uses its default thread pool. Measurement
   itself is single-threaded.
 - memory-pager at this PR; qzt `169e21ae77070f8f0f3b382137794e1ee826cb76`;
