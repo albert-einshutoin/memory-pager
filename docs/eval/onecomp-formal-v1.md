@@ -83,7 +83,43 @@ no OneComp column (the report says so).
 | Restore one 1.6M-char body p50 / p95 | 14.2 / 26.3 ms |
 | Partial-needle recall | 0/8 (empty contexts, see below) |
 
-The ruri-v3-130m path on this configuration is still running (cold ingest only, `--ingest-repeats 0`); its figures will be added here.
+The ruri-v3-130m path on the same corpus (one store serves both rankers):
+
+| Metric (exact needles, ruri-v3-130m) | semantic | hybrid (RRF) |
+|---|---|---|
+| Final request chars p50 / max (budget 32,000) | 19,080 / 22,069, all ≤ budget | 19,080 / 22,069, all ≤ budget |
+| Exact needle recall | 8/8; chars before the needle p50 1,944 / max 6,484 | 8/8; chars before the needle p50 2,356 / max 3,436 |
+| Reconstruction / catalog | 8/8 exact + SHA-256 / 8/8 | same |
+| Ingest, cold only | 7,914 s (~2 h 12 min; 40,097 passages; `.qzt` 10.4 MB, index 488 MB) | same store |
+| Model load | 1.97 s | same |
+| Store open (cold) p50 / p95 | 597 / 610 ms | 598 / 620 ms |
+| Query p50 / p95, cold / warm | 37 / 44 ms; 37 / 39 ms | 144 / 149 ms; 140 / 145 ms |
+| Assemble p50 / p95, cold / warm | 474 / 478 ms; 475 / 483 ms | 577 / 583 ms; 576 / 583 ms |
+| Restore one 1.6M-char body p50 / p95 | 15.2 / 26.4 ms | same |
+| Partial-needle recall | 8/8; chars before the needle p50 1,974 / max 13,185 | 8/8; same contexts as semantic |
+
+Caveats for the ruri scale figures:
+
+- Ingest is a single cold sample (`--ingest-repeats 0`); there is no warm
+  figure. The load average before the run was 12.28 (1 min), because the
+  binary had just been rebuilt and the run launched right after, so the
+  ingest time may be inflated by that load. After the run it was 2.63.
+- The first attempt (started 12/15 21:13) died during ruri ingest when the
+  agent session that launched it ended. It was re-run detached from scratch;
+  nothing from the dead attempt is used.
+- This run also re-measured the lexical path. The lexical table above comes
+  from the separate lexical-only run. This run's lexical quality figures are
+  identical; its lexical timings are 0–12% slower (query p50 114 against
+  102 ms), which is consistent with the busier machine.
+
+Ruri ingest scales roughly linearly: 7.7 times the LogHub passages took 7.3
+times the LogHub cold ingest, and the JSON index grows from 62.8 MB to
+488 MB. Semantic query did not grow with the corpus (37 ms here, 69 ms on
+LogHub, where the queries are longer log lines), while hybrid query carries
+the linear BM25 scan. Store open grows with the index (597 ms against 74 ms),
+and assemble with the 1.6M-char bodies it verifies. Unlike lexical, semantic
+and hybrid found every partial needle; the lexical path returns nothing for
+these queries, so hybrid's contexts equal semantic's.
 
 Compared with LogHub, the corpus is 6.2 times larger: ingest grows 8.3 times,
 open 9.1 times, query 14.6 times and assemble 2.0 times. Query cost is a
