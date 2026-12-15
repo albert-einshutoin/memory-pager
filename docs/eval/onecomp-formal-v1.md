@@ -19,16 +19,18 @@ The raw `result.json` and `report.md` files live outside git.
 
 ## Headline: LogHub, exact needles
 
-Corpus SHA-256, observation ids, seed and `--context-chars` all match the
-published run (see [Comparability](#comparability-caveats)), so OneComp's
-published column is shown.
+The corpus SHA-256 matches the LogHub files qzt #353 pinned (OneComp
+publishes no corpus hash), and the total chars, observation ids, seed and
+`--context-chars` match the published run (see
+[Comparability](#comparability-caveats)), so OneComp's published column is
+shown.
 
 | Metric | lexical (BM25) | ruri-v3-130m semantic | ruri-v3-130m hybrid (RRF) | OneComp published |
 |---|---|---|---|---|
 | Final request chars, p50 / p95 / max (budget 24,000) | 23,858 / 23,982 / 23,982 | 23,683 / 23,911 / 23,911 | 23,788 / 23,997 / 23,997 | 6,392 (one request for all 8) |
 | All contexts ≤ budget | yes (8/8) | yes (8/8) | yes (8/8) | yes |
 | Exact needle recall | **8/8** | 7/8 | **8/8** | 8/8 |
-| Chars into the context before the needle, p50 / max | 429 / 1,930 | 10,942 / 21,628 | 2,071 / 6,717 | — |
+| Chars to the end of the hit snippet, p50 / max (hits only) | 428.5 / 1,930 | 10,942 / 21,628 | 2,071 / 6,717 | — |
 | Every snippet re-verified (qzt BLAKE3) | yes | yes | yes | — |
 | Checksum-verified reconstruction | 8/8 exact, 8/8 SHA-256 | same | same | every body exact |
 | Catalog completeness | 8/8, no extra documents | same | same | not published |
@@ -38,11 +40,20 @@ published column is shown.
 | Assemble p50 / p95, cold | 111.7 / 114.5 ms | 175.9 / 215.5 ms | 199.8 / 222.7 ms | not published |
 | Assemble p50 / p95, warm | 111.5 / 114.3 ms | 175.9 / 214.8 ms | 182.3 / 223.1 ms | not published |
 | Store open (cold, per query) p50 | 17.4 ms | 74.1 ms | 75.1 ms | — |
-| Restore one whole body p50 / p95 | 3.46 / 3.69 ms | 3.46 / 4.57 ms | same | not published |
+| Restore one whole body p50 / p95 | 3.46 / 3.68 ms | 3.46 / 4.57 ms | same | not published |
 
 Store size: the `.qzt` is 221,135 B for 2,079,045 B of logs. The `index.json`
 is 5.3 MB for lexical and 62.8 MB with ruri vectors. There are 5,214 passages.
 The ruri model load took 1.75 s.
+
+*Chars to the end of the hit snippet* (in every table here) is the rendered
+chars, snippet headers included, from the start of the context to the end of
+the first snippet from the needle's own observation that contains the needle.
+It is the smallest budget that would still have carried that snippet in this
+ranking. It is not the needle's start offset, which lies somewhere inside
+that last snippet. Misses are left out, so semantic's exact figures cover its
+7 hits. The JSON key is `chars_to_needle`. Measuring the start offset would
+mean repeating the long runs, so it was not done.
 
 ### Second query set: partial and paraphrased needles (reported separately)
 
@@ -58,7 +69,7 @@ These sets are never merged into the headline.
 |---|---|---|---|
 | Partial: needle recall | 4/8 | 6/8 | **7/8** |
 | Paraphrase: needle recall | **8/8** | 6/8 | **8/8** |
-| Paraphrase: chars before the needle, p50 / max | 429 / 951 | 11,067 / 13,233 | 1,733 / 11,919 |
+| Paraphrase: chars to the end of the hit snippet, p50 / max (hits only) | 428.5 / 951 | 11,066.5 / 13,233 | 1,733 / 11,919 |
 
 In every set, every context stayed within 24,000 chars, and every snippet
 re-verified.
@@ -74,12 +85,12 @@ no OneComp column (the report says so).
 | Metric (exact needles, lexical) | value |
 |---|---|
 | Final request chars p50 / max (budget 32,000) | 3,436 / 3,436, all ≤ budget |
-| Exact needle recall | 8/8; chars before the needle p50 1,875 / max 3,436 |
+| Exact needle recall | 8/8; chars to the end of the hit snippet p50 1,875 / max 3,436 |
 | Reconstruction / catalog | 8/8 exact + SHA-256 / 8/8 |
 | Ingest cold / warm p50 | 642 ms / 636 ms (40,097 passages; `.qzt` 10.4 MB, index 45 MB) |
 | Store open (cold) p50 / p95 | 158 / 162 ms |
 | Query p50 / p95, cold / warm | 102 / 108 ms; 100 / 104 ms |
-| Assemble p50 / p95, cold / warm | 218 / 219 ms; 218 / 222 ms |
+| Assemble p50 / p95, cold / warm | 218 / 218 ms; 218 / 222 ms |
 | Restore one 1.6M-char body p50 / p95 | 14.2 / 26.3 ms |
 | Partial-needle recall | 0/8 (empty contexts, see below) |
 
@@ -87,8 +98,8 @@ The ruri-v3-130m path on the same corpus (one store serves both rankers):
 
 | Metric (exact needles, ruri-v3-130m) | semantic | hybrid (RRF) |
 |---|---|---|
-| Final request chars p50 / max (budget 32,000) | 19,080 / 22,069, all ≤ budget | 19,080 / 22,069, all ≤ budget |
-| Exact needle recall | 8/8; chars before the needle p50 1,944 / max 6,484 | 8/8; chars before the needle p50 2,356 / max 3,436 |
+| Final request chars p50 / max (budget 32,000) | 19,080.5 / 22,069, all ≤ budget | 19,080.5 / 22,069, all ≤ budget |
+| Exact needle recall | 8/8; chars to the end of the hit snippet p50 1,943.5 / max 6,484 | 8/8; chars to the end of the hit snippet p50 2,356 / max 3,436 |
 | Reconstruction / catalog | 8/8 exact + SHA-256 / 8/8 | same |
 | Ingest, cold only | 7,914 s (~2 h 12 min; 40,097 passages; `.qzt` 10.4 MB, index 488 MB) | same store |
 | Model load | 1.97 s | same |
@@ -96,21 +107,22 @@ The ruri-v3-130m path on the same corpus (one store serves both rankers):
 | Query p50 / p95, cold / warm | 37 / 44 ms; 37 / 39 ms | 144 / 149 ms; 140 / 145 ms |
 | Assemble p50 / p95, cold / warm | 474 / 478 ms; 475 / 483 ms | 577 / 583 ms; 576 / 583 ms |
 | Restore one 1.6M-char body p50 / p95 | 15.2 / 26.4 ms | same |
-| Partial-needle recall | 8/8; chars before the needle p50 1,974 / max 13,185 | 8/8; same contexts as semantic |
+| Partial-needle recall | 8/8; chars to the end of the hit snippet p50 1,973.5 / max 13,185 | 8/8; same contexts as semantic |
 
 Caveats for the ruri scale figures:
 
 - Ingest is a single cold sample (`--ingest-repeats 0`); there is no warm
-  figure. The load average before the run was 12.28 (1 min), because the
-  binary had just been rebuilt and the run launched right after, so the
-  ingest time may be inflated by that load. After the run it was 2.63.
+  figure. The 1-min load average before the run was 12.28; the run was
+  launched seconds after a release rebuild of the binary, so the ingest time
+  may be inflated by that load. After the run it was 2.63.
 - The first attempt (started 12/15 21:13) died during ruri ingest when the
   agent session that launched it ended. It was re-run detached from scratch;
   nothing from the dead attempt is used.
 - This run also re-measured the lexical path. The lexical table above comes
   from the separate lexical-only run. This run's lexical quality figures are
-  identical; its lexical timings are 0–12% slower (query p50 114 against
-  102 ms), which is consistent with the busier machine.
+  identical. Its lexical timings are slower: p50 by 0.3–12.0% (cold query
+  114 against 102 ms) and p95 by 1.6–27.5% (warm query 133 against 104 ms,
+  warm assemble 271 against 222 ms).
 
 Ruri ingest scales roughly linearly: 7.7 times the LogHub passages took 7.3
 times the LogHub cold ingest, and the JSON index grows from 62.8 MB to
@@ -122,7 +134,7 @@ and hybrid found every partial needle; the lexical path returns nothing for
 these queries, so hybrid's contexts equal semantic's.
 
 Compared with LogHub, the corpus is 6.2 times larger: ingest grows 8.3 times,
-open 9.1 times, query 14.6 times and assemble 2.0 times. Query cost is a
+open 9.1 times, query 14.6 times and assemble 1.9 times. Query cost is a
 linear BM25 scan over every passage. There is no inverted index yet, so this
 is the super-linear risk DESIGN §7 asked the scale run to expose. Assemble
 grows less because its verified reads are bounded by `max_candidates`.
@@ -152,11 +164,12 @@ The needle arrives byte-exact inside the request itself:
 - lexical and hybrid: 8/8;
 - semantic: 7/8.
 
-**Win: the needle sits early in the request.** For lexical it is within the
-first 1,930 chars in every case, and within 429 chars at the median. For
-hybrid the maximum is 6,717 chars. So a budget well under OneComp's 6,392-char
-request would still have carried every lexical needle. This is an observation
-about these 8 queries, not a tuned setting.
+**Win: the needle sits early in the request.** For lexical the snippet that
+carries it ends within the first 1,930 chars in every case, and within
+428.5 chars at the median. For hybrid the maximum is 6,717 chars. So a
+budget well under OneComp's 6,392-char request would still have carried every
+lexical needle. This is an observation about these 8 queries, not a tuned
+setting.
 
 **Win: integrity and catalog.**
 
@@ -175,7 +188,7 @@ evidence, not a summary, and the assembler always fills the budget up to
 
 **Lose: ingest latency.**
 
-- Lexical ingest takes 65–78 ms against OneComp's ~10 ms compaction. It
+- Lexical ingest takes 64.8–77.5 ms against OneComp's ~10 ms compaction. It
   compresses, verifies and indexes every byte, while OneComp writes a summary.
 - ruri ingest takes ~16–18 minutes. It embeds 5,214 passages with a 130M
   model on CPU (candle, no Accelerate feature).
@@ -193,7 +206,8 @@ and each touched document goes through `read_document_verified`; at
 **Mixed: semantic-only retrieval is the weakest path on logs.**
 
 - It misses the Hadoop needle in every set.
-- It ranks exact needles deep: the median is ~11k chars into the context.
+- It ranks exact needles deep: the median hit snippet ends ~11k chars into
+  the context.
 - Hybrid recovers all exact and paraphrased needles.
 
 Lexical struggles with partial needles (4/8): once the digits are gone, what
@@ -228,15 +242,21 @@ property of these hand-written queries.
     `.qzt` and parses the index, and that time is reported separately. The OS
     page cache is not dropped.
   - Warm: one open store, one unrecorded warm-up pass, then 5 recorded passes.
-  - Warm results must equal the cold ones, and the run checks this.
+  - Warm contexts must equal the cold ones. The recorded runs checked only
+    that the rendered char count matched. This head also compares the
+    rendered text and the evidence refs, in order.
 - **Percentiles** follow the reference: p50 is `statistics.median`, and p95 is
   its `_percentile` (nearest rank with round-half-even). With 8 queries, the
   cold p95 is the maximum.
-- **The 72 quality checks are deterministic. Timings are single runs.** No
-  other timing job was running: the ORIGAMI R24 guard file was absent before
-  every timed phase. The machine was not otherwise idle: the load average was
-  5.8 before and 8.6 after, raised partly by our own multi-threaded
-  embedding.
+- **The 72 quality checks are deterministic. Timings are single runs.** The
+  ORIGAMI R24 guard file was absent at every check the recorded runs made:
+  at the start of each cold ingest, each model load and each query set.
+  Those runs did not check again before warm ingest repeats or the restore
+  pass, and would have treated a guard path that could not be checked as
+  absent (the path used was a plain missing file). This head checks before
+  those phases too and stops on any error other than "not found". The
+  machine was not otherwise idle: the 1 / 5 / 15-min load average was
+  5.78 / 5.38 / 5.37 before the LogHub run and 4.30 / 7.43 / 8.55 after.
 - **Recall is strict.** A needle counts only when the needle line appears
   byte-exactly in a snippet from its own observation. Passages are capped at
   480 bytes and split at line boundaries. A longer single line would be split
@@ -273,8 +293,10 @@ target/release/memory-pager-eval onecomp --output-dir "$OUT/scale-ruri" \
   --embedder ruri-v3-130m --models-dir "$MODELS" --ingest-repeats 0
 ```
 
-Add `--wait-while-exists FILE` to pause before each timed phase while another
-timing job runs. Each run writes `result.json` (ids, lengths, hashes and
+Add `--wait-while-exists FILE` to pause at the start of each timed phase
+(each ingest, model load, restore pass and query set) while another timing
+job runs. Only a missing file counts as absent; any other error checking it
+stops the run. Each run writes `result.json` (ids, lengths, hashes and
 figures; no corpus text, no paths) and `report.md`. It removes its stores.
 `cargo test` runs the same pipeline on small generated and fixture corpora
 with the model-free `hash-ngram-v1` embedder.
@@ -288,8 +310,9 @@ with the model-free `hash-ngram-v1` embedder.
    both repositories share one verified implementation.
 2. **Percentile rounding.** qzt's `examples/onecomp-comparable` p95 uses
    Rust's `round` (half away from zero). The reference uses Python's `round`
-   (half to even). They differ when `(n - 1) * 0.95` ends in .5 (for example
-   n = 11 or 31). memory-pager uses half-to-even.
+   (half to even). They differ when `(n - 1) * 0.95` is an even
+   integer plus .5: for n = 31 the index 28.5 rounds to 28 against 29
+   (n = 11 gives 9.5, which both round to 10). memory-pager uses half-to-even.
 3. **Verified range reads without whole-document hashing.** memory-pager
    proves a snippet with `read_range_verified` plus `read_document_verified`.
    The second call decodes and hashes the whole document, and that dominates
