@@ -8,6 +8,7 @@
 
 pub mod budget;
 pub mod context;
+pub mod embed;
 pub mod error;
 pub mod evidence;
 pub mod lexical;
@@ -16,6 +17,7 @@ pub mod store;
 
 pub use budget::{Chars, TokenCounter, Utf8Bytes};
 pub use context::{Context, ContextOptions, Snippet, assemble};
+pub use embed::{Embedder, EmbedderInfo, HashEmbedder, TextKind};
 pub use error::{Error, Result};
 pub use evidence::EvidenceRef;
-pub use store::{Hit, Store};
+pub use store::{Hit, Ranker, Store};

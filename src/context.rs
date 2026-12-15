@@ -1,6 +1,7 @@
 //! Bounded LLM context assembly.
 //!
-//! Candidates come from [`Store::search`] in rank order. Each candidate's text
+//! Candidates come from [`Store::search`] in rank order, ranked by the
+//! caller's [`Ranker`] (lexical, semantic or hybrid). Each candidate's text
 //! is obtained only through [`crate::store::Verifier::verify`], so every
 //! snippet in a [`Context`] is byte-identical to verified QZT evidence. The
 //! rendered context never exceeds the token budget, as counted by the
@@ -13,7 +14,7 @@ use serde::Serialize;
 use crate::budget::TokenCounter;
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceRef;
-use crate::store::Store;
+use crate::store::{Ranker, Store};
 
 /// Default number of ranked candidates considered before budgeting.
 pub const DEFAULT_MAX_CANDIDATES: usize = 64;
@@ -121,8 +122,8 @@ impl Context {
     }
 }
 
-/// Assembles a context for `query` under `options.budget_tokens`, counted by
-/// `counter`.
+/// Assembles a context for `query`, ranked by `ranker`, under
+/// `options.budget_tokens` counted by `counter`.
 ///
 /// Greedy in rank order: a candidate that does not fit is skipped and smaller
 /// lower-ranked candidates may still fill the remainder. The full render is
@@ -137,6 +138,7 @@ impl Context {
 pub fn assemble(
     store: &Store,
     query: &str,
+    ranker: Ranker<'_>,
     options: ContextOptions,
     counter: &dyn TokenCounter,
 ) -> Result<Context> {
@@ -145,7 +147,7 @@ pub fn assemble(
     let mut snippets: Vec<Snippet> = Vec::new();
     let (mut used, mut over_budget, mut duplicate) = (0_usize, 0, 0);
 
-    for hit in store.search(query, options.max_candidates) {
+    for hit in store.search(query, options.max_candidates, ranker)? {
         let overlaps = snippets
             .iter()
             .any(|kept| overlap(&kept.evidence, &hit.evidence));

@@ -1,0 +1,43 @@
+# Japanese retrieval eval: query<TAB>relevant doc. Queries paraphrase the
+# relevant doc with few shared words, so they test meaning, not string match.
+# All text in eval/ja was written for this project (MIT, like the repo).
+ストレージの空きがほとんど残っていない	d01.txt
+記憶装置の入出力がのろくなったのはなぜか	d02.txt
+ログインの合言葉を思い出せない	d03.txt
+特権ユーザーに多要素認証を義務付けた	d04.txt
+入社した人の最初の日に用意すること	d05.txt
+立て替えたお金はいつ戻ってくるか	d06.txt
+打ち合わせ部屋を押さえる方法	d07.txt
+悪天候のため明日は自宅から働く	d08.txt
+給湯室の機械の手入れ	d09.txt
+お昼ご飯の値段とメニュー	d10.txt
+支払い処理が詰まって利用者が待たされた	d11.txt
+レプリカの同期が追いついていない	d12.txt
+TLSの鍵ペアが失効しそう	d13.txt
+モバイル版を更新したら旧端末でクラッシュする	d14.txt
+Wi-Fiにつながらない	d15.txt
+印刷機に用紙が挟まった	d16.txt
+年の瀬の片付け	d17.txt
+年に一度の体の検査の前に食事を抜く	d18.txt
+子どもが生まれるので休みを取りたい	d19.txt
+地方への移動とホテル代の上限	d20.txt
+クエリにヒットしない場合の言い換え	d21.txt
+サインインすると何も表示されない	d22.txt
+品物の数が帳簿と食い違う	d23.txt
+お客様からの質問にいつまでに返事するか	d24.txt
+機械室が暑くなりすぎた	d25.txt
+バッテリー式の非常用電源を交換した	d26.txt
+取引先と資料をやり取りする安全な方法	d27.txt
+怪しいメールの添付を開いてしまった	d28.txt
+週の初めのミーティングで振り返る内容	d29.txt
+夏季休暇は何日まで続けて取れるか	d30.txt
+ラピスラズリのような青	d31.txt
+雨の季節に紙が湿気でよれる	d32.txt
+電車の遅れで始業に間に合わなかった	d33.txt
+会社の自動車を借りる手順	d34.txt
+届いた手紙はどこで受け取るか	d35.txt
+使わなくなったPCの処分	d36.txt
+自分の名刺がなくなりそう	d37.txt
+オフィスの緑の世話	d38.txt
+インデックス再構築中は新しい資料が見つからない	d39.txt
+古い記録はいつまで残しておくか	d40.txt

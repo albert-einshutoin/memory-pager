@@ -28,6 +28,10 @@ pub enum Error {
     DocumentRangeMismatch { doc_id: String },
     /// The index file declares an unsupported format or version.
     UnsupportedIndex(String),
+    /// The index's document list is not exactly the container's Document
+    /// Index (same ids, order, offsets, lengths and checksums, covering the
+    /// whole content without gaps).
+    DocumentListMismatch(String),
     /// A hex digest field is malformed.
     InvalidHex(String),
     /// Verified evidence was not valid UTF-8.
@@ -44,6 +48,28 @@ pub enum Error {
         budget: usize,
         empty_cost: usize,
     },
+    /// No embedder is registered under this name.
+    UnknownEmbedder { name: String, known: String },
+    /// A model embedder was selected but no models directory was given.
+    ModelsDirRequired { name: String },
+    /// A model file could not be read.
+    ModelFileMissing {
+        path: PathBuf,
+        name: String,
+        source: std::io::Error,
+    },
+    /// A model file's SHA-256 differs from the registry pin.
+    ModelFileMismatch {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+    /// Loading or running an embedding model failed.
+    Embedding(String),
+    /// The query embedder differs from the one that built the index vectors.
+    EmbedderMismatch { index: String, query: String },
+    /// Semantic ranking was requested but the index holds no vectors.
+    NoEmbeddings,
 }
 
 impl fmt::Display for Error {
@@ -69,6 +95,10 @@ impl fmt::Display for Error {
                 write!(f, "range bytes disagree with verified document {doc_id:?}")
             }
             Self::UnsupportedIndex(reason) => write!(f, "unsupported index: {reason}"),
+            Self::DocumentListMismatch(reason) => write!(
+                f,
+                "index document list disagrees with the evidence container: {reason}"
+            ),
             Self::InvalidHex(field) => write!(f, "invalid hex digest: {field}"),
             Self::SnippetNotUtf8 { doc_id } => {
                 write!(f, "verified evidence in {doc_id:?} is not valid UTF-8")
@@ -90,6 +120,36 @@ impl fmt::Display for Error {
                 f,
                 "token counter {counter} charges {empty_cost} tokens for an empty context, above the budget of {budget}"
             ),
+            Self::UnknownEmbedder { name, known } => {
+                write!(f, "unknown embedder {name:?} (known: {known})")
+            }
+            Self::ModelsDirRequired { name } => write!(
+                f,
+                "embedder {name} needs model files: pass --models-dir or set MEMORY_PAGER_MODELS"
+            ),
+            Self::ModelFileMissing { path, name, source } => write!(
+                f,
+                "{}: {source} (fetch it with scripts/fetch-model.sh {name} <models-dir>)",
+                path.display()
+            ),
+            Self::ModelFileMismatch {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{}: sha256 {actual} differs from the pinned {expected}; refusing unpinned model files",
+                path.display()
+            ),
+            Self::Embedding(reason) => write!(f, "embedding: {reason}"),
+            Self::EmbedderMismatch { index, query } => write!(
+                f,
+                "index vectors were built by {index} but the query embedder is {query}; re-index required (memory-pager reindex --embedder ...)"
+            ),
+            Self::NoEmbeddings => write!(
+                f,
+                "the index holds no embeddings; re-index with an embedder or use --mode lexical"
+            ),
         }
     }
 }
@@ -98,7 +158,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Qzt(error) => Some(error),
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::ModelFileMissing { source, .. } => Some(source),
             Self::Index(error) => Some(error),
             _ => None,
         }

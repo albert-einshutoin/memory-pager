@@ -80,7 +80,8 @@ pub fn from_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
         return Err(invalid());
     }
     let mut out = [0_u8; N];
-    for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (slot, pair) in out.iter_mut().zip(pairs) {
         let pair = std::str::from_utf8(pair).map_err(|_| invalid())?;
         *slot = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
     }
