@@ -374,7 +374,8 @@ verification exits non-zero.
 
 ## 7. Evaluation plan
 
-This section is a plan only. No numbers below were measured by Memory Pager.
+Measured results, caveats and repro commands for this plan are in
+[eval/onecomp-formal-v1.md](eval/onecomp-formal-v1.md) (`memory-pager-eval onecomp`).
 
 ### 7.1 Reference conditions
 

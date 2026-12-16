@@ -1,1 +1,5 @@
 /target
+# Benchmark corpora, model weights and eval output stay outside git.
+/models
+/corpora
+/onecomp-results

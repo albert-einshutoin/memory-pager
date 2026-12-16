@@ -37,3 +37,7 @@ tokenizers whose pre-processing adds no bytes and that add no special tokens
 (GPT-2 with `add_prefix_space`, for example, makes `"\n"` two tokens).
 `--token-counter chars` matches OneComp's "request chars". Model tokenizers
 are planned (see the design doc).
+
+Evaluation under OneComp formal-v1 conditions (DESIGN §7), with measured
+results and repro commands:
+[docs/eval/onecomp-formal-v1.md](docs/eval/onecomp-formal-v1.md).

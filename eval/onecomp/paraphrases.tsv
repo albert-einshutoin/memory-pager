@@ -1,0 +1,14 @@
+# Paraphrased needle queries for the pinned LogHub corpus (DESIGN §7).
+# One line per observation: observation id, SHA-256 of the needle the
+# reference sampler picks with seed 20260829, and a hand-written query that
+# keeps the needle's key facts but rewords it. The digest pins each line to
+# its needle, so a different corpus or seed is rejected instead of scored.
+# Format: id<TAB>needle_sha256<TAB>query
+Apache_2k.log	d92276f3eb0fadc6c0597af822fe08eee0c5355fe72bf1de869a7ca382140e26	Apache notice on 5 December 2005 at 07:25:59: worker environment init succeeded with workers2.properties
+BGL_2k.log	539c6e865df0e98251918a8bc3233447caf67a5be53ccec6ae60a6f867201d97	RAS kernel info on node R11-M1-NE-C:J06-U01 on 13 July 2005 around 04:00:50 reporting 114147592 double hummer alignment exceptions
+HDFS_2k.log	5360db46ff6863af872784007eff549b806257902baf5fe9cff2e3139a7f6f5d	DataBlockScanner verified block blk_-4984504651603069357 successfully at 13:56:45 on 10 Nov 2008
+Hadoop_2k.log	fb19d34526a3e5fc65a2d64b13471fb3344731df30f8a3eafb25d32acaa57484	LeaseRenewer warning on msra-sa-41: could not renew the lease for DFSClient_NONMAPREDUCE_1537864556_1 after 335 seconds, retrying soon
+Linux_2k.log	ee26bdd4c0c3e0d4c011c68f0a8a9d4737e275594d4f7c607776f18aa5a6c171	ftpd process 17675 accepted a connection from IP 212.65.68.82 on July 16 at 08:14:07
+OpenSSH_2k.log	d0f7dadf158b07bd12fddc97a2acfbe953e77dc9e0ee1cd459d7f898cd525d3c	sshd 25082 PAM authentication failure for root from host 183.62.140.253 on Dec 10 10:57:50
+Spark_2k.log	7eb16329f698e38c35be78ba9818bd364eff3f52e3c97a74f3ce87eae523ef3d	Spark executor started running task 25.0 of stage 29.0, TID 1345, on 2017-06-09 at 20:11:11
+Zookeeper_2k.log	b1960f5b5fff61953b848af5d9443b436f76c66c64cbc4b821e5042fbb31a74b	QuorumCnxManager listener got a connection request from 10.10.34.12 port 48600 on 2015-07-29 19:24:10
