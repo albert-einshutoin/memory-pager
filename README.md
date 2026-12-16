@@ -27,6 +27,47 @@ cargo run -- --store /tmp/mp-lex ingest tests/fixtures/corpus --embedder none
 cargo test
 ```
 
+### macOS on Apple Silicon: build with Accelerate
+
+On macOS arm64, build the CLI and the evaluator with `--features accelerate`.
+It runs the same model on Apple's Accelerate BLAS instead of candle's generic
+CPU path. The model, revision, prefixes, pooling, batching rules and the
+refusal to truncate a passage are the same in both builds. On an Apple M4
+it cut cold ruri-v3-130m ingest from 16.3 s to 6.5 s (median of 3 paired
+runs, 80 passages) with identical ranks and recall. `tests/models.rs`
+passes with it.
+
+```sh
+cargo build --release --locked --features accelerate --bins
+target/release/memory-pager --store /tmp/mp ingest tests/fixtures/corpus
+otool -L target/release/memory-pager | grep Accelerate.framework  # linked?
+```
+
+The evaluator records the build in `result.json` as `environment.features`
+(`["candle","accelerate"]` here, `["candle"]` for the portable build), and
+`report.md` repeats it. Check it before comparing timings:
+
+```sh
+jq -c .environment.features "$OUT/result.json"
+```
+
+Leave the feature off for the portable build (Linux, Intel Macs, CI); it is
+still the default. To compare the two builds on your machine, build each into
+its own target directory, then alternate them over three paired trials with
+fresh output directories and the same `RAYON_NUM_THREADS`:
+
+```sh
+cargo build --release --locked --bin memory-pager-eval                         # CARGO_TARGET_DIR=$PORTABLE
+cargo build --release --locked --bin memory-pager-eval --features accelerate   # CARGO_TARGET_DIR=$ACCEL
+memory-pager-eval onecomp --output-dir "$OUT" --observations 8 --body-chars 3200 \
+  --seed 20260829 --context-chars 24000 --max-candidates 64 \
+  --embedder ruri-v3-130m --models-dir "$MODELS" --ingest-repeats 0 --warm-rounds 1
+```
+
+Compare the ruri path's `ingest_ms.cold` (model load is `model_load_ms`,
+reported separately). The passage count, per-query ranks and recall should
+not change between builds.
+
 Every snippet in a context is read back from the `.qzt` through
 `read_range_verified` and `read_document_verified`, and the rendered context
 never exceeds the token budget.
