@@ -39,34 +39,47 @@ passes with it.
 
 ```sh
 cargo build --release --locked --features accelerate --bins
-target/release/memory-pager --store /tmp/mp ingest tests/fixtures/corpus
-otool -L target/release/memory-pager | grep Accelerate.framework  # linked?
-```
-
-The evaluator records the build in `result.json` as `environment.features`
-(`["candle","accelerate"]` here, `["candle"]` for the portable build), and
-`report.md` repeats it. Check it before comparing timings:
-
-```sh
-jq -c .environment.features "$OUT/result.json"
+otool -L target/release/memory-pager | grep Accelerate.framework  # prints a line if linked
+# ingest needs a new or empty store directory: an existing store fails with
+# "is not empty". Model files come from MEMORY_PAGER_MODELS, as above.
+STORE="$PWD/target/stores/accelerate-$(date +%s)"
+target/release/memory-pager --store "$STORE" ingest tests/fixtures/corpus
 ```
 
 Leave the feature off for the portable build (Linux, Intel Macs, CI); it is
-still the default. To compare the two builds on your machine, build each into
-its own target directory, then alternate them over three paired trials with
-fresh output directories and the same `RAYON_NUM_THREADS`:
+still the default.
+
+To compare the two builds on your machine, build each into its own target
+directory and run each binary by its path. The evaluator takes the model
+directory as `--models-dir`, the same directory `MEMORY_PAGER_MODELS` names.
+Every run needs a new output directory (the time stamp gives one). This runs
+one pair; repeat it three times, swapping which build goes first, with the
+same `RAYON_NUM_THREADS`:
 
 ```sh
-cargo build --release --locked --bin memory-pager-eval                         # CARGO_TARGET_DIR=$PORTABLE
-cargo build --release --locked --bin memory-pager-eval --features accelerate   # CARGO_TARGET_DIR=$ACCEL
-memory-pager-eval onecomp --output-dir "$OUT" --observations 8 --body-chars 3200 \
-  --seed 20260829 --context-chars 24000 --max-candidates 64 \
-  --embedder ruri-v3-130m --models-dir "$MODELS" --ingest-repeats 0 --warm-rounds 1
+PORTABLE="$PWD/target/portable" ACCEL="$PWD/target/accelerate"
+MODELS="$MEMORY_PAGER_MODELS"
+CARGO_TARGET_DIR="$PORTABLE" cargo build --release --locked --bin memory-pager-eval
+CARGO_TARGET_DIR="$ACCEL" cargo build --release --locked --bin memory-pager-eval --features accelerate
+ARGS=(onecomp --observations 8 --body-chars 3200 --seed 20260829
+  --context-chars 24000 --max-candidates 64 --embedder ruri-v3-130m
+  --models-dir "$MODELS" --ingest-repeats 0 --warm-rounds 1)
+SHOW='[.environment.features, (.paths[] | select(.path == "ruri-v3-130m")
+  | {passages, cold_ms: .ingest_ms.cold, model_load_ms})]'
+OUT="$PWD/target/bench/portable-$(date +%s)"
+"$PORTABLE/release/memory-pager-eval" "${ARGS[@]}" --output-dir "$OUT"
+jq -c "$SHOW" "$OUT/result.json"
+OUT="$PWD/target/bench/accelerate-$(date +%s)"
+"$ACCEL/release/memory-pager-eval" "${ARGS[@]}" --output-dir "$OUT"
+jq -c "$SHOW" "$OUT/result.json"
 ```
 
-Compare the ruri path's `ingest_ms.cold` (model load is `model_load_ms`,
-reported separately). The passage count, per-query ranks and recall should
-not change between builds.
+Each run writes `result.json` and `report.md` to its `$OUT`. Check
+`environment.features` before comparing timings: `["candle"]` for the
+portable build, `["candle","accelerate"]` for the Accelerate one (`report.md`
+repeats it). Compare the ruri path's `ingest_ms.cold`; model load is
+`model_load_ms`, reported separately. The passage count, per-query ranks and
+recall should not change between builds.
 
 Every snippet in a context is read back from the `.qzt` through
 `read_range_verified` and `read_document_verified`, and the rendered context
