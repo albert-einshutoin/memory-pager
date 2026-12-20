@@ -16,7 +16,10 @@ pub mod segment;
 pub mod store;
 
 pub use budget::{Chars, TokenCounter, Utf8Bytes};
-pub use context::{Context, ContextOptions, Snippet, assemble};
+pub use context::{
+    Assembly, AssemblyPolicy, Context, ContextOptions, Snippet, StopReason, assemble,
+    assemble_with_policy,
+};
 pub use embed::{Embedder, EmbedderInfo, HashEmbedder, TextKind};
 pub use error::{Error, Result};
 pub use evidence::EvidenceRef;

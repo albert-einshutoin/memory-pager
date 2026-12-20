@@ -6,7 +6,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use memory_pager::context::DEFAULT_MAX_CANDIDATES;
 use memory_pager::embed::{self, DEFAULT_EMBEDDER, Embedder, EmbedderInfo};
-use memory_pager::{Chars, ContextOptions, Ranker, Store, TokenCounter, Utf8Bytes, assemble};
+use memory_pager::{
+    AssemblyPolicy, Chars, ContextOptions, Ranker, Store, TokenCounter, Utf8Bytes,
+    assemble_with_policy,
+};
 
 /// `--embedder` value that builds a lexical-only index.
 const NO_EMBEDDER: &str = "none";
@@ -61,6 +64,9 @@ enum Command {
         token_counter: Counter,
         #[arg(long, default_value_t = DEFAULT_MAX_CANDIDATES)]
         max_candidates: usize,
+        /// Stop after a verified body contains the entire non-empty query verbatim and fits.
+        #[arg(long)]
+        stop_on_verbatim: bool,
         /// Ranking; defaults to hybrid when the index has vectors, else lexical.
         #[arg(long, value_enum)]
         mode: Option<Mode>,
@@ -232,6 +238,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             budget_tokens,
             token_counter,
             max_candidates,
+            stop_on_verbatim,
             mode,
             expected,
             json,
@@ -242,15 +249,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 budget_tokens,
                 max_candidates,
             };
-            let context = assemble(
+            let assembly = assemble_with_policy(
                 &store,
                 &query,
                 ranker(mode, embedder.as_deref()),
                 options,
                 token_counter.counter(),
+                AssemblyPolicy { stop_on_verbatim },
             )?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&context)?);
+            let context = &assembly.context;
+            if json && stop_on_verbatim {
+                println!("{}", serde_json::to_string_pretty(&assembly)?);
+            } else if json {
+                println!("{}", serde_json::to_string_pretty(context)?);
             } else {
                 print!("{}", context.render());
                 eprintln!(
@@ -262,6 +273,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     context.skipped_over_budget(),
                     context.skipped_duplicate(),
                 );
+                if stop_on_verbatim {
+                    eprintln!(
+                        "# stop: {:?}, {} verifications",
+                        assembly.stop_reason, assembly.verifications
+                    );
+                }
             }
         }
     }
