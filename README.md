@@ -27,6 +27,60 @@ cargo run -- --store /tmp/mp-lex ingest tests/fixtures/corpus --embedder none
 cargo test
 ```
 
+### macOS on Apple Silicon: build with Accelerate
+
+On macOS arm64, build the CLI and the evaluator with `--features accelerate`.
+It runs the same model on Apple's Accelerate BLAS instead of candle's generic
+CPU path. The model, revision, prefixes, pooling, batching rules and the
+refusal to truncate a passage are the same in both builds. On an Apple M4
+it cut cold ruri-v3-130m ingest from 16.3 s to 6.5 s (median of 3 paired
+runs, 80 passages) with identical ranks and recall. `tests/models.rs`
+passes with it.
+
+```sh
+cargo build --release --locked --features accelerate --bins
+otool -L target/release/memory-pager | grep Accelerate.framework  # prints a line if linked
+# ingest needs a new or empty store directory: an existing store fails with
+# "is not empty". Model files come from MEMORY_PAGER_MODELS, as above.
+STORE="$PWD/target/stores/accelerate-$(date +%s)"
+target/release/memory-pager --store "$STORE" ingest tests/fixtures/corpus
+```
+
+Leave the feature off for the portable build (Linux, Intel Macs, CI); it is
+still the default.
+
+To compare the two builds on your machine, build each into its own target
+directory and run each binary by its path. The evaluator takes the model
+directory as `--models-dir`, the same directory `MEMORY_PAGER_MODELS` names.
+Every run needs a new output directory (the time stamp gives one). This runs
+one pair; repeat it three times, swapping which build goes first, with the
+same `RAYON_NUM_THREADS`:
+
+```sh
+PORTABLE="$PWD/target/portable" ACCEL="$PWD/target/accelerate"
+MODELS="$MEMORY_PAGER_MODELS"
+CARGO_TARGET_DIR="$PORTABLE" cargo build --release --locked --bin memory-pager-eval
+CARGO_TARGET_DIR="$ACCEL" cargo build --release --locked --bin memory-pager-eval --features accelerate
+ARGS=(onecomp --observations 8 --body-chars 3200 --seed 20260829
+  --context-chars 24000 --max-candidates 64 --embedder ruri-v3-130m
+  --models-dir "$MODELS" --ingest-repeats 0 --warm-rounds 1)
+SHOW='[.environment.features, (.paths[] | select(.path == "ruri-v3-130m")
+  | {passages, cold_ms: .ingest_ms.cold, model_load_ms})]'
+OUT="$PWD/target/bench/portable-$(date +%s)"
+"$PORTABLE/release/memory-pager-eval" "${ARGS[@]}" --output-dir "$OUT"
+jq -c "$SHOW" "$OUT/result.json"
+OUT="$PWD/target/bench/accelerate-$(date +%s)"
+"$ACCEL/release/memory-pager-eval" "${ARGS[@]}" --output-dir "$OUT"
+jq -c "$SHOW" "$OUT/result.json"
+```
+
+Each run writes `result.json` and `report.md` to its `$OUT`. Check
+`environment.features` before comparing timings: `["candle"]` for the
+portable build, `["candle","accelerate"]` for the Accelerate one (`report.md`
+repeats it). Compare the ruri path's `ingest_ms.cold`; model load is
+`model_load_ms`, reported separately. The passage count, per-query ranks and
+recall should not change between builds.
+
 Every snippet in a context is read back from the `.qzt` through
 `read_range_verified` and `read_document_verified`, and the rendered context
 never exceeds the token budget.
