@@ -85,6 +85,16 @@ Every snippet in a context is read back from the `.qzt` through
 `read_range_verified` and `read_document_verified`, and the rendered context
 never exceeds the token budget.
 
+For a single passage, add `--stop-on-verbatim` to `memory-pager context` or
+`memory-pager-eval onecomp`. The library equivalent is `assemble_with_policy`
+with `AssemblyPolicy { stop_on_verbatim: true }`. The first verified body
+containing the entire non-empty query byte-for-byte ends selection only if
+the full rendered prefix fits. Earlier snippets stay in the context. A shared
+phrase can stop at another source, so keep the default for multiple sources.
+The opt-in CLI reports `stop_reason` and `verifications` in JSON (or on
+stderr for text). Evaluator `per_query` rows record both for either policy.
+Counts include oversized candidates and exclude independent re-verification.
+
 Tokens are counted by a pluggable `TokenCounter`. The default, `utf8-bytes`,
 counts one token per UTF-8 byte. That is an upper bound only for byte-level
 tokenizers whose pre-processing adds no bytes and that add no special tokens

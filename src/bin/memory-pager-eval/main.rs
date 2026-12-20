@@ -88,6 +88,9 @@ struct OnecompArgs {
     paraphrases: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_MAX_CANDIDATES)]
     max_candidates: usize,
+    /// Stop after a verified body contains the entire non-empty query verbatim and fits.
+    #[arg(long)]
+    stop_on_verbatim: bool,
     /// Warm ingests after the cold one.
     #[arg(long, default_value_t = 2)]
     ingest_repeats: usize,
@@ -122,6 +125,7 @@ fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
     let settings = Settings {
         context_chars: args.context_chars,
         max_candidates: args.max_candidates,
+        stop_on_verbatim: args.stop_on_verbatim,
         ingest_repeats: args.ingest_repeats,
         warm_rounds: args.warm_rounds,
     };

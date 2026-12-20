@@ -89,6 +89,11 @@ fn generated_run_stays_in_budget_and_recalls_exact_needles_lexically() {
     // The markers are unique tokens, so BM25 must put each first.
     let (_, lexical_exact) = &sets(&result)[0];
     assert_eq!(lexical_exact["needle_recall_rate"], 1.0);
+    assert_eq!(result["settings"]["stop_on_verbatim"], false);
+    assert_eq!(
+        lexical_exact["per_query"][0]["stop_reason"],
+        "candidates_exhausted"
+    );
 
     let report = fs::read_to_string(out.join("report.md")).unwrap();
     assert!(!report.contains("| OneComp published |"), "{report}");
@@ -132,6 +137,7 @@ fn corpus_run_uses_paraphrases_pinned_to_their_needles() {
             corpus.to_str().unwrap(),
             "--paraphrases",
             tsv.to_str().unwrap(),
+            "--stop-on-verbatim",
             "--ingest-repeats",
             "0",
             "--warm-rounds",
@@ -139,6 +145,11 @@ fn corpus_run_uses_paraphrases_pinned_to_their_needles() {
         ],
         &out,
     );
+    assert_eq!(result["settings"]["stop_on_verbatim"], true);
+    for row in sets(&result)[0].1["per_query"].as_array().unwrap() {
+        assert_eq!(row["stop_reason"], "verbatim");
+        assert_eq!(row["verifications"], 1);
+    }
     assert_eq!(result["corpus"]["mode"], "corpus");
     assert_eq!(result["corpus"]["files"][0]["id"], "a.log");
     let names: Vec<&str> = result["query_sets"]

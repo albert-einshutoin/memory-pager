@@ -21,7 +21,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use memory_pager::{
-    Chars, Context, ContextOptions, Embedder, EvidenceRef, Ranker, Store, TokenCounter, assemble,
+    Assembly, AssemblyPolicy, Chars, ContextOptions, Embedder, EvidenceRef, Ranker, StopReason,
+    Store, TokenCounter, assemble_with_policy,
 };
 use serde_json::{Value, json};
 
@@ -36,6 +37,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub struct Settings {
     pub context_chars: usize,
     pub max_candidates: usize,
+    pub stop_on_verbatim: bool,
     pub ingest_repeats: usize,
     pub warm_rounds: usize,
 }
@@ -46,6 +48,7 @@ impl Settings {
             "context_chars": self.context_chars,
             "token_counter": Chars.id(),
             "max_candidates": self.max_candidates,
+            "stop_on_verbatim": self.stop_on_verbatim,
             "ingest_repeats": self.ingest_repeats,
             "warm_rounds": self.warm_rounds,
         })
@@ -221,6 +224,8 @@ pub struct Outcome {
     pub request_chars: usize,
     pub within_budget: bool,
     pub snippets: usize,
+    pub verifications: usize,
+    pub stop_reason: StopReason,
     /// Every snippet ref re-verified by a fresh verifier and equal to its text.
     pub reverified: bool,
     /// 1-based position of the first snippet from the needle's own
@@ -239,10 +244,11 @@ pub struct Outcome {
 /// Checks one context against its observation.
 pub fn evaluate(
     store: &Store,
-    context: &Context,
+    assembly: &Assembly,
     item: &Observation,
     budget: usize,
 ) -> Result<Outcome> {
+    let context = &assembly.context;
     let request_chars = Chars.count(&context.render());
     if request_chars != context.used_tokens() {
         return Err(format!(
@@ -271,6 +277,8 @@ pub fn evaluate(
         request_chars,
         within_budget: request_chars <= budget,
         snippets: snippets.len(),
+        verifications: assembly.verifications,
+        stop_reason: assembly.stop_reason,
         reverified,
         rank: rank.map(|position| position + 1),
         found_anywhere: snippets.iter().any(|s| s.text().contains(&item.needle)),
@@ -350,13 +358,19 @@ fn run_set(
 }
 
 /// What a warm context must reproduce from its cold run.
-fn fingerprint(context: &Context) -> (String, Vec<EvidenceRef>) {
+fn fingerprint(assembly: &Assembly) -> (String, Vec<EvidenceRef>, StopReason, usize) {
+    let context = &assembly.context;
     let refs = context
         .snippets()
         .iter()
         .map(|s| s.evidence().clone())
         .collect();
-    (context.render(), refs)
+    (
+        context.render(),
+        refs,
+        assembly.stop_reason,
+        assembly.verifications,
+    )
 }
 
 fn timed_query(
@@ -364,12 +378,21 @@ fn timed_query(
     query: &Query,
     ranker: Ranker<'_>,
     settings: Settings,
-) -> Result<(f64, f64, Context)> {
+) -> Result<(f64, f64, Assembly)> {
     let started = Instant::now();
     store.search(&query.text, settings.max_candidates, ranker)?;
     let query_ms = ms(started);
     let started = Instant::now();
-    let context = assemble(store, &query.text, ranker, options(settings), &Chars)?;
+    let context = assemble_with_policy(
+        store,
+        &query.text,
+        ranker,
+        options(settings),
+        &Chars,
+        AssemblyPolicy {
+            stop_on_verbatim: settings.stop_on_verbatim,
+        },
+    )?;
     Ok((query_ms, ms(started), context))
 }
 
@@ -397,6 +420,8 @@ pub fn summarise(
                 "query_sha256": sha256_hex(query.text.as_bytes()),
                 "request_chars": outcome.request_chars,
                 "snippets": outcome.snippets,
+                "verifications": outcome.verifications,
+                "stop_reason": outcome.stop_reason,
                 "rank": outcome.rank,
                 "found_anywhere": outcome.found_anywhere,
                 "chars_to_needle": outcome.chars_to_needle,

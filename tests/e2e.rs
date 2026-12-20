@@ -6,8 +6,9 @@ use std::process::Command;
 
 use memory_pager::store::{INDEX_FILE, QZT_FILE};
 use memory_pager::{
-    Chars, Context, ContextOptions, Embedder, Error, EvidenceRef, HashEmbedder, Ranker, Store,
-    TokenCounter, Utf8Bytes, assemble,
+    Assembly, AssemblyPolicy, Chars, Context, ContextOptions, Embedder, Error, EvidenceRef,
+    HashEmbedder, Ranker, StopReason, Store, TokenCounter, Utf8Bytes, assemble,
+    assemble_with_policy,
 };
 use tempfile::TempDir;
 
@@ -154,6 +155,100 @@ fn duplicate_content_is_included_once() {
     assert!(context.skipped_duplicate() >= 1);
 }
 
+const SINGLE: AssemblyPolicy = AssemblyPolicy {
+    stop_on_verbatim: true,
+};
+
+// Equal BM25 scores keep these one-token documents in filename order.
+// Every header contains "alpha", even when the body has different case.
+fn alpha_store(bodies: &[&str]) -> (TempDir, Store) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input");
+    fs::create_dir(&input).unwrap();
+    for (i, body) in bodies.iter().enumerate() {
+        fs::write(input.join(format!("alpha-{i}")), body).unwrap();
+    }
+    let store = Store::ingest(&input, &dir.path().join("store"), None).unwrap();
+    (dir, store)
+}
+
+fn alpha_lookup(store: &Store, budget: usize, counter: &dyn TokenCounter) -> Assembly {
+    assemble_with_policy(
+        store,
+        "alpha",
+        Ranker::Lexical,
+        options(budget),
+        counter,
+        SINGLE,
+    )
+    .unwrap()
+}
+
+#[test]
+fn verbatim_stops_at_first_verified_body_across_sources() {
+    let (_dir, store) = alpha_store(&["alpha!", "alpha?", "alpha!"]);
+    let all = context(&store, "alpha", 4000);
+    assert_eq!(all.snippets().len(), 2);
+    assert_eq!(all.skipped_duplicate(), 1);
+    let result = alpha_lookup(&store, 4000, &Utf8Bytes);
+    assert_eq!(result.stop_reason, StopReason::Verbatim);
+    assert_eq!(result.verifications, 1);
+    assert_eq!(result.context.snippets().len(), 1);
+    assert_eq!(result.context.snippets()[0].text(), "alpha!");
+}
+
+#[test]
+fn verbatim_ignores_headers_scores_and_duplicate_content() {
+    let (_dir, store) = alpha_store(&["ALPHA", "ALPHA", "Alpha"]);
+    let result = alpha_lookup(&store, 4000, &Utf8Bytes);
+    assert!(result.context.render().contains("alpha"));
+    assert!(result.context.snippets().iter().all(|s| s.score() > 0.0));
+    assert_eq!(result.stop_reason, StopReason::CandidatesExhausted);
+    assert_eq!(result.context.skipped_duplicate(), 1);
+    assert_eq!(result.verifications, 2);
+    assert_eq!(
+        result.context.render(),
+        context(&store, "alpha", 4000).render()
+    );
+}
+
+#[test]
+fn oversized_verbatim_match_does_not_stop_selection() {
+    let (_dir, store) = alpha_store(&[&format!("alpha{}", "!".repeat(200)), "alpha"]);
+    let result = alpha_lookup(&store, 100, &Utf8Bytes);
+    assert_eq!(result.stop_reason, StopReason::Verbatim);
+    assert_eq!(result.verifications, 2);
+    assert_eq!(result.context.skipped_over_budget(), 1);
+    assert_eq!(result.context.snippets()[0].text(), "alpha");
+}
+
+#[test]
+fn verbatim_recounts_the_prefix_and_continues_after_rejection() {
+    struct BoundaryCost;
+    impl TokenCounter for BoundaryCost {
+        fn id(&self) -> &'static str {
+            "boundary"
+        }
+        fn count(&self, text: &str) -> usize {
+            if text.contains("ALPHA") && text.contains("alpha!") {
+                1000
+            } else {
+                text.len()
+            }
+        }
+    }
+    let (_dir, store) = alpha_store(&["ALPHA", "alpha!", "alpha?"]);
+    let result = alpha_lookup(&store, 90, &BoundaryCost);
+    assert_eq!(result.stop_reason, StopReason::Verbatim);
+    assert_eq!(result.verifications, 3);
+    let context = result.context;
+    assert_eq!(context.skipped_over_budget(), 1);
+    assert_eq!(context.snippets()[0].text(), "ALPHA");
+    assert_eq!(context.snippets()[1].text(), "alpha?");
+    assert_eq!(context.used_tokens(), BoundaryCost.count(&context.render()));
+    assert!(context.used_tokens() <= 90);
+}
+
 fn some_ref(store: &Store) -> EvidenceRef {
     store
         .search("disk full", 1, Ranker::Lexical)
@@ -230,6 +325,17 @@ fn tampered_index_blocks_context_assembly() {
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
 
     let store = Store::open(&store_dir).unwrap();
+    assert!(
+        assemble_with_policy(
+            &store,
+            "disk full",
+            Ranker::Lexical,
+            options(4000),
+            &Utf8Bytes,
+            SINGLE
+        )
+        .is_err()
+    );
     assert!(
         assemble(
             &store,
@@ -368,6 +474,21 @@ fn cli_demonstrates_ingest_query_context() {
     assert_eq!(json["token_counter"], "chars");
     assert!(json["used_tokens"].as_u64().unwrap() <= 300);
 
+    assert!(json.get("stop_reason").is_none());
+    let single = run(&[
+        "context",
+        "disk full",
+        "--mode",
+        "lexical",
+        "--stop-on-verbatim",
+        "--json",
+    ]);
+    assert!(single.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(json["stop_reason"], "verbatim");
+    assert_eq!(json["verifications"], 1);
+    assert_eq!(json["snippets"].as_array().unwrap().len(), 1);
+
     let lexical = run(&["query", "disk full", "--mode", "lexical"]);
     assert!(lexical.status.success());
 
@@ -486,6 +607,23 @@ fn ingest_embedded(embedder: &dyn Embedder) -> (TempDir, Store) {
     let dir = TempDir::new().unwrap();
     let store = Store::ingest(&corpus(), &dir.path().join("store"), Some(embedder)).unwrap();
     (dir, store)
+}
+
+#[test]
+fn empty_query_cannot_stop_at_a_semantic_hit() {
+    let embedder = HashEmbedder::new();
+    let (_dir, store) = ingest_embedded(&embedder);
+    let result = assemble_with_policy(
+        &store,
+        "",
+        Ranker::Semantic(&embedder),
+        options(4000),
+        &Utf8Bytes,
+        SINGLE,
+    )
+    .unwrap();
+    assert!(result.context.snippets().len() > 1);
+    assert_eq!(result.stop_reason, StopReason::CandidatesExhausted);
 }
 
 #[test]

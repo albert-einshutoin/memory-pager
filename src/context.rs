@@ -28,7 +28,7 @@ pub struct ContextOptions {
     pub max_candidates: usize,
 }
 
-/// One verified snippet. Only [`assemble`] constructs it, so holding a
+/// One verified snippet. Only the assembler constructs it, so holding a
 /// `Snippet` means its text came from a verified QZT read.
 #[derive(Debug, Clone, Serialize)]
 pub struct Snippet {
@@ -64,7 +64,7 @@ impl Snippet {
     }
 }
 
-/// An assembled context. Only [`assemble`] constructs it.
+/// An assembled context. Only the assembler constructs it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Context {
     query: String,
@@ -122,6 +122,36 @@ impl Context {
     }
 }
 
+/// Selection policy for [`assemble_with_policy`]. The default collects multiple snippets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AssemblyPolicy {
+    /// Stop at the first accepted body containing the entire non-empty query
+    /// byte-for-byte. Repeated text cannot identify a specific source.
+    pub stop_on_verbatim: bool,
+}
+
+/// Why assembly finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// All ranked candidates up to the search limit were considered.
+    CandidatesExhausted,
+    /// A verified literal match survived the full render recount.
+    Verbatim,
+}
+
+/// Context and diagnostics for one assembly.
+#[derive(Debug, Clone, Serialize)]
+pub struct Assembly {
+    /// Verified, budgeted context.
+    #[serde(flatten)]
+    pub context: Context,
+    /// Why selection ended.
+    pub stop_reason: StopReason,
+    /// Calls to the verifier, including candidates rejected for cost.
+    pub verifications: usize,
+}
+
 /// Assembles a context for `query`, ranked by `ranker`, under
 /// `options.budget_tokens` counted by `counter`.
 ///
@@ -142,20 +172,52 @@ pub fn assemble(
     options: ContextOptions,
     counter: &dyn TokenCounter,
 ) -> Result<Context> {
+    Ok(assemble_with_policy(
+        store,
+        query,
+        ranker,
+        options,
+        counter,
+        AssemblyPolicy::default(),
+    )?
+    .context)
+}
+
+/// Like [`assemble`], with explicit selection policy and diagnostics.
+pub fn assemble_with_policy(
+    store: &Store,
+    query: &str,
+    ranker: Ranker<'_>,
+    options: ContextOptions,
+    counter: &dyn TokenCounter,
+    policy: AssemblyPolicy,
+) -> Result<Assembly> {
     let mut verifier = store.verifier();
     let mut seen_checksums = HashSet::new();
-    let mut snippets: Vec<Snippet> = Vec::new();
-    let (mut used, mut over_budget, mut duplicate) = (0_usize, 0, 0);
+    let mut used = 0_usize;
+    let mut verifications = 0;
+    let mut context = Context {
+        query: query.to_owned(),
+        token_counter: counter.id().to_owned(),
+        budget_tokens: options.budget_tokens,
+        used_tokens: 0,
+        snippets: Vec::new(),
+        skipped_over_budget: 0,
+        skipped_duplicate: 0,
+    };
 
     for hit in store.search(query, options.max_candidates, ranker)? {
-        let overlaps = snippets
+        let overlaps = context
+            .snippets
             .iter()
             .any(|kept| overlap(&kept.evidence, &hit.evidence));
-        if overlaps || seen_checksums.contains(&hit.evidence.blake3) {
-            duplicate += 1;
+        let checksum = hit.evidence.blake3;
+        if overlaps || seen_checksums.contains(&checksum) {
+            context.skipped_duplicate += 1;
             continue;
         }
         let bytes = verifier.verify(&hit.evidence)?;
+        verifications += 1;
         let text = String::from_utf8(bytes).map_err(|_| Error::SnippetNotUtf8 {
             doc_id: hit.evidence.doc_id.clone(),
         })?;
@@ -164,30 +226,41 @@ pub fn assemble(
             score: hit.score,
             text,
         };
-        let cost = counter.count(&snippet.render(snippets.len() + 1));
+        let cost = counter.count(&snippet.render(context.snippets.len() + 1));
         let Some(total) = used
             .checked_add(cost)
             .filter(|total| *total <= options.budget_tokens)
         else {
-            over_budget += 1;
+            context.skipped_over_budget += 1;
             continue;
         };
+        let matched = policy.stop_on_verbatim && !query.is_empty() && snippet.text.contains(query);
+        context.snippets.push(snippet);
+        if matched {
+            // Commit neither cost nor dedup state until the full prefix fits.
+            let recounted = counter.count(&context.render());
+            if recounted <= options.budget_tokens {
+                context.used_tokens = recounted;
+                return Ok(Assembly {
+                    context,
+                    stop_reason: StopReason::Verbatim,
+                    verifications,
+                });
+            }
+            context.snippets.pop();
+            context.skipped_over_budget += 1;
+            continue;
+        }
         used = total;
-        seen_checksums.insert(snippet.evidence.blake3);
-        snippets.push(snippet);
+        seen_checksums.insert(checksum);
     }
 
-    let mut context = Context {
-        query: query.to_owned(),
-        token_counter: counter.id().to_owned(),
-        budget_tokens: options.budget_tokens,
-        used_tokens: 0,
-        snippets,
-        skipped_over_budget: over_budget,
-        skipped_duplicate: duplicate,
-    };
     fit_to_budget(&mut context, counter)?;
-    Ok(context)
+    Ok(Assembly {
+        context,
+        stop_reason: StopReason::CandidatesExhausted,
+        verifications,
+    })
 }
 
 /// Re-counts the whole render and drops trailing snippets until it fits.
