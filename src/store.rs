@@ -144,6 +144,7 @@ pub struct Hit {
 pub struct Store {
     dir: PathBuf,
     index: Index,
+    bm25: Bm25<'static>,
     reader: qzt::QztReader,
 }
 
@@ -239,9 +240,11 @@ impl Store {
             }
         }
         let reader = open_evidence(store_dir, &index.evidence, &index.documents)?;
+        let bm25 = Bm25::owned(index.passages.iter().map(|p| &p.terms));
         Ok(Self {
             dir: store_dir.to_owned(),
             index,
+            bm25,
             reader,
         })
     }
@@ -313,10 +316,10 @@ impl Store {
     /// query embedder's identity equals the one recorded in the index.
     pub fn search(&self, query: &str, limit: usize, ranker: Ranker<'_>) -> Result<Vec<Hit>> {
         let order = match ranker {
-            Ranker::Lexical => self.lexical(query),
+            Ranker::Lexical => self.bm25.rank(query),
             Ranker::Semantic(embedder) => self.semantic(query, embedder)?,
             Ranker::Hybrid(embedder) => {
-                reciprocal_rank_fusion(&[self.lexical(query), self.semantic(query, embedder)?])
+                reciprocal_rank_fusion(&[self.bm25.rank(query), self.semantic(query, embedder)?])
             }
         };
         Ok(order
@@ -327,10 +330,6 @@ impl Store {
                 score,
             })
             .collect())
-    }
-
-    fn lexical(&self, query: &str) -> Vec<(usize, f64)> {
-        Bm25::new(self.index.passages.iter().map(|p| &p.terms)).rank(query)
     }
 
     fn semantic(&self, query: &str, embedder: &dyn Embedder) -> Result<Vec<(usize, f64)>> {

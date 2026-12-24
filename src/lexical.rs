@@ -1,6 +1,7 @@
 //! Lexical retrieval: a tokenizer and Okapi BM25 over passage term counts.
 //! No embeddings and no network; this is the skeleton's stand-in ranker.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 /// Tokenizer identity recorded in the index.
@@ -31,68 +32,81 @@ pub fn term_counts(text: &str) -> BTreeMap<String, u32> {
 
 /// BM25 scorer over a fixed passage collection.
 pub struct Bm25<'a> {
-    passages: Vec<&'a BTreeMap<String, u32>>,
+    postings: HashMap<Cow<'a, str>, Vec<(usize, u32)>>,
     lengths: Vec<f64>,
     avg_len: f64,
-    doc_freq: HashMap<&'a str, usize>,
 }
 
 impl<'a> Bm25<'a> {
-    /// Builds collection statistics.
+    /// Builds postings borrowing the collection's term strings.
     pub fn new(passages: impl IntoIterator<Item = &'a BTreeMap<String, u32>>) -> Self {
-        let passages: Vec<_> = passages.into_iter().collect();
-        let lengths: Vec<f64> = passages
-            .iter()
-            .map(|terms| f64::from(terms.values().sum::<u32>()))
-            .collect();
+        Self::build(passages, Cow::Borrowed)
+    }
+
+    // A Store owns both the source index and its scorer, so the scorer must
+    // own its keys. Copy each distinct term only once.
+    pub(crate) fn owned<'t>(passages: impl IntoIterator<Item = &'t BTreeMap<String, u32>>) -> Self {
+        Self::build(passages, |term| Cow::Owned(term.to_owned()))
+    }
+
+    fn build<'t>(
+        passages: impl IntoIterator<Item = &'t BTreeMap<String, u32>>,
+        key: impl Fn(&'t str) -> Cow<'a, str>,
+    ) -> Self {
+        let mut postings: HashMap<_, Vec<_>> = HashMap::new();
+        let mut lengths = Vec::new();
+        for (index, terms) in passages.into_iter().enumerate() {
+            let mut length = 0.0;
+            for (term, &tf) in terms {
+                length += f64::from(tf);
+                if let Some(list) = postings.get_mut(term.as_str()) {
+                    list.push((index, tf));
+                } else {
+                    postings.insert(key(term), vec![(index, tf)]);
+                }
+            }
+            lengths.push(length);
+        }
         let avg_len = if lengths.is_empty() {
             0.0
         } else {
             lengths.iter().sum::<f64>() / lengths.len() as f64
         };
-        let mut doc_freq = HashMap::new();
-        for terms in &passages {
-            for term in terms.keys() {
-                *doc_freq.entry(term.as_str()).or_insert(0) += 1;
-            }
-        }
         Self {
-            passages,
+            postings,
             lengths,
             avg_len,
-            doc_freq,
         }
     }
 
-    /// Scores every passage; returns `(passage index, score)` for score > 0,
+    /// Scores matching passages; returns `(passage index, score)` for score > 0,
     /// best first, ties broken by passage index.
     pub fn rank(&self, query: &str) -> Vec<(usize, f64)> {
         let mut terms: Vec<String> = tokenize(query).collect();
         terms.sort();
         terms.dedup();
-        let n = self.passages.len() as f64;
-        let mut scored: Vec<(usize, f64)> = self
-            .passages
-            .iter()
-            .enumerate()
-            .map(|(index, counts)| {
+        let n = self.lengths.len() as f64;
+        let mut scores = HashMap::new();
+        // Visit terms in the same order for every passage to preserve f64 sums.
+        for term in terms {
+            let Some(list) = self.postings.get(term.as_str()) else {
+                continue;
+            };
+            let df = list.len() as f64;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            for &(index, tf) in list {
+                let tf = f64::from(tf);
                 let norm =
                     BM25_K1 * (1.0 - BM25_B + BM25_B * self.lengths[index] / self.avg_len.max(1.0));
-                let score = terms
-                    .iter()
-                    .filter_map(|term| {
-                        let tf = f64::from(*counts.get(term)?);
-                        let df = *self.doc_freq.get(term.as_str())? as f64;
-                        let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                        Some(idf * tf * (BM25_K1 + 1.0) / (tf + norm))
-                    })
-                    .sum::<f64>();
-                (index, score)
-            })
+                *scores.entry(index).or_insert(0.0) += idf * tf * (BM25_K1 + 1.0) / (tf + norm);
+            }
+        }
+        let mut ranked: Vec<_> = scores
+            .into_iter()
             .filter(|(_, score)| *score > 0.0)
             .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        scored
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked
     }
 }
 
@@ -116,6 +130,29 @@ mod tests {
         let ranked = Bm25::new(&docs).rank("disk full");
         let order: Vec<_> = ranked.iter().map(|(index, _)| *index).collect();
         assert_eq!(order, [1, 2]);
+    }
+
+    #[test]
+    fn repeated_queries_preserve_scores_and_passage_order_on_ties() {
+        let docs = [
+            "alpha beta beta",
+            "!!!",
+            "alpha beta beta",
+            "beta gamma gamma",
+        ]
+        .map(term_counts);
+        let bm25 = Bm25::owned(&docs);
+        // Four passages including the empty token list. All matches have
+        // length 3, the mean is 9/4, and alpha and beta occur in 2 and 3.
+        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * 3.0 / 2.25);
+        let alpha = 2.0_f64.ln() * (BM25_K1 + 1.0) / (1.0 + norm);
+        let beta_idf = (1.5_f64 / 3.5 + 1.0).ln();
+        let both = alpha + beta_idf * 2.0 * (BM25_K1 + 1.0) / (2.0 + norm);
+        let beta = beta_idf * (BM25_K1 + 1.0) / (1.0 + norm);
+        let expected = [(0, both), (2, both), (3, beta)];
+        assert_eq!(bm25.rank("BETA alpha beta"), expected);
+        assert_eq!(bm25.rank("missing"), []);
+        assert_eq!(bm25.rank("alpha beta"), expected);
     }
 
     #[test]
