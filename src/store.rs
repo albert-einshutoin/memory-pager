@@ -187,7 +187,15 @@ impl Store {
                 blake3: evidence::blake3(text.as_bytes()),
             });
         }
+        // Each verified snippet read decompresses every chunk it touches.
         let container = qzt::WriterBuilder::new()
+            .options(qzt::WriterOptions {
+                chunker: qzt::ChunkerOptions {
+                    target_chunk_size: 64 * 1024,
+                    max_chunk_size: 256 * 1024,
+                },
+                ..Default::default()
+            })
             .document_spans(spans)
             .pack(&packed)?;
         let container_id = qzt::QztReader::open(&container)?.info().container_id;
