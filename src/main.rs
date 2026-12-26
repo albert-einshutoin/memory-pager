@@ -1,12 +1,17 @@
 //! `memory-pager` CLI: ingest -> query -> context.
 
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use memory_pager::budget::Measure;
 use memory_pager::context::DEFAULT_MAX_CANDIDATES;
 use memory_pager::embed::{self, DEFAULT_EMBEDDER, Embedder, EmbedderInfo};
-use memory_pager::{Chars, ContextOptions, Ranker, Store, TokenCounter, Utf8Bytes, assemble};
+use memory_pager::{
+    Chars, ContextOptions, Ranker, Selection, Store, Utf8Bytes, assemble_selected,
+    evidence::from_hex,
+};
 
 /// `--embedder` value that builds a lexical-only index.
 const NO_EMBEDDER: &str = "none";
@@ -14,13 +19,16 @@ const NO_EMBEDDER: &str = "none";
 #[derive(Parser)]
 #[command(name = "memory-pager", version, about)]
 struct Cli {
-    /// Store directory (holds evidence.qzt and index.json).
+    /// Store directory (holds catalog.json, QZT files and derived indexes).
     #[arg(long, global = true, default_value = ".memory-pager")]
     store: PathBuf,
     /// Directory holding one sub-directory of model files per embedder
     /// (see scripts/fetch-model.sh). Nothing is downloaded at run time.
     #[arg(long, global = true, env = "MEMORY_PAGER_MODELS")]
     models_dir: Option<PathBuf>,
+    /// Require this trusted BLAKE3 of catalog.json for read commands.
+    #[arg(long, global = true)]
+    expected_catalog_blake3: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -31,11 +39,41 @@ enum Command {
     Ingest {
         /// File or directory to ingest (recursively, in path order).
         input: PathBuf,
+        /// Omit files and directories with this exact base name. Repeatable.
+        #[arg(long)]
+        exclude: Vec<String>,
         #[command(flatten)]
         embedder: EmbedderArg,
     },
-    /// Rebuild index.json from the verified documents in evidence.qzt, e.g.
-    /// after switching embedders. The .qzt file is not modified.
+    /// Import a Document Index-bearing QZT with a separately trusted digest.
+    Import {
+        input: PathBuf,
+        #[arg(long)]
+        blake3: String,
+        #[command(flatten)]
+        embedder: EmbedderArg,
+    },
+    /// Add new documents to an existing collection.
+    Add(Change),
+    /// Replace documents by relative id, retaining earlier evidence.
+    Update(Change),
+    /// Hide an id from future searches. Original bytes remain verifiable.
+    Delete { doc_id: String },
+    /// Copy the catalog and all evidence. Run reindex at the destination.
+    Backup { destination: PathBuf },
+    /// Show identities, revisions, counts and retention metadata as JSON.
+    Info,
+    /// Deep-check evidence or verify one JSON `EvidenceRef` file.
+    Verify { reference: Option<PathBuf> },
+    /// Print the registered download pins for scripts/fetch-model.sh.
+    ModelFiles { name: String },
+    /// Migrate an old v2 store to a new empty destination, leaving it intact.
+    Migrate {
+        source: PathBuf,
+        #[command(flatten)]
+        embedder: EmbedderArg,
+    },
+    /// Rebuild disposable indexes from the catalog and verified originals.
     Reindex {
         #[command(flatten)]
         embedder: EmbedderArg,
@@ -45,31 +83,70 @@ enum Command {
         query: String,
         #[arg(long, default_value_t = 5)]
         top_k: usize,
+        /// Include weak candidates for diagnostics.
+        #[arg(long)]
+        all: bool,
+        /// Print verified references, per-ranker scores and status as JSON.
+        #[arg(long)]
+        json: bool,
         /// Ranking; defaults to hybrid when the index has vectors, else lexical.
         #[arg(long, value_enum)]
         mode: Option<Mode>,
         #[command(flatten)]
         expected: ExpectedEmbedder,
     },
-    /// Assemble a verified context under a token budget.
+    /// Assemble verified text under a budget, or print diagnostics as JSON.
     Context {
         query: String,
-        #[arg(long, default_value_t = 2000)]
-        budget_tokens: usize,
-        /// How tokens are counted until a model tokenizer is configured.
-        #[arg(long, value_enum, default_value_t = Counter::Utf8Bytes)]
-        token_counter: Counter,
-        #[arg(long, default_value_t = DEFAULT_MAX_CANDIDATES)]
-        max_candidates: usize,
-        /// Ranking; defaults to hybrid when the index has vectors, else lexical.
-        #[arg(long, value_enum)]
-        mode: Option<Mode>,
         #[command(flatten)]
-        expected: ExpectedEmbedder,
-        /// Print the full context as JSON instead of rendered text.
+        options: ContextArgs,
         #[arg(long)]
         json: bool,
     },
+    /// Read one JSON string per line, reusing one store snapshot and model.
+    Batch(ContextArgs),
+}
+
+#[derive(clap::Args)]
+struct Change {
+    input: PathBuf,
+    /// Active document id. Required only when updating one file.
+    #[arg(long)]
+    doc_id: Option<String>,
+    /// Unix seconds. The whole new layer expires together.
+    #[arg(long)]
+    expires_at: Option<u64>,
+    #[arg(long)]
+    exclude: Vec<String>,
+    #[command(flatten)]
+    expected: ExpectedEmbedder,
+}
+
+#[derive(clap::Args)]
+struct ContextArgs {
+    /// Maximum units of rendered evidence including headers. Default 2000 bytes.
+    #[arg(long, default_value_t = 2000)]
+    budget_tokens: usize,
+    /// Budget unit, unless --tokenizer is specified.
+    #[arg(long, value_enum, default_value_t = Counter::Utf8Bytes)]
+    token_counter: Counter,
+    #[arg(long, default_value_t = DEFAULT_MAX_CANDIDATES)]
+    max_candidates: usize,
+    /// Stop after a verified body contains the entire non-empty query verbatim and fits.
+    #[arg(long, conflicts_with = "selection")]
+    stop_on_verbatim: bool,
+    /// Ranking; defaults to hybrid when the index has vectors, else lexical.
+    #[arg(long, value_enum)]
+    mode: Option<Mode>,
+    #[command(flatten)]
+    expected: ExpectedEmbedder,
+
+    /// Local HF tokenizer.json for the receiving model, without special tokens.
+    #[arg(long, conflicts_with = "token_counter")]
+    tokenizer: Option<PathBuf>,
+    /// Selection strategy. Defaults to focused.
+    #[arg(long, value_enum)]
+    selection: Option<Selection>,
 }
 
 #[derive(clap::Args)]
@@ -111,7 +188,7 @@ enum Counter {
 }
 
 impl Counter {
-    fn counter(self) -> &'static dyn TokenCounter {
+    fn counter(self) -> &'static dyn Measure {
         match self {
             Self::Utf8Bytes => &Utf8Bytes,
             Self::Chars => &Chars,
@@ -184,7 +261,8 @@ fn ranker(mode: Mode, embedder: Option<&dyn Embedder>) -> Ranker<'_> {
     match (mode, embedder) {
         (Mode::Semantic, Some(embedder)) => Ranker::Semantic(embedder),
         (Mode::Hybrid, Some(embedder)) => Ranker::Hybrid(embedder),
-        _ => Ranker::Lexical,
+        (Mode::Lexical, _) => Ranker::Lexical,
+        _ => unreachable!("query_embedder requires a model for nonlexical ranking"),
     }
 }
 
@@ -194,76 +272,271 @@ fn print_summary(verb: &str, store: &Store) {
         .embedder_info()
         .map_or_else(|| "lexical only".to_owned(), EmbedderInfo::describe);
     println!(
-        "{verb} {} documents, {} passages into {} (container {}; embedder: {vectors})",
+        "{verb} {} documents, {} passages into {} (catalog blake3 {}; embedder: {vectors})",
         index.documents.len(),
         index.passages.len(),
         store.dir().display(),
-        memory_pager::evidence::to_hex(&index.evidence.container_id),
+        store.catalog_digest(),
     );
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let models_dir = cli.models_dir.as_deref();
+type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
+    let pin = cli
+        .expected_catalog_blake3
+        .as_deref()
+        .map(from_hex::<32>)
+        .transpose()?;
+    if pin.is_some()
+        && !matches!(
+            cli.command,
+            Command::Info
+                | Command::Verify { .. }
+                | Command::Backup { .. }
+                | Command::Query { .. }
+                | Command::Context { .. }
+                | Command::Batch(_)
+        )
+    {
+        return Err("--expected-catalog-blake3 only applies to read commands".into());
+    }
+    Ok(pin)
+}
+
+fn run(cli: Cli) -> CliResult<()> {
+    let models = cli.models_dir.as_deref();
+    let dir = &cli.store;
+    let pin = read_pin(&cli)?;
+    let open = || Store::open_pinned(dir, pin);
+    let replace = matches!(cli.command, Command::Update(_));
     match cli.command {
-        Command::Ingest { input, embedder } => {
-            let embedder = load_embedder(&embedder, models_dir)?;
-            let store = Store::ingest(&input, &cli.store, embedder.as_deref())?;
-            print_summary("ingested", &store);
+        Command::ModelFiles { name } => {
+            let spec = embed::registry::find(&name).ok_or("unknown model")?;
+            for (file, hash) in spec.files {
+                println!("{} {} {file} {hash}", spec.repo, spec.revision);
+            }
+        }
+        Command::Ingest {
+            input,
+            embedder,
+            exclude,
+        } => {
+            let model = load_embedder(&embedder, models)?;
+            print_summary(
+                "ingested",
+                &Store::ingest_excluding(&input, dir, model.as_deref(), &exclude)?,
+            );
+        }
+        Command::Import {
+            input,
+            blake3,
+            embedder,
+        } => {
+            let model = load_embedder(&embedder, models)?;
+            print_summary(
+                "imported",
+                &Store::import(&input, dir, from_hex(&blake3)?, model.as_deref())?,
+            );
+        }
+        Command::Migrate { source, embedder } => {
+            let model = load_embedder(&embedder, models)?;
+            print_summary("migrated", &Store::migrate(&source, dir, model.as_deref())?);
         }
         Command::Reindex { embedder } => {
-            let embedder = load_embedder(&embedder, models_dir)?;
-            let store = Store::reindex(&cli.store, embedder.as_deref())?;
-            print_summary("re-indexed", &store);
+            let model = load_embedder(&embedder, models)?;
+            print_summary("re-indexed", &Store::reindex(dir, model.as_deref())?);
         }
+        Command::Add(change) | Command::Update(change) => {
+            let (_, model) = query_embedder(&open()?, None, &change.expected, models)?;
+            print_summary(
+                "indexed",
+                &Store::add(
+                    dir,
+                    &change.input,
+                    model.as_deref(),
+                    replace,
+                    change.doc_id.as_deref(),
+                    change.expires_at,
+                    &change.exclude,
+                )?,
+            );
+        }
+        Command::Delete { doc_id } => print_summary(
+            "active after logical deletion:",
+            &Store::delete(dir, &doc_id)?,
+        ),
+        Command::Backup { destination } => open()?.backup(&destination)?,
+        Command::Info => println!("{}", serde_json::to_string_pretty(&open()?.describe()?)?),
+        Command::Verify { reference } => verify(&open()?, reference.as_deref())?,
         Command::Query {
             query,
             top_k,
             mode,
             expected,
+            json,
+            all,
         } => {
-            let store = Store::open(&cli.store)?;
-            let (mode, embedder) = query_embedder(&store, mode, &expected, models_dir)?;
-            for hit in store.search(&query, top_k, ranker(mode, embedder.as_deref()))? {
-                println!("{:.3}\t{}", hit.score, hit.evidence.label());
-            }
+            let store = open()?;
+            let (mode, model) = query_embedder(&store, mode, &expected, models)?;
+            print_hits(
+                &store,
+                &query,
+                top_k,
+                ranker(mode, model.as_deref()),
+                all,
+                json,
+            )?;
         }
         Command::Context {
             query,
-            budget_tokens,
-            token_counter,
-            max_candidates,
-            mode,
-            expected,
+            options,
             json,
-        } => {
-            let store = Store::open(&cli.store)?;
-            let (mode, embedder) = query_embedder(&store, mode, &expected, models_dir)?;
-            let options = ContextOptions {
-                budget_tokens,
-                max_candidates,
-            };
-            let context = assemble(
-                &store,
-                &query,
-                ranker(mode, embedder.as_deref()),
-                options,
-                token_counter.counter(),
-            )?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&context)?);
-            } else {
-                print!("{}", context.render());
+        } => contexts(&open()?, &options, models, Some(&query), json)?,
+        Command::Batch(options) => contexts(&open()?, &options, models, None, true)?,
+    }
+    Ok(())
+}
+
+fn verify(store: &Store, reference: Option<&Path>) -> CliResult<()> {
+    if let Some(path) = reference {
+        let mut bytes = vec![];
+        std::fs::File::open(path)?
+            .take(16385)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 16384 {
+            return Err("expected a reference up to 16 KiB".into());
+        }
+        let evidence = serde_json::from_slice(&bytes)?;
+        let bytes = store.verify(&evidence)?;
+        println!(
+            "{}",
+            serde_json::json!({"verified":true,"evidence":evidence,"length":bytes.len()})
+        );
+    } else {
+        store.verify_all()?;
+        println!(
+            "{}",
+            serde_json::json!({"verified":true,"catalog_blake3":store.catalog_digest()})
+        );
+    }
+    Ok(())
+}
+
+fn print_hits(
+    store: &Store,
+    query: &str,
+    top_k: usize,
+    ranker: Ranker<'_>,
+    all: bool,
+    json: bool,
+) -> CliResult<()> {
+    let result = store.query(query, top_k, ranker, !all)?;
+    if json {
+        println!("{}", serde_json::to_string(&result)?);
+    } else {
+        if result.status != memory_pager::Status::Evidence || result.candidates_capped {
+            eprintln!(
+                "# {} capped={}",
+                serde_json::to_string(&result.status)?,
+                result.candidates_capped
+            );
+        }
+        for hit in result.hits {
+            println!("{:.3}\t{}", hit.score, hit.evidence.label());
+        }
+    }
+    Ok(())
+}
+
+fn contexts(
+    store: &Store,
+    args: &ContextArgs,
+    models: Option<&Path>,
+    query: Option<&str>,
+    json: bool,
+) -> CliResult<()> {
+    let (mode, model) = query_embedder(store, args.mode, &args.expected, models)?;
+    let rank = ranker(mode, model.as_deref());
+    let opts = ContextOptions {
+        budget_tokens: args.budget_tokens,
+        max_candidates: args.max_candidates,
+    };
+    let selection = if args.stop_on_verbatim {
+        Selection::Verbatim
+    } else {
+        args.selection.unwrap_or(Selection::Focused)
+    };
+    #[cfg(feature = "candle")]
+    let local;
+    let counter: &dyn Measure = if let Some(path) = &args.tokenizer {
+        #[cfg(feature = "candle")]
+        {
+            local = memory_pager::budget::ModelCounter::load(path)?;
+            &local
+        }
+        #[cfg(not(feature = "candle"))]
+        {
+            let _ = path;
+            return Err("--tokenizer needs the candle feature".into());
+        }
+    } else {
+        args.token_counter.counter()
+    };
+    let digest = store.catalog_digest();
+    let emit = |q: &str| -> CliResult<()> {
+        let result = assemble_selected(store, q, rank, opts, counter, selection)?;
+        let context = &result.context;
+        if json {
+            let mut value = serde_json::to_value(&result)?;
+            value["rendered"] = context.render().into();
+            value["catalog_blake3"] = digest.clone().into();
+            println!("{value}");
+        } else {
+            if result.status == memory_pager::Status::Ambiguous {
                 eprintln!(
-                    "# {} snippets, {}/{} tokens ({}), all verified via qzt; skipped {} over budget, {} duplicate",
-                    context.snippets().len(),
-                    context.used_tokens(),
-                    context.budget_tokens(),
-                    context.token_counter(),
-                    context.skipped_over_budget(),
-                    context.skipped_duplicate(),
+                    "# multiple lines match; add a timestamp, host or id to isolate an event"
                 );
             }
+            if context
+                .snippets()
+                .iter()
+                .any(memory_pager::Snippet::possible_record_gap)
+            {
+                eprintln!("# possible gap in the record; check the cited wording");
+            }
+            print!("{}", context.render());
+            eprintln!(
+                "# {:?}, {} snippets, {}/{} tokens ({}), {:?}, {} verified, {} over budget, {} duplicate, capped={}",
+                result.status,
+                context.snippets().len(),
+                context.used_tokens(),
+                context.budget_tokens(),
+                context.token_counter(),
+                result.stop_reason,
+                result.verifications,
+                context.skipped_over_budget(),
+                context.skipped_duplicate(),
+                result.candidates_capped
+            );
         }
+        Ok(())
+    };
+    if let Some(q) = query {
+        return emit(q);
+    }
+    let mut reader = std::io::stdin().lock();
+    loop {
+        let mut line = String::new();
+        let n = (&mut reader).take(65537).read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if n > 65536 {
+            return Err("batch input line exceeds 64 KiB".into());
+        }
+        let q: String = serde_json::from_str(&line)?;
+        emit(&q)?;
     }
     Ok(())
 }

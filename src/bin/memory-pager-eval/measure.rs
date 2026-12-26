@@ -21,7 +21,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use memory_pager::{
-    Chars, Context, ContextOptions, Embedder, EvidenceRef, Ranker, Store, TokenCounter, assemble,
+    Assembly, Chars, ContextOptions, Embedder, EvidenceRef, Ranker, Selection, StopReason, Store,
+    TokenCounter, assemble_selected,
 };
 use serde_json::{Value, json};
 
@@ -36,6 +37,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub struct Settings {
     pub context_chars: usize,
     pub max_candidates: usize,
+    pub selection: Selection,
     pub ingest_repeats: usize,
     pub warm_rounds: usize,
 }
@@ -46,6 +48,7 @@ impl Settings {
             "context_chars": self.context_chars,
             "token_counter": Chars.id(),
             "max_candidates": self.max_candidates,
+            "stop_on_verbatim":self.selection==Selection::Verbatim,"selection":self.selection,
             "ingest_repeats": self.ingest_repeats,
             "warm_rounds": self.warm_rounds,
         })
@@ -145,7 +148,7 @@ pub fn run_path(
         },
         "passages": store.index().passages.len(),
         "qzt_bytes": fs::metadata(store_dir.join(memory_pager::store::QZT_FILE))?.len(),
-        "index_bytes": fs::metadata(store_dir.join(memory_pager::store::INDEX_FILE))?.len(),
+        "index_bytes": fs::metadata(store_dir.join(memory_pager::store::INDEX_FILE))?.len()+store.index_bytes() as u64,
         "ingest_ms": {
             "cold": ingest_cold,
             "warm": Summary::of(&ingest_warm).to_json(),
@@ -219,19 +222,23 @@ fn reconstruction(store: &Store, items: &[Observation]) -> Result<Value> {
 pub struct Outcome {
     /// Chars of the rendered context, counted independently of `assemble`.
     pub request_chars: usize,
-    pub within_budget: bool,
+    pub budget: usize,
     pub snippets: usize,
+    pub verifications: usize,
+    pub stop_reason: StopReason,
+    pub status: memory_pager::Status,
     /// Every snippet ref re-verified by a fresh verifier and equal to its text.
     pub reverified: bool,
     /// 1-based position of the first snippet from the needle's own
     /// observation that contains the needle byte-exactly.
     pub rank: Option<usize>,
+    pub relevant: usize,
+    pub capped: bool,
     /// The needle appears in some snippet, from any observation.
     pub found_anywhere: bool,
     /// Rendered chars (headers included) from the start of the context to
-    /// the end of the snippet at `rank`; `None` on a miss. This is the
-    /// smallest budget that would still have carried the hit snippet in this
-    /// ranking, not the needle's start offset. The JSON key stays
+    /// the end of the snippet at `rank`; `None` on a miss. Greedy selection can
+    /// change at other budgets. The JSON key stays
     /// `chars_to_needle` so earlier `result.json` files read the same.
     pub chars_to_needle: Option<usize>,
 }
@@ -239,10 +246,11 @@ pub struct Outcome {
 /// Checks one context against its observation.
 pub fn evaluate(
     store: &Store,
-    context: &Context,
+    assembly: &Assembly,
     item: &Observation,
     budget: usize,
 ) -> Result<Outcome> {
+    let context = &assembly.context;
     let request_chars = Chars.count(&context.render());
     if request_chars != context.used_tokens() {
         return Err(format!(
@@ -269,9 +277,17 @@ pub fn evaluate(
     });
     Ok(Outcome {
         request_chars,
-        within_budget: request_chars <= budget,
+        budget,
         snippets: snippets.len(),
+        verifications: assembly.verifications,
+        stop_reason: assembly.stop_reason,
+        status: assembly.status,
         reverified,
+        relevant: snippets
+            .iter()
+            .filter(|s| s.evidence().doc_id == item.id && s.text().contains(&item.needle))
+            .count(),
+        capped: assembly.candidates_capped,
         rank: rank.map(|position| position + 1),
         found_anywhere: snippets.iter().any(|s| s.text().contains(&item.needle)),
         chars_to_needle,
@@ -350,13 +366,19 @@ fn run_set(
 }
 
 /// What a warm context must reproduce from its cold run.
-fn fingerprint(context: &Context) -> (String, Vec<EvidenceRef>) {
+fn fingerprint(assembly: &Assembly) -> (String, Vec<EvidenceRef>, StopReason, usize) {
+    let context = &assembly.context;
     let refs = context
         .snippets()
         .iter()
         .map(|s| s.evidence().clone())
         .collect();
-    (context.render(), refs)
+    (
+        context.render(),
+        refs,
+        assembly.stop_reason,
+        assembly.verifications,
+    )
 }
 
 fn timed_query(
@@ -364,12 +386,24 @@ fn timed_query(
     query: &Query,
     ranker: Ranker<'_>,
     settings: Settings,
-) -> Result<(f64, f64, Context)> {
+) -> Result<(f64, f64, Assembly)> {
     let started = Instant::now();
-    store.search(&query.text, settings.max_candidates, ranker)?;
+    store.query(
+        &query.text,
+        settings.max_candidates,
+        ranker,
+        matches!(settings.selection, Selection::Focused | Selection::Diverse),
+    )?;
     let query_ms = ms(started);
     let started = Instant::now();
-    let context = assemble(store, &query.text, ranker, options(settings), &Chars)?;
+    let context = assemble_selected(
+        store,
+        &query.text,
+        ranker,
+        options(settings),
+        &Chars,
+        settings.selection,
+    )?;
     Ok((query_ms, ms(started), context))
 }
 
@@ -397,18 +431,35 @@ pub fn summarise(
                 "query_sha256": sha256_hex(query.text.as_bytes()),
                 "request_chars": outcome.request_chars,
                 "snippets": outcome.snippets,
+                "verifications": outcome.verifications,
+                "stop_reason": outcome.stop_reason,"status":outcome.status,
                 "rank": outcome.rank,
+                "relevant_snippets": outcome.relevant,
+                "candidates_capped": outcome.capped,
                 "found_anywhere": outcome.found_anywhere,
                 "chars_to_needle": outcome.chars_to_needle,
             })
         })
         .collect();
+    let recall = |k| {
+        rate(
+            outcomes
+                .iter()
+                .filter(|o| o.rank.is_some_and(|r| r <= k))
+                .count(),
+            n,
+        )
+    };
+    let returned: usize = outcomes.iter().map(|o| o.snippets).sum();
     json!({
         "set": set.kind.name(),
+        "recall_at_1":recall(1),"recall_at_3":recall(3),"recall_at_5":recall(5),
+        "snippet_precision":(returned>0).then(||rate(outcomes.iter().map(|o|o.relevant).sum(),returned)),
         "queries": n,
+        "ambiguous_queries":outcomes.iter().filter(|o|o.status==memory_pager::Status::Ambiguous).count(),
         "needle_recall_rate": rate(outcomes.iter().filter(|o| o.rank.is_some()).count(), n),
         "found_anywhere_rate": rate(outcomes.iter().filter(|o| o.found_anywhere).count(), n),
-        "all_within_budget": outcomes.iter().all(|o| o.within_budget),
+        "all_within_budget": outcomes.iter().all(|o| o.request_chars<=o.budget),
         "all_snippets_reverified": outcomes.iter().all(|o| o.reverified),
         "request_chars": Summary::of(&chars).to_json(),
         "chars_to_needle": Summary::of(&to_needle).to_json(),

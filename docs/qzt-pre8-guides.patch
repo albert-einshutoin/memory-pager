@@ -1,0 +1,42 @@
+--- a/docs/CLI.md
++++ b/docs/CLI.md
+@@ -330,3 +330,3 @@
+-Development source only. Feed one `search --format json` hit's
++Available in the published pre.8 CLI. Feed one `search --format json` hit's
+ `logical_offset` and `byte_length` directly to `--offset` and `--length`.
+ This read-only step needs only the QZT and requested coordinates/settings:
+--- a/docs/CLI.ja.md
++++ b/docs/CLI.ja.md
+@@ -294,3 +294,3 @@
+-開発版source専用です。`search --format json`の1 hitの`logical_offset`と
++公開済みpre.8 CLIで利用できます。`search --format json`の1 hitの`logical_offset`と
+ `byte_length`をそのまま`--offset`と`--length`へ渡します。このread-only操作には
+ QZTと指定座標・設定だけが必要です。
+--- a/docs/guides/artifact-fixation.md
++++ b/docs/guides/artifact-fixation.md
+@@ -4,3 +4,3 @@
+-**Prerequisites:** the [published pre.5 CLI](../../README.md#install);
++**Prerequisites:** the [published pre.8 CLI](../../README.md#install);
+ `jq`; `sha256sum` (or macOS `shasum -a 256`); optional GitHub Actions and
+ `minisign`. The `qzt-attestation-v1` policy below is supported by this
+--- a/docs/guides/artifact-fixation.ja.md
++++ b/docs/guides/artifact-fixation.ja.md
+@@ -4,3 +4,3 @@
+-**前提:** [公開済みpre.5 CLI](../../README.ja.md)、`jq`、`sha256sum`
++**前提:** [公開済みpre.8 CLI](../../README.ja.md)、`jq`、`sha256sum`
+ （macOSは`shasum -a 256`）。GitHub Actionsと`minisign`は任意です。
+ 以下の`qzt-attestation-v1`判定はこの公開版で利用できます。
+--- a/docs/guides/search-operations.md
++++ b/docs/guides/search-operations.md
+@@ -4,3 +4,3 @@
+-**Prerequisites:** the [published pre.5 CLI](../../README.md#install);
++**Prerequisites:** the [published pre.8 CLI](../../README.md#install);
+ `jq`. This release includes the `stop_reason`, index coverage, and
+ `physical_decoded_chunks` fields below. A missing field must not be treated
+--- a/docs/guides/search-operations.ja.md
++++ b/docs/guides/search-operations.ja.md
+@@ -4,3 +4,3 @@
+-**前提:** [公開済みpre.5 CLI](../../README.ja.md)、`jq`。
++**前提:** [公開済みpre.8 CLI](../../README.ja.md)、`jq`。
+ この公開版には以下の`stop_reason`、index coverage、
+ `physical_decoded_chunks` fieldがあります。欠けたfieldを検証済みと

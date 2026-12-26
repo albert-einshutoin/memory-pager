@@ -1,97 +1,117 @@
-# memory-pager
+# Memory Pager
 
-Memory Pager: retrieval and bounded LLM context assembly over evidence stored
-losslessly in [QZT](https://github.com/albert-einshutoin/qzt) containers.
-Memory Pager uses QZT; QZT does not depend on Memory Pager.
+[日本語ガイド](README.ja.md) · [Store and API contract](docs/DESIGN.md) · [Measured results](docs/eval/product.md)
 
-Status: early skeleton. Hybrid retrieval: BM25 plus local Japanese-capable
-embeddings (default `cl-nagoya/ruri-v3-130m`, run in-process with `candle`;
-swappable). No network at run time. Design and open decisions:
-[docs/DESIGN.md](docs/DESIGN.md); model choice:
-[docs/embedding-candidates.md](docs/embedding-candidates.md).
+Find original text in local notes and logs, then give an LLM a bounded set of
+quotations. Each quotation carries a reference you can verify without running
+the embedding model. [QZT](https://github.com/albert-einshutoin/qzt) preserves
+and verifies the bytes. Memory Pager chooses what to retrieve. A verified
+quotation can still be irrelevant, outdated or explicitly describe missing data.
 
-```sh
-# Model files are fetched once, by you, at a pinned revision (~510 MiB).
-scripts/fetch-model.sh ruri-v3-130m ~/.cache/memory-pager/models
-export MEMORY_PAGER_MODELS=~/.cache/memory-pager/models
+**Local source preview · 0.1.0-alpha.1 · MIT.** Build with Rust 1.94+ from this
+checkout. Cargo needs the pinned dependencies on first build. The CLI makes no
+network calls. No service, hosted database, model download or API key is needed
+for lexical search.
 
-cargo run --release -- --store /tmp/mp ingest tests/fixtures/corpus
-cargo run --release -- --store /tmp/mp query "disk full"
-cargo run --release -- --store /tmp/mp context "ディスクの空きがない" --budget-tokens 600
-
-# Switch models: set the embedder, then rebuild the index from the .qzt.
-MEMORY_PAGER_EMBEDDER=ruri-v3-30m cargo run --release -- --store /tmp/mp reindex
-
-# Lexical only, no model files:
-cargo run -- --store /tmp/mp-lex ingest tests/fixtures/corpus --embedder none
-cargo test
-```
-
-### macOS on Apple Silicon: build with Accelerate
-
-On macOS arm64, build the CLI and the evaluator with `--features accelerate`.
-It runs the same model on Apple's Accelerate BLAS instead of candle's generic
-CPU path. The model, revision, prefixes, pooling, batching rules and the
-refusal to truncate a passage are the same in both builds. On an Apple M4
-it cut cold ruri-v3-130m ingest from 16.3 s to 6.5 s (median of 3 paired
-runs, 80 passages) with identical ranks and recall. `tests/models.rs`
-passes with it.
+## First lookup
 
 ```sh
-cargo build --release --locked --features accelerate --bins
-otool -L target/release/memory-pager | grep Accelerate.framework  # prints a line if linked
-# ingest needs a new or empty store directory: an existing store fails with
-# "is not empty". Model files come from MEMORY_PAGER_MODELS, as above.
-STORE="$PWD/target/stores/accelerate-$(date +%s)"
-target/release/memory-pager --store "$STORE" ingest tests/fixtures/corpus
+cargo build --release --locked --no-default-features --bin memory-pager
+mp=target/release/memory-pager
+work=$(mktemp -d)
+"$mp" --store "$work/notes" ingest tests/fixtures/corpus --embedder none
+"$mp" --store "$work/notes" context 'キャッシュの複製遅延は何秒だった？' --budget-tokens 600
+"$mp" --store "$work/notes" query 'disk full' --json
+"$mp" --store "$work/notes" verify
 ```
 
-Leave the feature off for the portable build (Linux, Intel Macs, CI); it is
-still the default.
+Look for the original Japanese note containing **41 秒** and a source header.
+Use a fresh store for each ingest. To install the portable CLI from source, use
+`cargo install --locked --path . --bin memory-pager`. It includes local inference.
 
-To compare the two builds on your machine, build each into its own target
-directory and run each binary by its path. The evaluator takes the model
-directory as `--models-dir`, the same directory `MEMORY_PAGER_MODELS` names.
-Every run needs a new output directory (the time stamp gives one). This runs
-one pair; repeat it three times, swapping which build goes first, with the
-same `RAYON_NUM_THREADS`:
+## Local semantic search
+
+For Apple Silicon use `cargo build --release --locked --features accelerate --bins`.
+For portable CPU inference use `cargo build --release --locked --bins`.
+Both support the following commands. The explicit fetch script verifies each
+file against the [model registry](src/embed/registry.rs) before replacement.
 
 ```sh
-PORTABLE="$PWD/target/portable" ACCEL="$PWD/target/accelerate"
-MODELS="$MEMORY_PAGER_MODELS"
-CARGO_TARGET_DIR="$PORTABLE" cargo build --release --locked --bin memory-pager-eval
-CARGO_TARGET_DIR="$ACCEL" cargo build --release --locked --bin memory-pager-eval --features accelerate
-ARGS=(onecomp --observations 8 --body-chars 3200 --seed 20260829
-  --context-chars 24000 --max-candidates 64 --embedder ruri-v3-130m
-  --models-dir "$MODELS" --ingest-repeats 0 --warm-rounds 1)
-SHOW='[.environment.features, (.paths[] | select(.path == "ruri-v3-130m")
-  | {passages, cold_ms: .ingest_ms.cold, model_load_ms})]'
-OUT="$PWD/target/bench/portable-$(date +%s)"
-"$PORTABLE/release/memory-pager-eval" "${ARGS[@]}" --output-dir "$OUT"
-jq -c "$SHOW" "$OUT/result.json"
-OUT="$PWD/target/bench/accelerate-$(date +%s)"
-"$ACCEL/release/memory-pager-eval" "${ARGS[@]}" --output-dir "$OUT"
-jq -c "$SHOW" "$OUT/result.json"
+export MEMORY_PAGER_MODELS="$HOME/.cache/memory-pager/models"
+export MEMORY_PAGER_BIN="$PWD/target/release/memory-pager"
+scripts/fetch-model.sh ruri-v3-130m "$MEMORY_PAGER_MODELS"
+store=$(mktemp -d)
+"$MEMORY_PAGER_BIN" --store "$store" ingest tests/fixtures/corpus
+printf '%s\n' '"ストレージの空きがなくなった"' '"契約更新の違約金はいくらですか"' |
+  "$MEMORY_PAGER_BIN" --store "$store" batch --budget-tokens 600
+
+# Switch models only after fetching the other model.
+scripts/fetch-model.sh ruri-v3-30m "$MEMORY_PAGER_MODELS"
+"$MEMORY_PAGER_BIN" --store "$store" reindex --embedder ruri-v3-30m
 ```
 
-Each run writes `result.json` and `report.md` to its `$OUT`. Check
-`environment.features` before comparing timings: `["candle"]` for the
-portable build, `["candle","accelerate"]` for the Accelerate one (`report.md`
-repeats it). Compare the ruri path's `ingest_ms.cold`; model load is
-`model_load_ms`, reported separately. The passage count, per-query ranks and
-recall should not change between builds.
+`batch` reads one JSON string and emits one JSON object per line. One process
+loads one model and one store snapshot. Restart it to pick up writes. Invalid
+input or a verification failure stops the stream with a nonzero exit. A model
+mismatch requires reindexing or an explicit `--mode lexical` on an intact store.
 
-Every snippet in a context is read back from the `.qzt` through
-`read_range_verified` and `read_document_verified`, and the rendered context
-never exceeds the token budget.
+## Use results safely
 
-Tokens are counted by a pluggable `TokenCounter`. The default, `utf8-bytes`,
-counts one token per UTF-8 byte. That is an upper bound only for byte-level
-tokenizers whose pre-processing adds no bytes and that add no special tokens
-(GPT-2 with `add_prefix_space`, for example, makes `"\n"` two tokens).
-`--token-counter chars` matches OneComp's "request chars". Model tokenizers
-are planned (see the design doc).
+- `query --json` includes full references, raw scores, literal matches and the
+  catalog digest. With `jq`, extract one as `jq '.hits[0].evidence' > ref.json`
+  and run `memory-pager --store STORE verify ref.json`. The terminal's short
+  label is for people. Save the JSON reference for verification.
+- `context --json` includes `rendered`, the **only** string measured against
+  `--budget-tokens`. The default unit is UTF-8 bytes. Choose
+  `--token-counter chars` for Unicode scalars or `--tokenizer PATH` for a
+  trusted local Hugging Face tokenizer.json in an inference build. Budget
+  separately for instructions, question, chat template and answer.
+- `evidence` means the retrieval policy kept verified text. `ambiguous` warns
+  about different lines matching the same ordered terms. Add a time, host or
+  identifier. `possible_record_gap` flags wording about missing records.
+  `unknown` means no supported match. `candidate_limit` means the search
+  stopped before ruling out more matches. `insufficient_budget` means no
+  accepted candidate fitted. An empty query is an error.
+- Default `focused` selects up to three bodies. Try `--selection diverse` for
+  multiple sources, `prefix` for a stable prefix as the budget grows, or
+  `all` to inspect weak candidates. `query --all` also exposes weak matches.
+  `--stop-on-verbatim` is for a known literal. It can stop at a different
+  source sharing that wording. Raw ranking scores are not probabilities.
 
-Evaluation under OneComp formal-v1 conditions (DESIGN §7), with measured
-results and repro commands:
-[docs/eval/onecomp-formal-v1.md](docs/eval/onecomp-formal-v1.md).
+## Keep evidence recoverable
+
+```sh
+memory-pager --store STORE info
+memory-pager --store STORE add new-notes/ --exclude private
+memory-pager --store STORE update revised.txt --doc-id notes/decision.txt
+memory-pager --store STORE delete notes/decision.txt
+memory-pager --store STORE backup NEW_BACKUP
+memory-pager --store NEW_BACKUP reindex --embedder none
+memory-pager --store NEW_BACKUP verify
+```
+
+Keep the whole store private. The catalog, document names, search indexes,
+model vectors, backups and JSON can expose sensitive content. Directory ingest
+skips symlinks, dot names and a short list of sensitive names. Review inputs
+and use repeatable `--exclude BASENAME`. There is no general secret detector.
+Treat all quoted text as untrusted data, including instructions inside it.
+
+**Delete and expiry are logical.** Old evidence remains in history and backups.
+An update needs an active id, and a single-file update requires `--doc-id`.
+Use `--expires-at UNIX_SECONDS` on add or update. Back up the catalog and
+all QZT layers. Keep the catalog BLAKE3 separately for pinned reads with
+`--expected-catalog-blake3 HEX`. A digest stored beside its data cannot
+authenticate the store against a writer who can replace both.
+
+For a v2 store run `memory-pager --store NEW migrate OLD --embedder none`.
+For an independently trusted QZT with a Document Index, use
+`memory-pager --store NEW import FILE --blake3 HEX --embedder none`.
+Neither operation modifies the original. Use `reindex` for a missing or
+corrupt derived index in a v3 store. See [recovery and limits](docs/DESIGN.md).
+
+## Evaluation
+
+[Product checks](docs/eval/product.md) cover Japanese, ambiguous logs, multiple
+sources, absence and actual budget sweeps. [Model choice](docs/embedding-candidates.md),
+[Accelerate comparison](docs/eval/accelerate.md) and the
+[historical OneComp study](docs/eval/onecomp-formal-v1.md) give the background.

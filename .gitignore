@@ -3,3 +3,6 @@
 /models
 /corpora
 /onecomp-results
+
+# Local evidence and derived search data.
+.memory-pager/

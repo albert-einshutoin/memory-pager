@@ -141,6 +141,11 @@ pub fn render(result: &Value) -> String {
         out.push('\n');
     }
 
+    let _ = writeln!(
+        out,
+        "Selection `{}`. Counts include rendered evidence headers and bodies. The query, instructions and response are outside this budget. Prefix length through a hit is descriptive. Re-run each budget to measure recall.\n",
+        s(&result["settings"]["selection"])
+    );
     headline(&mut out, &columns, published);
     for kind in ["partial", "paraphrase"] {
         if columns.iter().any(|c| set(c, kind).is_some()) {
@@ -213,7 +218,7 @@ fn headline(out: &mut String, columns: &[Column<'_>], published: bool) {
     };
     let rows: [(&str, &ColumnCell, String, &str); 5] = [
         (
-            "Final request chars p50 / p95 / max",
+            "Rendered context chars p50 / p95 / max",
             &budget,
             format!("{REFERENCE_LOGHUB_COMPACTED_CHARS} (one request, all 8)"),
             "**Partly.** Ours is the assembled context for one query under the budget; theirs is the whole compacted request that replaces all 8 bodies.",
@@ -296,6 +301,20 @@ fn recall_cell(set: &Value) -> String {
             n(&to_needle["max"])
         );
     }
+    if set["recall_at_1"].is_number() {
+        let _ = write!(
+            cell,
+            ", R@1/3/5 {}/{}/{}, snippet precision {}",
+            pct(&set["recall_at_1"]),
+            pct(&set["recall_at_3"]),
+            pct(&set["recall_at_5"]),
+            if set["snippet_precision"].is_number() {
+                pct(&set["snippet_precision"])
+            } else {
+                "n/a".to_owned()
+            }
+        );
+    }
     cell
 }
 
@@ -307,7 +326,7 @@ fn quality_table(out: &mut String, columns: &[Column<'_>], kind: &str) {
         ("Needle anywhere in context", &|set| {
             pct(&set["found_anywhere_rate"])
         }),
-        ("Request chars p50 / max", &|set| {
+        ("Context chars p50 / max", &|set| {
             format!(
                 "{} / {}",
                 n(&set["request_chars"]["p50"]),

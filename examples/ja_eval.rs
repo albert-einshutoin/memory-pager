@@ -24,6 +24,7 @@ const DEPTH: usize = 10;
 
 struct Scores {
     recall_at_1: f64,
+    recall_at_3: f64,
     recall_at_5: f64,
     mrr_at_10: f64,
     mean_latency: Duration,
@@ -43,8 +44,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         queries.len(),
         fs::read_dir(root.join("docs"))?.count()
     );
-    println!("| embedder | mode | R@1 | R@5 | MRR@10 | ingest s | ms/query |");
-    println!("|---|---|---|---|---|---|---|");
+    println!("| embedder | mode | R@1 | R@3 | R@5 | MRR@10 | ingest s | ms/query |");
+    println!("|---|---|---|---|---|---|---|---|");
     // BM25 gets its own lexical-only store so its ingest time is not the
     // first model's embedding time.
     let temp = tempfile::TempDir::new()?;
@@ -54,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_row(
         "bm25",
         "lexical",
-        &score(&store, &queries, Ranker::Lexical)?,
+        &score(&store, &queries, Ranker::Lexical, false)?,
         ingest,
     );
     for name in &names {
@@ -69,9 +70,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ingest = started.elapsed().as_secs_f64();
         for (mode, ranker) in [
             ("semantic", Ranker::Semantic(&*embedder)),
+            ("focused", Ranker::Hybrid(&*embedder)),
             ("hybrid", Ranker::Hybrid(&*embedder)),
         ] {
-            print_row(name, mode, &score(&store, &queries, ranker)?, ingest);
+            print_row(
+                name,
+                mode,
+                &score(&store, &queries, ranker, mode == "focused")?,
+                ingest,
+            );
         }
     }
     Ok(())
@@ -79,8 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_row(label: &str, mode: &str, scores: &Scores, ingest_secs: f64) {
     println!(
-        "| {label} | {mode} | {:.3} | {:.3} | {:.3} | {ingest_secs:.2} | {:.1} |",
+        "| {label} | {mode} | {:.3} | {:.3} | {:.3} | {:.3} | {ingest_secs:.2} | {:.1} |",
         scores.recall_at_1,
+        scores.recall_at_3,
         scores.recall_at_5,
         scores.mrr_at_10,
         scores.mean_latency.as_secs_f64() * 1000.0,
@@ -103,16 +111,23 @@ fn score(
     store: &Store,
     queries: &[(String, String)],
     ranker: Ranker<'_>,
+    focused: bool,
 ) -> memory_pager::Result<Scores> {
     let (mut top1, mut top5, mut reciprocal) = (0_u32, 0_u32, 0.0);
+    let mut top3 = 0_u32;
     let mut elapsed = Duration::ZERO;
     for (query, relevant) in queries {
         let started = Instant::now();
-        let hits = store.search(query, DEPTH, ranker)?;
+        let hits = if focused {
+            store.lookup(query, DEPTH, ranker)?
+        } else {
+            store.search(query, DEPTH, ranker)?
+        };
         elapsed += started.elapsed();
         // Docs are single passages, so the first matching hit is the doc's rank.
         if let Some(rank) = hits.iter().position(|hit| hit.evidence.doc_id == *relevant) {
             top1 += u32::from(rank == 0);
+            top3 += u32::from(rank < 3);
             top5 += u32::from(rank < 5);
             reciprocal += 1.0 / (rank + 1) as f64;
         }
@@ -120,6 +135,7 @@ fn score(
     let count = queries.len() as f64;
     Ok(Scores {
         recall_at_1: f64::from(top1) / count,
+        recall_at_3: f64::from(top3) / count,
         recall_at_5: f64::from(top5) / count,
         mrr_at_10: reciprocal / count,
         mean_latency: elapsed / u32::try_from(queries.len()).unwrap_or(u32::MAX).max(1),

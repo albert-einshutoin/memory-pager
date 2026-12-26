@@ -1,6 +1,6 @@
 [package]
 name = "memory-pager"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.94"
 description = "Retrieval and bounded LLM context assembly over QZT evidence containers"
@@ -11,8 +11,11 @@ default-run = "memory-pager"
 
 [dependencies]
 # Pinned to an exact commit of the public qzt repository (v0.1 technical
-# preview, main after #353). Bump deliberately; see docs/DESIGN.md.
-qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "169e21ae77070f8f0f3b382137794e1ee826cb76" }
+# preview, pre.8). Bump deliberately; see docs/DESIGN.md.
+qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "7cb56b0ffb2a5243b15a86b31a4427ad7a58f575" }
+qzt-onecomp-conditions = { git = "https://github.com/albert-einshutoin/qzt", rev = "7cb56b0ffb2a5243b15a86b31a4427ad7a58f575" }
+tempfile = "3"
+zstd = "0.13"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,9 +34,6 @@ default = ["candle"]
 candle = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:sha2"]
 # Apple Accelerate BLAS for faster CPU inference on macOS.
 accelerate = ["candle", "candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -945,18 +945,20 @@ dependencies = [
 
 [[package]]
 name = "memory-pager"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
  "clap",
  "qzt",
+ "qzt-onecomp-conditions",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokenizers",
+ "zstd",
 ]
 
 [[package]]
@@ -1150,14 +1152,20 @@ dependencies = [
 
 [[package]]
 name = "qzt"
-version = "0.1.0-pre.6"
-source = "git+https://github.com/albert-einshutoin/qzt?rev=169e21ae77070f8f0f3b382137794e1ee826cb76#169e21ae77070f8f0f3b382137794e1ee826cb76"
+version = "0.1.0-pre.8"
+source = "git+https://github.com/albert-einshutoin/qzt?rev=7cb56b0ffb2a5243b15a86b31a4427ad7a58f575#7cb56b0ffb2a5243b15a86b31a4427ad7a58f575"
 dependencies = [
  "blake3",
  "libc",
  "same-file",
+ "winapi-util",
  "zstd",
 ]
+
+[[package]]
+name = "qzt-onecomp-conditions"
+version = "0.0.0"
+source = "git+https://github.com/albert-einshutoin/qzt?rev=7cb56b0ffb2a5243b15a86b31a4427ad7a58f575#7cb56b0ffb2a5243b15a86b31a4427ad7a58f575"
 
 [[package]]
 name = "r-efi"

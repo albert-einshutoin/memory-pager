@@ -1,0 +1,122 @@
+# Memory Pager local preview · retrieval checks
+
+This record measures retrieval, original-byte verification and context
+selection. No generative answer model was used. Treat the small fixtures as
+development cases. The ranking rules were adjusted while inspecting them.
+A new domain needs a separate held-out evaluation.
+
+## Japanese retrieval
+
+The 40 paraphrases in `eval/ja/queries.tsv` each have one target document.
+Each of the 40 documents is a single passage. The same ruri-v3-130m store
+served semantic and hybrid lookups.
+
+| Path | R@1 | R@3 | R@5 | MRR@10 |
+| --- | ---: | ---: | ---: | ---: |
+| Lexical | 0.275 | 0.450 | 0.550 | 0.389 |
+| Semantic | 0.950 | 1.000 | 1.000 | 0.975 |
+| Hybrid | 0.975 | 1.000 | 1.000 | 0.988 |
+| Filtered hybrid lookup | 0.975 | 1.000 | 1.000 | 0.988 |
+
+The first unweighted fusion of the CJK pair postings achieved 22/40 at
+rank one. Favoring semantic order in Japanese with a small lexical
+tie-break raised this to 39/40. One query separates the latter result
+from the semantic baseline. These runs do not establish a general advantage.
+
+On `tests/fixtures/corpus`, the unrelated contract-penalty question returned
+no supported hit. Queries about disk space and cache lag retrieved the
+corresponding Japanese passages. A real-model regression test checks both,
+overlong input rejection and a separately recounted tokenizer budget.
+
+## Decision evidence
+
+The seven fictional records under QZT’s
+`examples/decision-evidence/fixture/records` are the entire search corpus.
+The example passes only `question` into retrieval. It uses the expected ids
+afterward. It does not index the answer key, summaries or search hints.
+
+| Budget in UTF-8 bytes | Questions with every target document | Two-source question | No-answer cases with zero hits |
+| ---: | ---: | ---: | ---: |
+| 600 | 6/6 | 2/2 | 0/2 |
+| 2,000 | 6/6 | 2/2 | 0/2 |
+| 8,000 | 6/6 | 2/2 | 0/2 |
+
+For q5 the full second document initially failed to fit at 600 bytes.
+The final assembly includes the first passage and a reverified excerpt
+from the second source in 551 bytes. This checks source coverage. A short
+excerpt can omit qualifications, so consult `excerpt_of` when necessary.
+
+q7 and q8 ask about facts the record cannot establish. Both retrieve
+passages explicitly discussing missing evidence. Both first hits carry the
+`possible_record_gap` advisory at all three budgets. A consumer must preserve
+the **unknown** answer. Interpreting any returned passage as confirmation
+would fail both cases. These flags are phrase checks with false positives
+and false negatives, and do not replace reading the evidence.
+
+## LogHub
+
+Eight logs from the pinned `dd61d09` fixture, seed 20260829, 64 candidates.
+SHA-256 of NUL-separated bodies was
+`898e9aaf2383e8798f1f426eb806615151f25da0fe9ad2ed063b4221dac39ba5`.
+A hit requires the original needle in the rendered body from the target
+observation. The table counts hits out of eight. Budgets use Unicode scalars
+of rendered evidence including headers. Each budget was run separately.
+
+| Selection | Budget | Exact | Digit-stripped | Hand paraphrase |
+| --- | ---: | ---: | ---: | ---: |
+| Lexical focused | 600 | 8 | 0 | 7 |
+| Lexical focused | 2,000 | 8 | 0 | 8 |
+| Lexical focused | 8,000 | 8 | 0 | 8 |
+| Lexical focused | 24,000 | 8 | 0 | 8 |
+| Lexical all | 24,000 | 8 | 4 | 8 |
+| Hybrid focused, ruri-v3-130m | 2,000 | 8 | 0 | 8 |
+
+The hybrid row was measured during implementation before adding the
+ambiguity diagnostic and secondary-source excerpt. The final lexical
+sweep includes both. All eight digit-stripped queries were flagged
+`ambiguous` at all four focused lexical budgets. Removing digit-bearing
+fields leaves 20 to 369 lines per target file with the same remaining words.
+The three-body cap reduces coverage for such investigations. Add identifying
+fields or choose `--selection all`. Changing a status does not count as a hit.
+
+At 2,000 chars the hybrid exact hits were all rank one. The median context
+was 428.5 chars. Hand paraphrases had seven first-place hits, with snippet
+precision 0.375 across returned bodies. The hybrid index plus catalog took
+11,411,450 bytes, the lexical one 732,692 bytes. The measured cold hybrid
+ingest took about 388 seconds on this Apple Silicon run. The single warm
+pass and simultaneous local work make timing indicative only. This is not a
+controlled comparison with a hosted system or with the historical study.
+
+## Reproduce
+
+Use a fresh output directory and non-sensitive inputs. Run from the
+Memory Pager checkout. Set `QZT` to a separate checkout at `7cb56b0`,
+`CORPUS` to the pinned LogHub directory, and `MEMORY_PAGER_MODELS` to
+the local model directory described in the [README](../../README.md).
+Omit `--features accelerate` on a portable CPU build.
+
+```sh
+cargo build --locked --release --features accelerate --bins --examples
+target/release/examples/ja_eval ruri-v3-130m
+target/release/examples/decision_eval "$QZT/examples/decision-evidence/fixture" ruri-v3-130m
+out=$(mktemp -d)
+for budget in 600 2000 8000 24000; do
+  target/release/memory-pager-eval onecomp --corpus "$CORPUS" \
+    --paraphrases eval/onecomp/paraphrases.tsv --seed 20260829 \
+    --selection focused --context-chars "$budget" --max-candidates 64 \
+    --output-dir "$out/lex-$budget" --ingest-repeats 0 --warm-rounds 1
+done
+target/release/memory-pager-eval onecomp --corpus "$CORPUS" \
+  --paraphrases eval/onecomp/paraphrases.tsv --selection all \
+  --context-chars 24000 --output-dir "$out/all" --ingest-repeats 0 --warm-rounds 1
+target/release/memory-pager-eval onecomp --corpus "$CORPUS" \
+  --paraphrases eval/onecomp/paraphrases.tsv --selection focused \
+  --context-chars 2000 --embedder ruri-v3-130m --output-dir "$out/hybrid" \
+  --ingest-repeats 0 --warm-rounds 1
+```
+
+`result.json` contains per-query ranks, status, counts and relative ids.
+`request_chars` is the measured render length. `chars_to_needle` is the
+prefix through the hit snippet in that run. Neither field measures a complete
+LLM request or a minimum sufficient budget. See the
+[historical comparison](onecomp-formal-v1.md) for the old v2 implementation.

@@ -19,10 +19,17 @@ pub const MAX_PASSAGE_BYTES: usize = 480;
 /// Returns passage byte ranges within `text`, in order, non-overlapping and
 /// each at most [`MAX_PASSAGE_BYTES`] long.
 pub fn passages(text: &str) -> Vec<Range<usize>> {
+    bounded_passages(text, usize::MAX)
+}
+
+pub(crate) fn bounded_passages(text: &str, limit: usize) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut current: Option<Range<usize>> = None;
     let mut start = 0;
     for line in text.split_inclusive('\n') {
+        if out.len() > limit {
+            break;
+        }
         let line_range = start..start + line.len();
         start = line_range.end;
         if line.trim().is_empty() {

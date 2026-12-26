@@ -11,10 +11,10 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
-use crate::budget::TokenCounter;
+use crate::budget::{Measure, TokenCounter};
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceRef;
-use crate::store::{Ranker, Store};
+use crate::store::{Hit, Ranker, Store};
 
 /// Default number of ranked candidates considered before budgeting.
 pub const DEFAULT_MAX_CANDIDATES: usize = 64;
@@ -28,24 +28,38 @@ pub struct ContextOptions {
     pub max_candidates: usize,
 }
 
-/// One verified snippet. Only [`assemble`] constructs it, so holding a
+/// One verified snippet. Only the assembler constructs it, so holding a
 /// `Snippet` means its text came from a verified QZT read.
 #[derive(Debug, Clone, Serialize)]
 pub struct Snippet {
-    evidence: EvidenceRef,
-    score: f64,
+    #[serde(flatten)]
+    hit: Hit,
+    other_sources: Vec<EvidenceRef>,
+    /// Scores refer to this containing passage when the body is an excerpt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excerpt_of: Option<EvidenceRef>,
     text: String,
 }
 
 impl Snippet {
     /// The ref the text was verified against.
     pub fn evidence(&self) -> &EvidenceRef {
-        &self.evidence
+        &self.hit.evidence
     }
 
     /// Retrieval score.
     pub fn score(&self) -> f64 {
-        self.score
+        self.hit.score
+    }
+
+    /// Additional verified references to byte-identical content.
+    pub fn other_sources(&self) -> &[EvidenceRef] {
+        &self.other_sources
+    }
+
+    /// Advisory only. Read the full passage to interpret the limitation.
+    pub fn possible_record_gap(&self) -> bool {
+        self.hit.possible_record_gap
     }
 
     /// Exact verified text.
@@ -53,18 +67,52 @@ impl Snippet {
         &self.text
     }
 
+    /// Recover a second source under tight budgets, without cutting a sentence
+    /// or using an unrelated short sentence merely because it fits.
+    fn excerpt(&self, query: &str) -> Option<Self> {
+        let terms: HashSet<_> = crate::lexical::tokenize(query).collect();
+        let mut start = 0;
+        let (shared, offset, text) = self
+            .text
+            .split_inclusive(['。', '！', '？', '\n'])
+            .map(|part| {
+                let offset = start;
+                start += part.len();
+                let shared = crate::lexical::tokenize(part)
+                    .filter(|t| terms.contains(t))
+                    .collect::<HashSet<_>>()
+                    .len();
+                (shared, offset, part)
+            })
+            .max_by_key(|(shared, _, part)| (*shared, part.len()))?;
+        if shared < 2 || text == self.text || !(text.ends_with(['。', '！', '？', '\n'])) {
+            return None;
+        }
+        let mut hit = self.hit.clone();
+        hit.evidence.offset += offset as u64;
+        hit.evidence.length = text.len() as u64;
+        hit.evidence.blake3 = crate::evidence::blake3(text.as_bytes());
+        hit.inspect(query, text);
+        Some(Self {
+            hit,
+            text: text.into(),
+            excerpt_of: Some(self.evidence().clone()),
+            other_sources: vec![],
+        })
+    }
+
     /// Rendered form: a header line naming the ref, then the exact text.
     pub fn render(&self, position: usize) -> String {
         let newline = if self.text.ends_with('\n') { "" } else { "\n" };
         format!(
             "--- [{position}] {}\n{}{newline}",
-            self.evidence.label(),
+            self.hit.evidence.label(),
             self.text
         )
     }
 }
 
-/// An assembled context. Only [`assemble`] constructs it.
+/// An assembled context. Only the assembler constructs it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Context {
     query: String,
@@ -122,10 +170,77 @@ impl Context {
     }
 }
 
+/// Selection policy for [`assemble_with_policy`]. The default collects multiple snippets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AssemblyPolicy {
+    /// Stop at the first accepted body containing the entire non-empty query
+    /// byte-for-byte. Repeated text cannot identify a specific source.
+    pub stop_on_verbatim: bool,
+}
+
+/// How to choose among ranked, verified sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    /// Prefer literal evidence and keep at most three supported passages.
+    Focused,
+    /// Give each matching document a turn before repeating a document.
+    Diverse,
+    /// A stable prefix, stopping as soon as the next passage does not fit.
+    Prefix,
+    /// Greedily pack the ranked candidate pool, including weak matches.
+    All,
+    /// Opt-in first accepted verbatim match, without disambiguation.
+    Verbatim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Evidence,
+    Ambiguous,
+    Unknown,
+    InsufficientBudget,
+    CandidateLimit,
+}
+
+/// Why assembly finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// All ranked candidates up to the search limit were considered.
+    CandidatesExhausted,
+    /// A verified literal match survived the full render recount.
+    Verbatim,
+    Budget,
+    Focused,
+    CandidateLimit,
+}
+
+/// Context and diagnostics for one assembly.
+#[derive(Debug, Clone, Serialize)]
+pub struct Assembly {
+    /// Verified, budgeted context.
+    #[serde(flatten)]
+    pub context: Context,
+    /// Why selection ended.
+    pub stop_reason: StopReason,
+    pub status: Status,
+    pub selection: Selection,
+    pub candidates_capped: bool,
+    pub skipped_weak: usize,
+    /// Number supported before budget/selection and deduplication.
+    pub supported_candidates: Option<usize>,
+    /// Multiple verified bodies may share even a literal phrase.
+    pub literal_candidates: Option<usize>,
+    /// Verified ranges, including candidates rejected for cost.
+    pub verifications: usize,
+}
+
 /// Assembles a context for `query`, ranked by `ranker`, under
 /// `options.budget_tokens` counted by `counter`.
 ///
-/// Greedy in rank order: a candidate that does not fit is skipped and smaller
+/// Focused selection keeps up to three supported passages. Greedy in rank order: a candidate that does not fit is skipped and smaller
 /// lower-ranked candidates may still fill the remainder. The full render is
 /// then re-counted and trailing snippets are dropped until it fits, so the
 /// budget also holds for counters that are not additive across snippets. If
@@ -142,52 +257,263 @@ pub fn assemble(
     options: ContextOptions,
     counter: &dyn TokenCounter,
 ) -> Result<Context> {
-    let mut verifier = store.verifier();
-    let mut seen_checksums = HashSet::new();
-    let mut snippets: Vec<Snippet> = Vec::new();
-    let (mut used, mut over_budget, mut duplicate) = (0_usize, 0, 0);
+    Ok(assemble_with_policy(
+        store,
+        query,
+        ranker,
+        options,
+        counter,
+        AssemblyPolicy::default(),
+    )?
+    .context)
+}
 
-    for hit in store.search(query, options.max_candidates, ranker)? {
-        let overlaps = snippets
-            .iter()
-            .any(|kept| overlap(&kept.evidence, &hit.evidence));
-        if overlaps || seen_checksums.contains(&hit.evidence.blake3) {
-            duplicate += 1;
-            continue;
+/// Like [`assemble`], with explicit selection policy and diagnostics.
+pub fn assemble_with_policy(
+    store: &Store,
+    query: &str,
+    ranker: Ranker<'_>,
+    options: ContextOptions,
+    counter: &dyn TokenCounter,
+    policy: AssemblyPolicy,
+) -> Result<Assembly> {
+    assemble_selected(
+        store,
+        query,
+        ranker,
+        options,
+        counter,
+        if policy.stop_on_verbatim {
+            Selection::Verbatim
+        } else {
+            Selection::Focused
+        },
+    )
+}
+
+fn prepare(
+    store: &Store,
+    query: &str,
+    ranker: Ranker<'_>,
+    limit: usize,
+    selection: Selection,
+) -> Result<crate::store::Candidates> {
+    let lazy = selection == Selection::Verbatim;
+    let mut result = if lazy {
+        let (hits, capped) = store.ranked(query, limit, ranker)?;
+        crate::store::Candidates {
+            rows: hits.into_iter().map(|h| (h, String::new())).collect(),
+            capped,
+            verifications: 0,
         }
-        let bytes = verifier.verify(&hit.evidence)?;
-        let text = String::from_utf8(bytes).map_err(|_| Error::SnippetNotUtf8 {
-            doc_id: hit.evidence.doc_id.clone(),
-        })?;
-        let snippet = Snippet {
-            evidence: hit.evidence,
-            score: hit.score,
-            text,
-        };
-        let cost = counter.count(&snippet.render(snippets.len() + 1));
-        let Some(total) = used
-            .checked_add(cost)
-            .filter(|total| *total <= options.budget_tokens)
-        else {
-            over_budget += 1;
-            continue;
-        };
-        used = total;
-        seen_checksums.insert(snippet.evidence.blake3);
-        snippets.push(snippet);
+    } else {
+        store.retrieve(
+            query,
+            limit,
+            ranker,
+            matches!(selection, Selection::Focused | Selection::Diverse),
+        )?
+    };
+    if selection == Selection::Diverse {
+        let mut seen = HashSet::new();
+        let (mut first, rest): (Vec<_>, Vec<_>) = result
+            .rows
+            .into_iter()
+            .partition(|(h, _)| seen.insert(h.evidence.doc_id.clone()));
+        first.extend(rest);
+        result.rows = first;
+    }
+    Ok(result)
+}
+
+impl Context {
+    fn empty(query: &str, unit: &str, budget: usize) -> Self {
+        Context {
+            query: query.into(),
+            token_counter: unit.into(),
+            budget_tokens: budget,
+            used_tokens: 0,
+            snippets: vec![],
+            skipped_duplicate: 0,
+            skipped_over_budget: 0,
+        }
     }
 
-    let mut context = Context {
-        query: query.to_owned(),
-        token_counter: counter.id().to_owned(),
-        budget_tokens: options.budget_tokens,
-        used_tokens: 0,
-        snippets,
-        skipped_over_budget: over_budget,
-        skipped_duplicate: duplicate,
+    fn duplicate(&mut self, evidence: &EvidenceRef, verified: bool) -> bool {
+        if let Some(s) = self
+            .snippets
+            .iter_mut()
+            .find(|s| s.evidence().blake3 == evidence.blake3)
+        {
+            if verified {
+                s.other_sources.push(evidence.clone());
+            }
+            return true;
+        }
+        self.snippets
+            .iter()
+            .any(|s| overlap(s.evidence(), evidence))
+    }
+
+    fn fit_candidate(
+        &self,
+        snippet: Snippet,
+        counter: &(impl Measure + ?Sized),
+        selection: Selection,
+    ) -> Result<Option<(Snippet, usize)>> {
+        let cost = |s: &Snippet| -> Result<Option<usize>> {
+            let units = counter.try_count(&s.render(self.snippets.len() + 1))?;
+            Ok(self
+                .used_tokens
+                .checked_add(units)
+                .filter(|&n| n <= self.budget_tokens))
+        };
+        if let Some(total) = cost(&snippet)? {
+            return Ok(Some((snippet, total)));
+        }
+        if selection == Selection::Focused
+            && !snippet.hit.literal
+            && !self.snippets.is_empty()
+            && self
+                .snippets
+                .iter()
+                .all(|s| s.evidence().doc_id != snippet.evidence().doc_id)
+            && let Some(excerpt) = snippet.excerpt(&self.query)
+            && let Some(total) = cost(&excerpt)?
+        {
+            return Ok(Some((excerpt, total)));
+        }
+        Ok(None)
+    }
+
+    fn status(&self, capped: bool, ambiguous: bool) -> Status {
+        if ambiguous && !self.snippets.is_empty() {
+            Status::Ambiguous
+        } else if !self.snippets.is_empty() {
+            Status::Evidence
+        } else if self.skipped_over_budget > 0 {
+            Status::InsufficientBudget
+        } else if capped {
+            Status::CandidateLimit
+        } else {
+            Status::Unknown
+        }
+    }
+}
+
+fn verified_text(
+    verifier: &mut crate::store::Verifier<'_>,
+    reference: &EvidenceRef,
+) -> Result<String> {
+    String::from_utf8(verifier.verify(reference)?).map_err(|_| Error::SnippetNotUtf8 {
+        doc_id: reference.doc_id.clone(),
+    })
+}
+
+/// Assemble with an explicit policy. Only the verbatim policy verifies lazily.
+pub fn assemble_selected(
+    store: &Store,
+    query: &str,
+    ranker: Ranker<'_>,
+    options: ContextOptions,
+    counter: &(impl Measure + ?Sized),
+    selection: Selection,
+) -> Result<Assembly> {
+    let lazy = selection == Selection::Verbatim;
+    let crate::store::Candidates {
+        rows,
+        capped,
+        mut verifications,
+    } = prepare(store, query, ranker, options.max_candidates, selection)?;
+    let ambiguous = !lazy && crate::store::ambiguous_lines(query, &rows);
+    let skipped_weak = verifications.saturating_sub(rows.len());
+    let supported_candidates = (!lazy).then_some(rows.len());
+    let literal_candidates = (!lazy).then(|| rows.iter().filter(|(h, _)| h.literal).count());
+    let mut reason = if capped {
+        StopReason::CandidateLimit
+    } else {
+        StopReason::CandidatesExhausted
     };
+    let mut verifier = store.verifier();
+    let mut context = Context::empty(query, counter.unit(), options.budget_tokens);
+    for (mut hit, mut text) in rows {
+        if context.duplicate(&hit.evidence, !lazy) {
+            context.skipped_duplicate += 1;
+            continue;
+        }
+        if selection == Selection::Focused
+            && (context.snippets.len() >= 3
+                || !hit.literal && context.snippets.first().is_some_and(|s| s.hit.literal))
+        {
+            reason = StopReason::Focused;
+            continue;
+        }
+        if lazy {
+            verifications += 1;
+            text = verified_text(&mut verifier, &hit.evidence)?;
+            hit.inspect(query, &text);
+            if !hit.literal
+                && crate::lexical::identifier(query)
+                && !matches!(ranker, Ranker::Semantic(_))
+            {
+                continue;
+            }
+        }
+        let stop = lazy && hit.literal;
+        let snippet = Snippet {
+            hit,
+            text,
+            other_sources: vec![],
+            excerpt_of: None,
+        };
+        let Some((snippet, total)) = context.fit_candidate(snippet, counter, selection)? else {
+            context.skipped_over_budget += 1;
+            if selection == Selection::Prefix {
+                reason = StopReason::Budget;
+                break;
+            }
+            continue;
+        };
+        if snippet.excerpt_of.is_some() {
+            verifier.verify(snippet.evidence())?;
+            verifications += 1;
+            if context.duplicate(snippet.evidence(), true) {
+                context.skipped_duplicate += 1;
+                continue;
+            }
+        }
+        context.snippets.push(snippet);
+        if stop || selection == Selection::Prefix {
+            let recounted = counter.try_count(&context.render())?;
+            if recounted > options.budget_tokens {
+                context.snippets.pop();
+                context.skipped_over_budget += 1;
+                if selection == Selection::Prefix {
+                    reason = StopReason::Budget;
+                    break;
+                }
+                continue;
+            }
+            if stop {
+                reason = StopReason::Verbatim;
+                break;
+            }
+        }
+        context.used_tokens = total;
+    }
     fit_to_budget(&mut context, counter)?;
-    Ok(context)
+    let status = context.status(capped, ambiguous);
+    Ok(Assembly {
+        context,
+        stop_reason: reason,
+        status,
+        selection,
+        verifications,
+        candidates_capped: capped,
+        skipped_weak,
+        supported_candidates,
+        literal_candidates,
+    })
 }
 
 /// Re-counts the whole render and drops trailing snippets until it fits.
@@ -195,9 +521,9 @@ pub fn assemble(
 /// Fails with [`Error::BudgetUnsatisfiable`] only when no snippet is left and
 /// the empty render still costs more than the budget, so an `Ok` context
 /// always satisfies `used_tokens <= budget_tokens`.
-fn fit_to_budget(context: &mut Context, counter: &dyn TokenCounter) -> Result<()> {
+fn fit_to_budget(context: &mut Context, counter: &(impl Measure + ?Sized)) -> Result<()> {
     loop {
-        let used = counter.count(&context.render());
+        let used = counter.try_count(&context.render())?;
         if used <= context.budget_tokens {
             context.used_tokens = used;
             return Ok(());
@@ -214,6 +540,9 @@ fn fit_to_budget(context: &mut Context, counter: &dyn TokenCounter) -> Result<()
 }
 
 fn overlap(a: &EvidenceRef, b: &EvidenceRef) -> bool {
+    if a.container_id != b.container_id {
+        return false;
+    }
     match (a.end(), b.end()) {
         (Some(a_end), Some(b_end)) => a.offset < b_end && b.offset < a_end,
         _ => true,
@@ -262,8 +591,18 @@ mod tests {
 
     fn snippet(offset: u64, text: &str) -> Snippet {
         Snippet {
-            evidence: evidence(offset, text.len() as u64),
-            score: 1.0,
+            hit: Hit {
+                evidence: evidence(offset, text.len() as u64),
+                score: 1.0,
+                lexical_score: None,
+                semantic_score: None,
+                literal: false,
+                possible_record_gap: false,
+                recorded_at: 0,
+                expires_at: None,
+            },
+            other_sources: vec![],
+            excerpt_of: None,
             text: text.into(),
         }
     }
@@ -297,11 +636,7 @@ mod tests {
 
     #[test]
     fn render_adds_header_and_terminating_newline() {
-        let snippet = Snippet {
-            evidence: evidence(4, 3),
-            score: 1.0,
-            text: "abc".into(),
-        };
+        let snippet = snippet(4, "abc");
         let rendered = snippet.render(2);
         assert!(rendered.starts_with("--- [2] d@4+3#"));
         assert!(rendered.ends_with("\nabc\n"));
