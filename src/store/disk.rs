@@ -366,8 +366,11 @@ fn decode(
         let vectors = raw
             .chunks_exact(width)
             .map(|row| {
-                row.chunks_exact(4)
-                    .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();

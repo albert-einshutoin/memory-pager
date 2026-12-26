@@ -133,12 +133,7 @@ fn revisions_tombstones_and_restore_keep_exact_originals() {
         changed.verify(&changed.document_ref("a").unwrap()).unwrap(),
         b"unrelated"
     );
-    assert!(
-        changed
-            .search("original", 1, Ranker::Lexical)
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(changed.search("original", 1, Ranker::Lexical).unwrap(), []);
     let new = changed.document_ref("sub/a").unwrap();
     assert_ne!(new.container_id, old.container_id);
     assert_eq!(changed.verify(&new).unwrap(), b"updated");
@@ -162,12 +157,7 @@ fn revisions_tombstones_and_restore_keep_exact_originals() {
     assert!(Store::open(&backup).is_err());
     let restored = Store::reindex(&backup, Some(&HashEmbedder::new())).unwrap();
     assert!(restored.document_ref("sub/a").is_err());
-    assert!(
-        restored
-            .search("updated", 1, Ranker::Lexical)
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(restored.search("updated", 1, Ranker::Lexical).unwrap(), []);
     assert_eq!(restored.verify(&old).unwrap(), b"original");
     assert_eq!(restored.verify(&new).unwrap(), b"updated");
     restored.verify_all().unwrap();
@@ -200,7 +190,7 @@ fn exclusions_import_and_expiration_are_fail_closed() {
     state["layers"][1]["expires_at"] = 1.into();
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     let after = Store::open(&store).unwrap();
-    assert!(after.index().documents.is_empty());
+    assert_eq!(after.index().documents, []);
     assert!(after.document_ref("keep").is_err());
 
     for field in ["expires_at", "embedder"] {

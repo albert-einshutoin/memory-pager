@@ -82,11 +82,11 @@ fn default_model_end_to_end() {
     let embedder = load("ruri-v3-130m");
     let store = Store::ingest(&corpus, &dir.path().join("store"), Some(&embedder)).unwrap();
     let ranker = Ranker::Hybrid(&embedder);
-    assert!(
+    assert_eq!(
         store
             .lookup("契約更新の違約金はいくらですか", 5, ranker)
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        []
     );
     for (query, expected) in [
         ("ディスクの空きがない", "ディスク"),
