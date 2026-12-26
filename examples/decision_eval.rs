@@ -88,8 +88,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         / q.docs.len() as f64
                 })
             };
-            rows.push(json!({"id":q.id,"top_source_warns_of_gap":result.context.snippets().first().is_some_and(memory_pager::Snippet::possible_record_gap),"expected":q.docs,"retrieved":docs,"status":result.status,"used_bytes":result.context.used_tokens(),"recall_at_1":coverage(1),"recall_at_3":coverage(3),"recall_at_5":coverage(5),
-            "precision":(!docs.is_empty() && !q.docs.is_empty()).then(||found as f64/docs.len() as f64)}));
+            let precision = if docs.is_empty() || q.docs.is_empty() {
+                None
+            } else {
+                Some(found as f64 / docs.len() as f64)
+            };
+            rows.push(json!({
+                "id": q.id,
+                "top_source_warns_of_gap": result.context.snippets().first().is_some_and(memory_pager::Snippet::possible_record_gap),
+                "expected": q.docs,
+                "retrieved": docs,
+                "status": result.status,
+                "used_bytes": result.context.used_tokens(),
+                "recall_at_1": coverage(1),
+                "recall_at_3": coverage(3),
+                "recall_at_5": coverage(5),
+                "precision": precision
+            }));
         }
         println!(
             "{}",
