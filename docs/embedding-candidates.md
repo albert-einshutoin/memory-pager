@@ -1,6 +1,10 @@
 # Embedding model choice (Japanese, local)
 
-Context: DESIGN.md §9.1. Japanese support is required, inference stays local,
+This is the historical model-selection record. See [current retrieval
+measurements](eval/product.md) for the CJK tokenizer, ranking and filtering
+shipped in the local preview.
+
+See [design decisions](DESIGN.md#9-decisions-and-limits). Japanese support is required, inference stays local,
 and there is no hosted embedding API or hosted vector DB. Embedders are
 swappable (`src/embed/`); this page records which model is the default and
 why. Sources were accessed on 2026-12-13. Claims we could not confirm from a
@@ -78,13 +82,11 @@ Not shortlisted for score reasons: `Alibaba-NLP/gte-multilingual-base`
   rank ≤ 5 ("レプリカの同期が追いついていない" ranks d02 above d12; "オフィスの緑の
   世話" ranks d35 above d38). ruri-v3-30m gets all 40. A 1-query difference
   on 40 queries is noise. The eval shows that both models work end to end on
-  Japanese text BM25 cannot match at all. It cannot separate 30m from 130m;
+  Japanese text the original tokenizer could not match. It cannot separate 30m from 130m;
   JMTEB (thousands of queries over six retrieval sets) can.
-- **BM25 scores 0** because its tokenizer splits on non-alphanumerics, so an
-  unspaced Japanese sentence is one token (DESIGN.md §9.2, CJK tokenisation).
-  Hybrid therefore equals semantic on this set. Hybrid is still the default
-  mode because it helps when queries share exact tokens with the text
-  (identifiers, English words, numbers), as in the English e2e fixtures.
+- **The original BM25 scored zero** because it treated each unspaced
+  Japanese run as a single term. That also made hybrid order identical to
+  semantic order on this set. The current tokenizer emits CJK pairs.
 - **Speed** is the mean wall time over all queries, on CPU, release build, without `--features accelerate`. Times include embedding the
   query. Ingest times exclude model loading. BM25's ingest is a separate
   lexical-only store, so it does not include any model's embedding time.
@@ -149,8 +151,8 @@ its NaN leaks into real tokens.
 Unchanged: `utf8-bytes`. The embedder's tokenizer counts what the *embedder*
 reads. The context budget counts what the *LLM reader* reads, which is a
 different model (DESIGN.md §6). Following the embedder's tokenizer would
-measure the wrong thing, so the model-tokenizer counter stays a separate
-feature.
+measure the wrong thing. Use `--tokenizer PATH` with the receiving model’s
+local tokenizer when an exact count of rendered evidence is needed.
 
 ## Reproduce
 

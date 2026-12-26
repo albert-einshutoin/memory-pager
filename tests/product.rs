@@ -1,0 +1,408 @@
+//! Public product flows with synthetic local stores. No model download.
+use memory_pager::{
+    ContextOptions, HashEmbedder, Ranker, Selection, Status, Store, Utf8Bytes, assemble_selected,
+    evidence::{blake3, from_hex},
+    store::{INDEX_FILE, QZT_FILE},
+};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+use tempfile::tempdir;
+
+fn selected(
+    store: &Store,
+    query: &str,
+    budget_tokens: usize,
+    selection: Selection,
+) -> memory_pager::Assembly {
+    assemble_selected(
+        store,
+        query,
+        Ranker::Lexical,
+        ContextOptions {
+            budget_tokens,
+            max_candidates: 64,
+        },
+        &Utf8Bytes,
+        selection,
+    )
+    .unwrap()
+}
+
+#[test]
+fn japanese_and_numeric_fragments_have_verified_support() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("data");
+    fs::write(
+        &input,
+        "ディスク容量不足を検知しました。\n\nxVERIFY-20260829-0003y\n\n60829 ... 0003\n",
+    )
+    .unwrap();
+    let store = Store::ingest(&input, &root.path().join("store"), None).unwrap();
+    for q in [
+        "ディスクの空きがない",
+        "容量不足",
+        "60829-0003",
+        "VERIFY-20260829-0003",
+    ] {
+        let result = selected(&store, q, 600, Selection::Focused);
+        assert_eq!(result.status, Status::Evidence, "{q}");
+        assert_eq!(result.context.snippets().len(), 1);
+        let s = &result.context.snippets()[0];
+        assert_eq!(s.text().as_bytes(), store.verify(s.evidence()).unwrap());
+        if q.contains('-') {
+            assert!(s.text().contains(q));
+        }
+    }
+    assert_eq!(
+        selected(
+            &store,
+            "契約更新の違約金はいくらですか",
+            600,
+            Selection::Focused
+        )
+        .status,
+        Status::Unknown
+    );
+    assert_eq!(
+        selected(&store, "容量不足", 1, Selection::Focused).status,
+        Status::InsufficientBudget
+    );
+    assert!(store.search("", 2, Ranker::Lexical).is_err());
+    assert!(store.search("text", 0, Ranker::Lexical).is_err());
+}
+
+#[test]
+fn prefix_is_monotone_and_deduplication_keeps_citations_across_layers() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    for (i, text) in ["alpha first", "alpha first", "alpha second"]
+        .iter()
+        .enumerate()
+    {
+        let input = root.path().join(i.to_string());
+        fs::write(&input, text).unwrap();
+        if i == 0 {
+            Store::ingest(&input, &dir, None).unwrap();
+        } else {
+            Store::add(&dir, &input, None, false, None, None, &[]).unwrap();
+        }
+    }
+    let store = Store::open(&dir).unwrap();
+    let mut previous = String::new();
+    for n in 0..160 {
+        let result = selected(&store, "alpha", n, Selection::Prefix);
+        let current = result.context.render();
+        assert!(current.starts_with(&previous) && current.len() <= n);
+        previous = current;
+    }
+    let result = selected(&store, "alpha", 600, Selection::Focused);
+    assert_eq!(result.context.snippets().len(), 2);
+    let s = &result.context.snippets()[0];
+    let other = &s.other_sources()[0];
+    assert_ne!(other.container_id, s.evidence().container_id);
+    assert_eq!(store.verify(other).unwrap(), s.text().as_bytes());
+}
+
+#[test]
+fn revisions_tombstones_and_restore_keep_exact_originals() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let input = root.join("docs");
+    let dir = root.join("store");
+    fs::create_dir_all(input.join("sub")).unwrap();
+    let file = input.join("sub/a");
+    fs::write(&file, "original").unwrap();
+    fs::write(input.join("a"), "unrelated").unwrap();
+    let store = Store::ingest(&input, &dir, None).unwrap();
+    let pin = from_hex(&store.catalog_digest()).unwrap();
+    Store::open_pinned(&dir, Some(pin)).unwrap();
+    let old = store.document_ref("sub/a").unwrap();
+    let original = fs::read(dir.join(QZT_FILE)).unwrap();
+    fs::write(&file, "updated").unwrap();
+    let revise = |id| Store::add(&dir, &file, None, true, id, None, &[]);
+    assert!(revise(None).is_err());
+    assert!(revise(Some("missing")).is_err());
+    assert!(Store::add(&dir, &file, None, false, None, None, &[]).is_err());
+    let changed = revise(Some("sub/a")).unwrap();
+    assert!(Store::open_pinned(&dir, Some(pin)).is_err());
+    assert_eq!(
+        changed.verify(&changed.document_ref("a").unwrap()).unwrap(),
+        b"unrelated"
+    );
+    assert!(
+        changed
+            .search("original", 1, Ranker::Lexical)
+            .unwrap()
+            .is_empty()
+    );
+    let new = changed.document_ref("sub/a").unwrap();
+    assert_ne!(new.container_id, old.container_id);
+    assert_eq!(changed.verify(&new).unwrap(), b"updated");
+    assert_eq!(changed.verify(&old).unwrap(), b"original");
+    assert_eq!(fs::read(dir.join(QZT_FILE)).unwrap(), original);
+    Store::delete(&dir, "sub/a").unwrap();
+    assert!(revise(Some("sub/a")).is_err());
+    let catalog = dir.join(INDEX_FILE);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&catalog)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    let backup = root.join("backup");
+    Store::open(&dir).unwrap().backup(&backup).unwrap();
+    assert_eq!(
+        fs::read(&catalog).unwrap(),
+        fs::read(backup.join(INDEX_FILE)).unwrap()
+    );
+    assert!(Store::open(&backup).is_err());
+    let restored = Store::reindex(&backup, Some(&HashEmbedder::new())).unwrap();
+    assert!(restored.document_ref("sub/a").is_err());
+    assert!(
+        restored
+            .search("updated", 1, Ranker::Lexical)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(restored.verify(&old).unwrap(), b"original");
+    assert_eq!(restored.verify(&new).unwrap(), b"updated");
+    restored.verify_all().unwrap();
+}
+
+#[test]
+fn exclusions_import_and_expiration_are_fail_closed() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("docs");
+    let store = temp.path().join("store");
+    fs::create_dir_all(&input).unwrap();
+    for name in ["keep", "private", ".env", "a.key", "id_rsa"] {
+        fs::write(input.join(name), "text").unwrap();
+    }
+    let first = Store::ingest_excluding(&input, &store, None, &["private".into()]).unwrap();
+    assert_eq!(first.index().documents.len(), 1);
+    let container = store.join(QZT_FILE);
+    let imported = temp.path().join("imported");
+    assert!(Store::import(&container, &imported, [0; 32], None).is_err());
+    let bytes = fs::read(&container).unwrap();
+    let second = Store::import(&container, &imported, blake3(&bytes), None).unwrap();
+    assert_eq!(first.index().evidence, second.index().evidence);
+    let file = input.join("keep");
+    fs::write(&file, "new revision").unwrap();
+    assert!(Store::add(&store, &file, None, true, Some("keep"), Some(0), &[]).is_err());
+    Store::add(&store, &file, None, true, Some("keep"), Some(u64::MAX), &[]).unwrap();
+    let path = store.join(INDEX_FILE);
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["layers"][1]["recorded_at"] = 0.into();
+    state["layers"][1]["expires_at"] = 1.into();
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let after = Store::open(&store).unwrap();
+    assert!(after.index().documents.is_empty());
+    assert!(after.document_ref("keep").is_err());
+
+    for field in ["expires_at", "embedder"] {
+        let mut broken = state.clone();
+        let object = if field == "expires_at" {
+            &mut broken["layers"][1]
+        } else {
+            &mut broken
+        };
+        object.as_object_mut().unwrap().remove(field).unwrap();
+        let bytes = serde_json::to_vec(&broken).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(Store::open(&store).is_err());
+        assert!(Store::reindex(&store, None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn failed_backup_does_not_leave_uncommitted_evidence() {
+    let temp = tempdir().unwrap();
+    let out = temp.path().join("out");
+    let dir = temp.path().join("store");
+    let input = temp.path().join("a");
+    fs::write(&input, "alpha").unwrap();
+    Store::ingest(&input, &dir, None).unwrap();
+    let second = temp.path().join("b");
+    fs::write(&second, "beta").unwrap();
+    let store = Store::add(&dir, &second, None, false, None, None, &[]).unwrap();
+    let info = store.describe().unwrap();
+    let path = dir.join(
+        info["catalog"]["layers"][1]["evidence"]["file"]
+            .as_str()
+            .unwrap(),
+    );
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, "corrupt").unwrap();
+    assert!(store.backup(&out).is_err());
+    assert!(!out.join(QZT_FILE).exists());
+    assert!(!out.join(INDEX_FILE).exists());
+    fs::write(&path, bytes).unwrap();
+    store.backup(&out).unwrap();
+}
+
+fn cli(store: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_memory-pager"));
+    cmd.env_remove("MEMORY_PAGER_EMBEDDER")
+        .arg("--store")
+        .arg(store);
+    cmd
+}
+
+#[test]
+fn cli_reuses_store_and_verifies_exported_json() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    let input = root.path().join("source");
+    fs::write(&input, "disk full").unwrap();
+    let store = Store::ingest(&input, &dir, None).unwrap();
+    let mut batch = cli(&dir)
+        .arg("batch")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    batch
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\"disk full\"\n\"absent\"\n")
+        .unwrap();
+    let out = batch.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let rows: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows[0]["status"], "evidence");
+    assert_eq!(
+        rows[0]["used_tokens"],
+        rows[0]["rendered"].as_str().unwrap().len()
+    );
+    assert_eq!(rows[1]["status"], "unknown");
+    let response = cli(&dir)
+        .args([
+            "--expected-catalog-blake3",
+            &store.catalog_digest(),
+            "query",
+            "disk",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+    let mut reference = json["hits"][0]["evidence"].clone();
+    let path = root.path().join("ref");
+    for expected in [true, false] {
+        fs::write(&path, serde_json::to_vec(&reference).unwrap()).unwrap();
+        assert_eq!(
+            cli(&dir)
+                .arg("verify")
+                .arg(&path)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            expected
+        );
+        reference["offset"] = 1.into();
+    }
+}
+
+#[test]
+fn partial_logs_signal_ambiguity_before_budgeting() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("events");
+    fs::write(&input, "INFO worker 123 paused\n\nINFO worker 456 paused").unwrap();
+    let store = Store::ingest(&input, &root.path().join("store"), None).unwrap();
+    let q = "INFO worker paused";
+    assert_eq!(
+        store.query(q, 1, Ranker::Lexical, true).unwrap().status,
+        Status::Ambiguous
+    );
+    assert_eq!(
+        selected(&store, q, 70, Selection::Focused).status,
+        Status::Ambiguous
+    );
+    assert_eq!(
+        selected(&store, "INFO worker 123 paused", 70, Selection::Focused).status,
+        Status::Evidence
+    );
+}
+
+#[test]
+fn tight_budget_reverifies_a_sentence_from_a_second_source() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("docs");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("one"), "前提変更の理由。").unwrap();
+    fs::write(
+        input.join("two"),
+        format!("{}。前提変更は延期。", "あ".repeat(80)),
+    )
+    .unwrap();
+    let store = Store::ingest(&input, &root.path().join("store"), None).unwrap();
+    let result = selected(&store, "前提変更の記録", 150, Selection::Focused);
+    let s = &result.context.snippets()[1];
+    assert_eq!(s.text(), "前提変更は延期。");
+    assert_eq!(store.verify(s.evidence()).unwrap(), s.text().as_bytes());
+    assert_eq!(result.verifications, 3);
+    assert!(result.context.render().len() <= 150);
+}
+
+#[test]
+fn explicit_migration_requires_a_matching_v2_anchor() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("note");
+    fs::write(&input, "alpha").unwrap();
+    let base = Store::ingest(&input, &temp.path().join("source"), None).unwrap();
+    let old = temp.path().join("old");
+    let new = temp.path().join("new");
+    fs::create_dir(&old).unwrap();
+    fs::copy(base.dir().join(QZT_FILE), old.join(QZT_FILE)).unwrap();
+    let mut index = serde_json::to_value(base.index()).unwrap();
+    let path = old.join("index.json");
+    fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+    assert!(Store::migrate(&old, &new, None).is_err());
+    index["format_version"] = 2.into();
+    let bytes = serde_json::to_vec(&index).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(Store::reindex(&old, None).is_err());
+    let migrated = Store::migrate(&old, &new, None).unwrap();
+    assert_eq!(
+        migrated.document_ref("note").unwrap(),
+        base.document_ref("note").unwrap()
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(!old.join(INDEX_FILE).exists());
+}
+
+#[test]
+fn locked_or_invalid_writes_leave_the_catalog_unchanged() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("note");
+    fs::write(&input, "alpha").unwrap();
+    let dir = temp.path().join("store");
+    let store = Store::ingest(&input, &dir, None).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(".write.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(Store::delete(&dir, "note").is_err());
+    let opened = Store::open(&dir).unwrap();
+    assert_eq!(opened.catalog_digest(), store.catalog_digest());
+    assert_eq!(
+        opened
+            .verify(&opened.document_ref("note").unwrap())
+            .unwrap(),
+        b"alpha"
+    );
+    drop(lock);
+}

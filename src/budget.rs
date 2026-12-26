@@ -1,10 +1,7 @@
 //! Token counting for the context budget.
 //!
-//! The context budget is expressed in tokens. Which tokenizer counts them is
-//! pluggable through [`TokenCounter`]: the skeleton ships two counters that
-//! need no model files, and a model tokenizer (e.g. a local `tokenizer.json`)
-//! is planned as another implementation of the same trait.
-
+//! Count rendered snippets, including their headers. The chat template,
+//! question, response reserve and JSON envelope are outside this budget.
 /// Counts the tokens a model would see for `text`.
 ///
 /// Contract with [`crate::assemble`]: any counter is accepted, including ones
@@ -25,6 +22,21 @@ pub trait TokenCounter {
     fn count(&self, text: &str) -> usize;
 }
 
+/// Fallible counters report encoding errors during assembly.
+pub trait Measure {
+    fn unit(&self) -> &str;
+    fn try_count(&self, text: &str) -> crate::Result<usize>;
+}
+
+impl<T: TokenCounter + ?Sized> Measure for T {
+    fn unit(&self) -> &str {
+        self.id()
+    }
+    fn try_count(&self, text: &str) -> crate::Result<usize> {
+        Ok(self.count(text))
+    }
+}
+
 /// Default: one token per UTF-8 byte of the rendered context.
 ///
 /// This is an upper bound only for byte-level tokenizers whose pre-processing
@@ -32,7 +44,7 @@ pub trait TokenCounter {
 /// covers at least one input byte. It is **not** a bound in general. For
 /// example, GPT-2's `ByteLevel` pre-tokenizer with `add_prefix_space` turns
 /// `"\n"` (1 byte) into 2 tokens (`Ġ`, `Ċ`). Chat-template and special tokens
-/// are also outside this count. Use a model tokenizer counter (planned) when
+/// are also outside this count. Use a model tokenizer counter when
 /// the exact count matters.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Utf8Bytes;
@@ -59,6 +71,44 @@ impl TokenCounter for Chars {
 
     fn count(&self, text: &str) -> usize {
         text.chars().count()
+    }
+}
+
+/// Count with a local Hugging Face tokenizer. No padding, truncation or added
+/// special tokens. Identity includes the digest of the tokenizer bytes.
+#[cfg(feature = "candle")]
+pub struct ModelCounter {
+    tokenizer: tokenizers::Tokenizer,
+    id: String,
+}
+
+#[cfg(feature = "candle")]
+impl ModelCounter {
+    pub fn load(path: &std::path::Path) -> crate::Result<Self> {
+        let bytes = std::fs::read(path).map_err(crate::error::io_at(path))?;
+        let mut tokenizer = tokenizers::Tokenizer::from_bytes(&bytes)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        tokenizer
+            .with_padding(None)
+            .with_truncation(None)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+        let id = format!(
+            "hf-blake3:{}",
+            crate::evidence::to_hex(&crate::evidence::blake3(&bytes))
+        );
+        Ok(Self { tokenizer, id })
+    }
+}
+#[cfg(feature = "candle")]
+impl Measure for ModelCounter {
+    fn unit(&self) -> &str {
+        &self.id
+    }
+    fn try_count(&self, text: &str) -> crate::Result<usize> {
+        self.tokenizer
+            .encode(text, false)
+            .map(|v| v.len())
+            .map_err(|e| crate::Error::Invalid(e.to_string()))
     }
 }
 

@@ -1,0 +1,60 @@
+# Memory Pager
+
+ローカルのログやメモから、モデルに渡す引用と出典を取り出すツールです。QZT が原本の保存と検証を担い、Memory Pager が検索と引用の選択を担います。回答の生成や事実認定は行いません。
+
+## まず手元のサンプルを検索する
+
+Rust 1.94 以降が必要です。初回ビルドでは固定した依存パッケージを取得します。検索時の外部通信はありません。
+
+```sh
+cargo build --release --locked --no-default-features --bin memory-pager
+mp=target/release/memory-pager
+work=$(mktemp -d)
+"$mp" --store "$work/notes" ingest tests/fixtures/corpus --embedder none
+"$mp" --store "$work/notes" context 'キャッシュの複製遅延は何秒だった？' --budget-tokens 600
+"$mp" --store "$work/notes" query 'disk full' --json
+"$mp" --store "$work/notes" verify
+```
+
+「41 秒」を含む日本語メモと出典が表示されます。`query --json` の `hits[0].evidence` を JSON ファイルとして保存すると、`verify ref.json` で原本と再照合できます。短縮表示だけでは再検証できません。
+
+## 言い換えで探す
+
+Apple Silicon では `cargo build --release --locked --features accelerate --bins`、その他の環境では `cargo build --release --locked --bins` を先に実行します。
+
+```sh
+export MEMORY_PAGER_MODELS="$HOME/.cache/memory-pager/models"
+export MEMORY_PAGER_BIN="$PWD/target/release/memory-pager"
+scripts/fetch-model.sh ruri-v3-130m "$MEMORY_PAGER_MODELS"
+store=$(mktemp -d)
+"$MEMORY_PAGER_BIN" --store "$store" ingest tests/fixtures/corpus
+printf '%s\n' '"ストレージの空きがなくなった"' '"契約更新の違約金はいくらですか"' |
+  "$MEMORY_PAGER_BIN" --store "$store" batch --budget-tokens 600
+```
+
+`batch` は1行に1件の JSON 文字列を受け取り、モデルを再利用します。実行中は開始時点のストアを参照し、期限は検索ごとに確認します。更新や論理削除の後はプロセスを起動し直してください。入力や検証でエラーが出ると、その行で停止します。30m へ変更するときは、先に同じ取得スクリプトで `ruri-v3-30m` を取得してから `reindex --embedder ruri-v3-30m` を実行します。
+
+## 結果を判断する
+
+| `status` | 読み方と次の操作 |
+| --- | --- |
+| `evidence` | 原本と一致する引用があります。質問に答えられるかは内容を確認してください。 |
+| `ambiguous` | 複数の異なる行で同じ語が順に一致しました。時刻・ホスト名・ID を補います。 |
+| `unknown` | 採用できる根拠がありません。記録が存在しないという判定には使えません。 |
+| `candidate_limit` | 調べた候補の中に根拠がありません。`--max-candidates` を増やして確認します。 |
+| `insufficient_budget` | 引用が収まりません。予算を増やします。 |
+
+空の質問、長すぎる入力、モデル不一致、破損はエラーです。`possible_record_gap` は記録の欠落を示唆する表現への注意です。否定や条件を含む前後の記載を確認してください。
+
+`context --json` の `rendered` が予算を適用した文字列です。既定は UTF-8 バイト数、`--token-counter chars` は Unicode スカラー数、`--tokenizer PATH` は受け手のローカル tokenizer.json によるトークン数です。指示文、質問、特殊トークン、回答枠、JSON 全体は別に見積もります。
+
+既定の `focused` は最大3件です。複数資料の調査は `--selection diverse`、予算を増やしても先頭の選択を維持する場合は `prefix`、弱い候補も含めて確認する場合は `all` を指定します。`--stop-on-verbatim` は本文に検索語全体が含まれた時点で止まるため、同じ語を含む別の資料で止まることがあります。
+
+## 更新と復旧
+
+- `info` で文書 ID と履歴を確認し、`add DIR` で追加します。単一ファイルの更新は `update FILE --doc-id ID` で既存の対象を指定します。ディレクトリの更新は相対パスが ID です。
+- `delete ID` と `--expires-at UNIX秒` は検索対象から外します。**過去の原本とバックアップには残ります。** 非公開の保存先を使い、取り込み前に入力を確認してください。ドットで始まる名前などの自動除外と `--exclude 名前` だけで全ての秘密情報を検出することはできません。
+- `backup NEW` で全原本とカタログをコピーし、復元先で `reindex --embedder none` と `verify` を実行します。ベクトルも必要な場合は利用するモデルを指定します。信頼できるカタログのハッシュは別に保管し、読み取り時に `--expected-catalog-blake3 HEX` で照合できます。
+- v2 は `memory-pager --store NEW migrate OLD --embedder none` で別の保存先へ移行します。Document Index 付きの既存 QZT には `memory-pager --store NEW import FILE --blake3 HEX --embedder none` を使います。検証値は信頼できる経路から取得します。
+
+[設計と上限](docs/DESIGN.md) · [実測と再現手順](docs/eval/product.md) · [English](README.md)

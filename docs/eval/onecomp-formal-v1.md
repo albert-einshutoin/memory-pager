@@ -1,6 +1,12 @@
 # memory-pager under OneComp formal-v1 conditions
 
-This is DESIGN §7, measured. The `memory-pager-eval onecomp` binary
+**Historical v2 measurements.** This experiment predates catalog v3,
+CJK lexical pairs, focused selection and QZT pre.8. Preserve these figures
+as a baseline. Use [current results and commands](product.md) to evaluate
+the current CLI. Descriptions of the implementation below refer to the
+measured version. Running these commands today uses a different indexer.
+
+This measured the original DESIGN §7. The `memory-pager-eval onecomp` binary
 (`src/bin/memory-pager-eval/`) runs the 8 LogHub 2k observations that
 [OneCompression `benchmark/compaction`](https://github.com/FujitsuResearch/OneCompression/tree/main/benchmark/compaction)
 (`formal-v1`) uses:
@@ -27,7 +33,7 @@ shown.
 
 | Metric | lexical (BM25) | ruri-v3-130m semantic | ruri-v3-130m hybrid (RRF) | OneComp published |
 |---|---|---|---|---|
-| Final request chars, p50 / p95 / max (budget 24,000) | 23,858 / 23,982 / 23,982 | 23,683 / 23,911 / 23,911 | 23,788 / 23,997 / 23,997 | 6,392 (one request for all 8) |
+| Rendered context chars, p50 / p95 / max (budget 24,000) | 23,858 / 23,982 / 23,982 | 23,683 / 23,911 / 23,911 | 23,788 / 23,997 / 23,997 | 6,392 (one request for all 8) |
 | All contexts ≤ budget | yes (8/8) | yes (8/8) | yes (8/8) | yes |
 | Exact needle recall | **8/8** | 7/8 | **8/8** | 8/8 |
 | Chars to the end of the hit snippet, p50 / max (hits only) | 428.5 / 1,930 | 10,942 / 21,628 | 2,071 / 6,717 | — |
@@ -49,9 +55,9 @@ The ruri model load took 1.75 s.
 *Chars to the end of the hit snippet* (in every table here) is the rendered
 chars, snippet headers included, from the start of the context to the end of
 the first snippet from the needle's own observation that contains the needle.
-It is the smallest budget that would still have carried that snippet in this
-ranking. It is not the needle's start offset, which lies somewhere inside
-that last snippet. Misses are left out, so semantic's exact figures cover its
+This is an observed prefix length. A smaller budget may change which
+snippets fit earlier in the ranking, and even a larger budget can change
+the selection. The needle starts somewhere inside the hit snippet. Misses are left out, so semantic's exact figures cover its
 7 hits. The JSON key is `chars_to_needle`. Measuring the start offset would
 mean repeating the long runs, so it was not done.
 
@@ -84,7 +90,7 @@ no OneComp column (the report says so).
 
 | Metric (exact needles, lexical) | value |
 |---|---|
-| Final request chars p50 / max (budget 32,000) | 3,436 / 3,436, all ≤ budget |
+| Rendered context chars p50 / max (budget 32,000) | 3,436 / 3,436, all ≤ budget |
 | Exact needle recall | 8/8; chars to the end of the hit snippet p50 1,875 / max 3,436 |
 | Reconstruction / catalog | 8/8 exact + SHA-256 / 8/8 |
 | Ingest cold / warm p50 | 642 ms / 636 ms (40,097 passages; `.qzt` 10.4 MB, index 45 MB) |
@@ -98,7 +104,7 @@ The ruri-v3-130m path on the same corpus (one store serves both rankers):
 
 | Metric (exact needles, ruri-v3-130m) | semantic | hybrid (RRF) |
 |---|---|---|
-| Final request chars p50 / max (budget 32,000) | 19,080.5 / 22,069, all ≤ budget | 19,080.5 / 22,069, all ≤ budget |
+| Rendered context chars p50 / max (budget 32,000) | 19,080.5 / 22,069, all ≤ budget | 19,080.5 / 22,069, all ≤ budget |
 | Exact needle recall | 8/8; chars to the end of the hit snippet p50 1,943.5 / max 6,484 | 8/8; chars to the end of the hit snippet p50 2,356 / max 3,436 |
 | Reconstruction / catalog | 8/8 exact + SHA-256 / 8/8 | same |
 | Ingest, cold only | 7,914 s (~2 h 12 min; 40,097 passages; `.qzt` 10.4 MB, index 488 MB) | same store |
@@ -166,10 +172,8 @@ The needle arrives byte-exact inside the request itself:
 
 **Win: the needle sits early in the request.** For lexical the snippet that
 carries it ends within the first 1,930 chars in every case, and within
-428.5 chars at the median. For hybrid the maximum is 6,717 chars. So a
-budget well under OneComp's 6,392-char request would still have carried every
-lexical needle. This is an observation about these 8 queries, not a tuned
-setting.
+428.5 chars at the median. For hybrid the maximum is 6,717 chars. These positions describe the measured 24,000-char runs.
+Only an actual rerun at a different budget establishes recall there.
 
 **Win: integrity and catalog.**
 
@@ -297,11 +301,15 @@ Add `--wait-while-exists FILE` to pause at the start of each timed phase
 (each ingest, model load, restore pass and query set) while another timing
 job runs. Only a missing file counts as absent; any other error checking it
 stops the run. Each run writes `result.json` (ids, lengths, hashes and
-figures; no corpus text, no paths) and `report.md`. It removes its stores.
+figures including relative document ids and the corpus label, without body text) and `report.md`. It removes its stores.
 `cargo test` runs the same pipeline on small generated and fixture corpora
 with the model-free `hash-ngram-v1` embedder.
 
-## Proposals for qzt (not applied; qzt is unchanged)
+## Historical proposals for qzt
+
+The following proposals were written for the older pin. The current build
+uses the shared `qzt-onecomp-conditions` package and verified range batching.
+The additional document checksum and slice checks remain in force.
 
 1. **A reusable home for the OneComp-comparable inputs.** The corpus loader,
    CPython-compatible MT19937 and needle sampler are example code in qzt.

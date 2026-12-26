@@ -1,9 +1,5 @@
-//! A Memory Pager store: one `.qzt` evidence container plus a derived index.
-//!
-//! The `.qzt` file holds the original bytes and is never rewritten by
-//! retrieval work. `index.json` is derived data (passages, terms, refs) and can
-//! be rebuilt from the container at any time ([`Store::reindex`]).
-
+//! Immutable evidence layers, a durable catalog and disposable indexes.
+mod disk;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,21 +14,22 @@ use crate::segment;
 
 /// Evidence container file name inside a store directory.
 pub const QZT_FILE: &str = "evidence.qzt";
-/// Index file name inside a store directory.
-pub const INDEX_FILE: &str = "index.json";
+/// Catalog file name inside a store directory.
+pub const INDEX_FILE: &str = "catalog.json";
 /// Index format tag.
 pub const INDEX_FORMAT: &str = "memory-pager-index";
-/// Index format version. v2 added the optional `embedding` section; older
+/// v3 separates the catalog from disposable payloads. Older
 /// indexes are not read, only rebuilt by [`Store::reindex`].
-pub const INDEX_FORMAT_VERSION: u32 = 2;
+pub const INDEX_FORMAT_VERSION: u32 = 3;
 /// Reciprocal rank fusion constant for [`Ranker::Hybrid`] (Cormack et al.).
 pub const RRF_K: f64 = 60.0;
 
-/// Derived index over one evidence container.
+/// Active passages. Use `Store::document_ref` to resolve document offsets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Index {
     pub format: String,
     pub format_version: u32,
+    /// Initial snapshot only. Each passage carries its own container id.
     pub evidence: EvidenceFile,
     pub indexer: IndexerInfo,
     pub documents: Vec<DocumentRecord>,
@@ -56,7 +53,7 @@ pub enum Ranker<'a> {
     Lexical,
     /// Cosine similarity between the query vector and passage vectors.
     Semantic(&'a dyn Embedder),
-    /// Reciprocal rank fusion of the lexical and semantic rankings.
+    /// Reciprocal rank fusion, with separate CJK and log lookup ordering.
     Hybrid(&'a dyn Embedder),
 }
 
@@ -85,7 +82,7 @@ pub struct IndexerInfo {
 }
 
 impl IndexerInfo {
-    /// The lexical BM25 indexer shipped with the skeleton.
+    /// Identity of the lexical BM25 indexer.
     pub fn lexical() -> Self {
         Self {
             kind: "lexical".to_owned(),
@@ -134,118 +131,74 @@ pub struct PassageRecord {
 }
 
 /// A ranked passage.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Hit {
     pub evidence: EvidenceRef,
     pub score: f64,
+    pub lexical_score: Option<f64>,
+    pub semantic_score: Option<f64>,
+    pub literal: bool,
+    /// The source explicitly mentions a possible gap, not a positive answer.
+    pub possible_record_gap: bool,
+    pub recorded_at: u64,
+    pub expires_at: Option<u64>,
+}
+
+impl Hit {
+    pub(crate) fn inspect(&mut self, query: &str, text: &str) {
+        self.literal = text.contains(query);
+        self.possible_record_gap = [
+            "記録がない",
+            "記録にはない",
+            "記録していない",
+            "残っていない",
+            "未記録",
+            "記録なし",
+            "not recorded",
+            "no record of",
+            "not documented",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker));
+    }
+}
+
+/// Distinct lines can match all query terms in order, with different
+/// intervening fields. Report the ambiguity even when only one line fits.
+pub(crate) fn ambiguous_lines(query: &str, rows: &[(Hit, String)]) -> bool {
+    if !query.is_ascii() || !query.contains(char::is_whitespace) {
+        return false;
+    }
+    let terms: Vec<_> = lexical::tokenize(query).collect();
+    if terms.len() < 2 {
+        return false;
+    }
+    let mut first = None;
+    for line in rows.iter().flat_map(|(_, body)| body.lines()) {
+        let mut words = lexical::tokenize(line);
+        if terms.iter().all(|term| words.any(|w| w == *term)) {
+            if first.is_some_and(|s| s != line) {
+                return true;
+            }
+            first = Some(line);
+        }
+    }
+    false
 }
 
 /// An opened store whose index is bound to its evidence file.
 pub struct Store {
     dir: PathBuf,
     index: Index,
-    reader: qzt::QztReader,
+    bm25: std::sync::OnceLock<Bm25<'static>>,
+    catalog: disk::Catalog,
+    catalog_bytes: Vec<u8>,
+    readers: HashMap<[u8; 16], usize>,
+    stores: Vec<qzt::QztReader>,
+    index_bytes: usize,
 }
 
 impl Store {
-    /// Ingests every regular file under `input` (recursively, path order) as
-    /// one UTF-8 document, packs them into `<store>/evidence.qzt`, writes
-    /// `<store>/index.json`, then reopens the store with identity checks.
-    ///
-    /// `store_dir` must not exist or must be empty: a written container is
-    /// immutable, so ingest never replaces an existing store. With an
-    /// `embedder`, every passage is also embedded and the vectors are stored
-    /// with the embedder's identity.
-    pub fn ingest(input: &Path, store_dir: &Path, embedder: Option<&dyn Embedder>) -> Result<Self> {
-        fs::create_dir_all(store_dir).map_err(io_at(store_dir))?;
-        let has_entries = fs::read_dir(store_dir)
-            .map_err(io_at(store_dir))?
-            .next()
-            .is_some();
-        if has_entries {
-            return Err(Error::StoreNotEmpty {
-                path: store_dir.to_owned(),
-            });
-        }
-        let store_canonical = fs::canonicalize(store_dir).map_err(io_at(store_dir))?;
-        let sources = collect_documents(input, &store_canonical)?;
-        let mut packed = Vec::new();
-        let mut spans = Vec::with_capacity(sources.len());
-        let mut documents = Vec::with_capacity(sources.len());
-        for (doc_id, text) in &sources {
-            let offset = packed.len() as u64;
-            packed.extend_from_slice(text.as_bytes());
-            spans.push(qzt::DocumentSpan::new(
-                doc_id.clone(),
-                offset,
-                text.len() as u64,
-            ));
-            documents.push(DocumentRecord {
-                doc_id: doc_id.clone(),
-                offset,
-                length: text.len() as u64,
-                blake3: evidence::blake3(text.as_bytes()),
-            });
-        }
-        let container = qzt::WriterBuilder::new()
-            .document_spans(spans)
-            .pack(&packed)?;
-        let container_id = qzt::QztReader::open(&container)?.info().container_id;
-        let evidence_file = EvidenceFile {
-            file: QZT_FILE.to_owned(),
-            container_id,
-            file_blake3: evidence::blake3(&container),
-            qzt_version: qzt::version().to_owned(),
-        };
-        let texts: Vec<&str> = sources.iter().map(|(_, text)| text.as_str()).collect();
-        let index = build_index(evidence_file, documents, &texts, embedder)?;
-
-        write_atomic(&store_dir.join(QZT_FILE), &container)?;
-        write_atomic(
-            &store_dir.join(INDEX_FILE),
-            &serde_json::to_vec_pretty(&index)?,
-        )?;
-        Self::open(store_dir)
-    }
-
-    /// Opens a store, refusing it unless the index format is supported, the
-    /// indexer matches this build exactly, the `.qzt` file hash matches the
-    /// index, and the container id agrees.
-    pub fn open(store_dir: &Path) -> Result<Self> {
-        let index_path = store_dir.join(INDEX_FILE);
-        let index: Index =
-            serde_json::from_slice(&fs::read(&index_path).map_err(io_at(&index_path))?)?;
-        if index.format != INDEX_FORMAT || index.format_version != INDEX_FORMAT_VERSION {
-            return Err(Error::UnsupportedIndex(format!(
-                "{} v{}",
-                index.format, index.format_version
-            )));
-        }
-        let expected = IndexerInfo::lexical();
-        if index.indexer != expected {
-            return Err(Error::IndexerMismatch {
-                expected: expected.describe(),
-                actual: index.indexer.describe(),
-            });
-        }
-        if let Some(embedding) = &index.embedding {
-            let dims = embedding.embedder.dims;
-            if embedding.vectors.len() != index.passages.len()
-                || embedding.vectors.iter().any(|vector| vector.len() != dims)
-            {
-                return Err(Error::UnsupportedIndex(
-                    "embedding vectors do not match the passages".to_owned(),
-                ));
-            }
-        }
-        let reader = open_evidence(store_dir, &index.evidence, &index.documents)?;
-        Ok(Self {
-            dir: store_dir.to_owned(),
-            index,
-            reader,
-        })
-    }
-
     /// Store directory.
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -256,45 +209,26 @@ impl Store {
         &self.index
     }
 
-    /// Rebuilds `index.json` from the documents in `evidence.qzt`, each read
-    /// back through `read_document_verified`, re-segmenting and re-embedding
-    /// them with `embedder` (or none). The `.qzt` file is not touched.
-    ///
-    /// Only the index's evidence identity and document list are read, and
-    /// both must match the container exactly (file hash, container id, and
-    /// the container's own Document Index), so this also upgrades an index
-    /// written by another indexer, embedder or index format version, but
-    /// never replaces `index.json` with one that drops or moves a document.
-    pub fn reindex(store_dir: &Path, embedder: Option<&dyn Embedder>) -> Result<Self> {
-        /// The fields every index format version shares.
-        #[derive(Deserialize)]
-        struct Anchor {
-            format: String,
-            evidence: EvidenceFile,
-            documents: Vec<DocumentRecord>,
-        }
-        let index_path = store_dir.join(INDEX_FILE);
-        let anchor: Anchor =
-            serde_json::from_slice(&fs::read(&index_path).map_err(io_at(&index_path))?)?;
-        if anchor.format != INDEX_FORMAT {
-            return Err(Error::UnsupportedIndex(anchor.format));
-        }
-        let reader = open_evidence(store_dir, &anchor.evidence, &anchor.documents)?;
-        let texts = anchor
+    /// Resolve an active document against its own container, including layers
+    /// added after the initial snapshot.
+    pub fn document_ref(&self, id: &str) -> Result<EvidenceRef> {
+        let i = self
+            .catalog
+            .owner(id, disk::now()?)
+            .ok_or_else(|| Error::UnknownDocument(id.into()))?;
+        let layer = &self.catalog.layers[i];
+        let d = layer
             .documents
             .iter()
-            .map(|doc| {
-                let bytes =
-                    reader.read_document_verified(&doc.doc_id, &checksum_from(doc.blake3))?;
-                String::from_utf8(bytes).map_err(|_| Error::SnippetNotUtf8 {
-                    doc_id: doc.doc_id.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let index = build_index(anchor.evidence, anchor.documents, &texts, embedder)?;
-        write_atomic(&index_path, &serde_json::to_vec_pretty(&index)?)?;
-        Self::open(store_dir)
+            .find(|d| d.doc_id == id)
+            .ok_or_else(|| Error::UnknownDocument(id.into()))?;
+        Ok(EvidenceRef {
+            container_id: layer.evidence.container_id,
+            doc_id: d.doc_id.clone(),
+            offset: d.offset,
+            length: d.length,
+            blake3: d.blake3,
+        })
     }
 
     /// Identity of the embedder that made the index vectors, if any.
@@ -312,25 +246,225 @@ impl Store {
     /// index has no vectors, and with [`Error::EmbedderMismatch`] unless the
     /// query embedder's identity equals the one recorded in the index.
     pub fn search(&self, query: &str, limit: usize, ranker: Ranker<'_>) -> Result<Vec<Hit>> {
-        let order = match ranker {
-            Ranker::Lexical => self.lexical(query),
-            Ranker::Semantic(embedder) => self.semantic(query, embedder)?,
-            Ranker::Hybrid(embedder) => {
-                reciprocal_rank_fusion(&[self.lexical(query), self.semantic(query, embedder)?])
-            }
-        };
-        Ok(order
-            .into_iter()
-            .take(limit)
-            .map(|(index, score)| Hit {
-                evidence: self.index.passages[index].evidence.clone(),
-                score,
-            })
-            .collect())
+        Ok(self.query(query, limit, ranker, false)?.hits)
     }
 
-    fn lexical(&self, query: &str) -> Vec<(usize, f64)> {
-        Bm25::new(self.index.passages.iter().map(|p| &p.terms)).rank(query)
+    pub(crate) fn ranked(
+        &self,
+        query: &str,
+        limit: usize,
+        ranker: Ranker<'_>,
+    ) -> Result<(Vec<Hit>, bool)> {
+        if query.trim().is_empty() || query.len() > 16384 || !(1..=4096).contains(&limit) {
+            return Err(Error::Invalid(
+                "expected nonblank query up to 16384 bytes and 1..4096 candidates".into(),
+            ));
+        }
+        let at = disk::now()?;
+        let layer = |i: usize| {
+            &self.catalog.layers[self.readers[&self.index.passages[i].evidence.container_id]]
+        };
+        let live = |&(i, _): &(usize, f64)| layer(i).expires_at.is_none_or(|end| end > at);
+        let mut lexical = if matches!(ranker, Ranker::Semantic(_)) {
+            vec![]
+        } else {
+            self.bm25
+                .get_or_init(|| Bm25::owned(self.index.passages.iter().map(|p| &p.terms)))
+                .rank(query)
+        };
+        let mut semantic = match ranker {
+            Ranker::Lexical => vec![],
+            Ranker::Hybrid(e) | Ranker::Semantic(e) => self.semantic(query, e)?,
+        };
+        lexical.retain(live);
+        semantic.retain(live);
+        let lex: HashMap<_, _> = lexical.iter().copied().collect();
+        let sem: HashMap<_, _> = semantic.iter().copied().collect();
+        // A single common CJK pair used to put even a poor semantic
+        // match above every paraphrase with no shared terms. For natural
+        // CJK queries prefer model rank. Keep lexical rank as a tie break.
+        let natural = matches!(ranker,Ranker::Hybrid(e) if embed::registry::find(&e.info().name).is_some())
+            && query.chars().any(lexical::cjk);
+        let mut order = match ranker {
+            Ranker::Lexical => lexical,
+            Ranker::Semantic(_) => semantic,
+            Ranker::Hybrid(_) => reciprocal_rank_fusion(&[lexical, semantic]),
+        };
+        if natural {
+            // A lexical tie-break can move a near-tie by at most 0.005.
+            let peak = lex.values().copied().fold(0.0, f64::max).max(1.0);
+            let blended =
+                |i: &usize| sem[i] + 0.005 * lex.get(i).copied().unwrap_or_default() / peak;
+            order.sort_by(|a, b| blended(&b.0).total_cmp(&blended(&a.0)));
+        }
+        // Don't let a poor semantic rank push the best exact candidates out
+        // of the verification window. Preserve fusion scores as diagnostics.
+        if !natural
+            && matches!(ranker, Ranker::Hybrid(_))
+            && (lexical::identifier(query)
+                || query.bytes().any(|c| c.is_ascii_digit()) && query.contains(char::is_whitespace))
+        {
+            order.sort_by(|a, b| {
+                lex.get(&b.0)
+                    .partial_cmp(&lex.get(&a.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        let capped = order.len() > limit;
+        let hits = order
+            .into_iter()
+            .take(limit)
+            .map(|(i, score)| Hit {
+                evidence: self.index.passages[i].evidence.clone(),
+                score,
+                lexical_score: lex.get(&i).copied(),
+                semantic_score: sem.get(&i).copied(),
+                literal: false,
+                possible_record_gap: false,
+                recorded_at: layer(i).recorded_at,
+                expires_at: layer(i).expires_at,
+            })
+            .collect();
+        Ok((hits, capped))
+    }
+
+    /// Default CLI lookup. Keep lexical evidence or a strong ruri match.
+    /// This is a retrieval heuristic, never a claim that a question is answered.
+    pub fn lookup(&self, query: &str, limit: usize, ranker: Ranker<'_>) -> Result<Vec<Hit>> {
+        Ok(self.query(query, limit, ranker, true)?.hits)
+    }
+
+    /// Diagnostic query. A candidate cap prevents concluding absence.
+    pub fn query(
+        &self,
+        query: &str,
+        limit: usize,
+        ranker: Ranker<'_>,
+        focused: bool,
+    ) -> Result<QueryResult> {
+        if limit == 0 {
+            return Err(Error::Invalid("limit must be positive".into()));
+        }
+        let candidates = self.retrieve(query, limit.max(64), ranker, focused)?;
+        let status = if ambiguous_lines(query, &candidates.rows) {
+            crate::Status::Ambiguous
+        } else if !candidates.rows.is_empty() {
+            crate::Status::Evidence
+        } else if candidates.capped {
+            crate::Status::CandidateLimit
+        } else {
+            crate::Status::Unknown
+        };
+        Ok(QueryResult {
+            status,
+            candidates_capped: candidates.capped,
+            verifications: candidates.verifications,
+            more_hits: candidates.rows.len() > limit,
+            catalog_blake3: self.catalog_digest(),
+            hits: candidates
+                .rows
+                .into_iter()
+                .take(limit)
+                .map(|(h, _)| h)
+                .collect(),
+        })
+    }
+
+    pub(crate) fn retrieve(
+        &self,
+        query: &str,
+        limit: usize,
+        ranker: Ranker<'_>,
+        focused: bool,
+    ) -> Result<Candidates> {
+        let (hits, capped) = self.ranked(query, limit, ranker)?;
+        let verified = self
+            .verifier()
+            .verify_many(&hits.iter().map(|h| &h.evidence).collect::<Vec<_>>())?;
+        let verifications = hits.len();
+        let mut rows = Vec::new();
+        let identifier = lexical::identifier(query) && !matches!(ranker, Ranker::Semantic(_));
+        let ruri = self
+            .embedder_info()
+            .is_some_and(|e| embed::registry::find(&e.name).is_some());
+        let strongest = hits
+            .iter()
+            .filter_map(|h| h.semantic_score)
+            .fold(-1.0, f64::max);
+        let terms: HashSet<_> = lexical::tokenize(query)
+            .filter(|t| {
+                !matches!(
+                    t.as_str(),
+                    "a" | "the"
+                        | "of"
+                        | "to"
+                        | "is"
+                        | "and"
+                        | "in"
+                        | "for"
+                        | "は"
+                        | "が"
+                        | "の"
+                        | "です"
+                        | "すか"
+                        | "した"
+                        | "する"
+                        | "った"
+                )
+            })
+            .collect();
+        let min_shared = if terms.len() >= 5 { 2 } else { 1 };
+        for (mut hit, bytes) in hits.into_iter().zip(verified) {
+            let text = String::from_utf8(bytes).map_err(|_| Error::SnippetNotUtf8 {
+                doc_id: hit.evidence.doc_id.clone(),
+            })?;
+            hit.inspect(query, &text);
+            if !hit.literal && identifier {
+                continue;
+            }
+            if focused && !hit.literal {
+                let semantic = ruri
+                    && hit
+                        .semantic_score
+                        .is_some_and(|s| s >= 0.82 && strongest - s <= 0.025);
+                let overlap = hit.lexical_score.is_some()
+                    && lexical::tokenize(&text)
+                        .filter(|t| terms.contains(t))
+                        .collect::<HashSet<_>>()
+                        .len()
+                        >= min_shared;
+                if !(semantic || overlap) {
+                    continue;
+                }
+            }
+            rows.push((hit, text));
+        }
+        if !matches!(ranker, Ranker::Semantic(_)) {
+            rows.sort_by_key(|(h, _)| !h.literal);
+        }
+        Ok(Candidates {
+            rows,
+            capped,
+            verifications,
+        })
+    }
+
+    /// Deep-check all layers, including superseded and deleted documents.
+    pub fn verify_all(&self) -> Result<()> {
+        for reader in &self.stores {
+            reader.verify(qzt::VerifyLevel::Deep)?;
+        }
+        for layer in &self.catalog.layers {
+            for d in &layer.documents {
+                self.stores[self.readers[&layer.evidence.container_id]]
+                    .read_document_verified(&d.doc_id, &checksum_from(d.blake3))?;
+            }
+        }
+        let mut verifier = self.verifier();
+        for chunk in self.index.passages.chunks(256) {
+            verifier.verify_many(&chunk.iter().map(|p| &p.evidence).collect::<Vec<_>>())?;
+        }
+        Ok(())
     }
 
     fn semantic(&self, query: &str, embedder: &dyn Embedder) -> Result<Vec<(usize, f64)>> {
@@ -366,10 +500,26 @@ impl Store {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct QueryResult {
+    pub status: crate::Status,
+    pub candidates_capped: bool,
+    pub more_hits: bool,
+    pub verifications: usize,
+    pub catalog_blake3: String,
+    pub hits: Vec<Hit>,
+}
+
+pub(crate) struct Candidates {
+    pub rows: Vec<(Hit, String)>,
+    pub capped: bool,
+    pub verifications: usize,
+}
+
 /// Verifies evidence refs against the container.
 pub struct Verifier<'a> {
     store: &'a Store,
-    documents: HashMap<String, Vec<u8>>,
+    documents: HashMap<([u8; 16], String), Vec<u8>>,
 }
 
 impl Verifier<'_> {
@@ -379,47 +529,75 @@ impl Verifier<'_> {
     /// `read_document_verified` matches the document checksum; and the
     /// range bytes equal the same slice of the verified document.
     pub fn verify(&mut self, evidence: &EvidenceRef) -> Result<Vec<u8>> {
+        Ok(self.verify_many(&[evidence])?.remove(0))
+    }
+
+    /// Group by container for QZT batch restore, preserving caller order.
+    pub fn verify_many(&mut self, refs: &[&EvidenceRef]) -> Result<Vec<Vec<u8>>> {
+        disk::bound(refs.len(), 4096)?;
         let store = self.store;
-        if evidence.container_id != store.index.evidence.container_id {
-            return Err(Error::ContainerMismatch {
-                expected: to_hex(&evidence.container_id),
-                actual: to_hex(&store.index.evidence.container_id),
-            });
-        }
-        let doc = store
-            .index
-            .documents
-            .iter()
-            .find(|doc| doc.doc_id == evidence.doc_id)
-            .ok_or_else(|| Error::UnknownDocument(evidence.doc_id.clone()))?;
-        if !doc.contains(evidence) {
-            return Err(Error::RangeOutsideDocument {
-                doc_id: doc.doc_id.clone(),
-            });
-        }
-        let bytes = store.reader.read_range_verified(
-            evidence.offset,
-            evidence.length,
-            &evidence.checksum(),
-        )?;
-        if !self.documents.contains_key(&doc.doc_id) {
-            let verified = store
-                .reader
-                .read_document_verified(&doc.doc_id, &checksum_from(doc.blake3))?;
-            self.documents.insert(doc.doc_id.clone(), verified);
-        }
-        let doc_bytes = &self.documents[&doc.doc_id];
-        let start = usize::try_from(evidence.offset - doc.offset).map_err(|_| {
-            Error::RangeOutsideDocument {
-                doc_id: doc.doc_id.clone(),
+        let mut groups = BTreeMap::<usize, Vec<_>>::new();
+        let mut total = 0;
+        for (pos, &evidence) in refs.iter().enumerate() {
+            let i = *store.readers.get(&evidence.container_id).ok_or_else(|| {
+                Error::ContainerMismatch {
+                    expected: to_hex(&evidence.container_id),
+                    actual: to_hex(&store.index.evidence.container_id),
+                }
+            })?;
+            let doc = store.catalog.layers[i]
+                .documents
+                .iter()
+                .find(|doc| doc.doc_id == evidence.doc_id)
+                .ok_or_else(|| Error::UnknownDocument(evidence.doc_id.clone()))?;
+            if !doc.contains(evidence) {
+                return Err(Error::RangeOutsideDocument {
+                    doc_id: doc.doc_id.clone(),
+                });
             }
-        })?;
-        if doc_bytes.get(start..start + bytes.len()) != Some(bytes.as_slice()) {
-            return Err(Error::DocumentRangeMismatch {
-                doc_id: doc.doc_id.clone(),
-            });
+            total += evidence.length;
+            if total > disk::MAX_RAW as u64 {
+                return Err(Error::Invalid("batch too large".into()));
+            }
+            groups.entry(i).or_default().push((
+                pos,
+                doc,
+                qzt::VerifiedRange::new(evidence.offset, evidence.length, evidence.checksum()),
+            ));
         }
-        Ok(bytes)
+        let mut result = vec![vec![]; refs.len()];
+        for (i, entries) in groups {
+            let reader = &store.stores[i];
+            let ranges = entries
+                .iter()
+                .map(|(_, _, r)| r.clone())
+                .collect::<Vec<_>>();
+            for ((pos, doc, _), bytes) in entries
+                .into_iter()
+                .zip(reader.read_ranges_verified(&ranges)?)
+            {
+                let evidence = refs[pos];
+                let key = (evidence.container_id, doc.doc_id.clone());
+                if !self.documents.contains_key(&key) {
+                    let verified =
+                        reader.read_document_verified(&doc.doc_id, &checksum_from(doc.blake3))?;
+                    self.documents.insert(key.clone(), verified);
+                }
+                let doc_bytes = &self.documents[&key];
+                let start = usize::try_from(evidence.offset - doc.offset).map_err(|_| {
+                    Error::RangeOutsideDocument {
+                        doc_id: doc.doc_id.clone(),
+                    }
+                })?;
+                if doc_bytes.get(start..start + bytes.len()) != Some(bytes.as_slice()) {
+                    return Err(Error::DocumentRangeMismatch {
+                        doc_id: doc.doc_id.clone(),
+                    });
+                }
+                result[pos] = bytes;
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -434,9 +612,14 @@ fn build_index(
     let container_id = evidence_file.container_id;
     let mut passages = Vec::new();
     let mut passage_texts = Vec::new();
+    let mut term_count = 0;
     for (doc, text) in documents.iter().zip(texts) {
-        for range in segment::passages(text) {
+        for range in segment::bounded_passages(text, 150_000 - passages.len()) {
+            disk::bound(passages.len() + 1, 150_000)?;
             let passage = &text[range.clone()];
+            let terms = lexical::term_counts(passage);
+            term_count += terms.len();
+            disk::bound(term_count, 4_000_000)?;
             passages.push(PassageRecord {
                 evidence: EvidenceRef {
                     container_id,
@@ -445,10 +628,20 @@ fn build_index(
                     length: passage.len() as u64,
                     blake3: evidence::blake3(passage.as_bytes()),
                 },
-                terms: lexical::term_counts(passage),
+                terms,
             });
             passage_texts.push(passage);
         }
+    }
+
+    if let Some(e) = embedder {
+        disk::bound(
+            passages
+                .len()
+                .saturating_mul(e.info().dims)
+                .saturating_mul(4),
+            256 << 20,
+        )?;
     }
     let embedding = embedder
         .map(|embedder| {
@@ -473,14 +666,28 @@ fn build_index(
 /// declared identity.
 fn embed_checked(embedder: &dyn Embedder, texts: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
     let vectors = embedder.embed(texts, kind)?;
-    let dims = embedder.info().dims;
-    if vectors.len() != texts.len() || vectors.iter().any(|vector| vector.len() != dims) {
+    validate_vectors(&vectors, embedder.info(), texts.len())?;
+    Ok(vectors)
+}
+
+fn validate_vectors(vectors: &[Vec<f32>], info: &EmbedderInfo, rows: usize) -> Result<()> {
+    let dims = info.dims;
+    if dims == 0
+        || vectors.len() != rows
+        || vectors.iter().any(|vector| {
+            vector.len() != dims || vector.iter().any(|v| !v.is_finite()) || {
+                let norm = embed::cosine(vector, vector);
+                (norm - 1.0).abs() > 0.002
+                    && !(info.name == crate::HashEmbedder::NAME && norm == 0.0)
+            }
+        })
+    {
         return Err(Error::Embedding(format!(
             "{} returned vectors of the wrong count or length",
-            embedder.info().name
+            info.name
         )));
     }
-    Ok(vectors)
+    Ok(())
 }
 
 /// Sorts best first, ties broken by passage index.
@@ -500,39 +707,6 @@ fn reciprocal_rank_fusion(rankings: &[Vec<(usize, f64)>]) -> Vec<(usize, f64)> {
     let mut fused: Vec<(usize, f64)> = fused.into_iter().collect();
     sort_ranked(&mut fused);
     fused
-}
-
-/// Reads the `.qzt` file named by `evidence`, checks its BLAKE3 and
-/// container id against the index, and checks `documents` against the
-/// container's Document Index.
-fn open_evidence(
-    store_dir: &Path,
-    expected: &EvidenceFile,
-    documents: &[DocumentRecord],
-) -> Result<qzt::QztReader> {
-    let qzt_path = store_dir.join(&expected.file);
-    let bytes = fs::read(&qzt_path).map_err(io_at(&qzt_path))?;
-    let actual = evidence::blake3(&bytes);
-    if actual != expected.file_blake3 {
-        return Err(Error::StoreIdentityMismatch {
-            expected: to_hex(&expected.file_blake3),
-            actual: to_hex(&actual),
-        });
-    }
-    let details = qzt::open_skeleton_details(&bytes)?;
-    let reader = qzt::QztReader::open(bytes)?;
-    let info = reader.info();
-    if info.container_id != expected.container_id {
-        return Err(Error::ContainerMismatch {
-            expected: to_hex(&expected.container_id),
-            actual: to_hex(&info.container_id),
-        });
-    }
-    let container = details
-        .document_index
-        .ok_or_else(|| Error::DocumentListMismatch("the container has no Document Index".into()))?;
-    check_documents(documents, &container.documents, info.original_size)?;
-    Ok(reader)
 }
 
 /// Requires `documents` to equal the container's Document Index entry for
@@ -593,18 +767,29 @@ fn check_documents(
 /// Reads every regular file under `root` as `(doc_id, text)`, sorted by id.
 /// A single file is ingested as one document named by its file name.
 /// The store directory itself is skipped; symlinks are not followed.
-fn collect_documents(root: &Path, store_dir: &Path) -> Result<Vec<(String, String)>> {
+fn collect_documents(
+    root: &Path,
+    store_dir: &Path,
+    exclude: &[String],
+) -> Result<Vec<(String, String)>> {
     let mut paths = Vec::new();
+    if fs::symlink_metadata(root)
+        .map_err(io_at(root))?
+        .is_symlink()
+    {
+        return Err(Error::Invalid("symlink input".into()));
+    }
     if root.is_file() {
         paths.push(root.to_owned());
     } else {
-        walk(root, store_dir, &mut paths)?;
+        walk(root, store_dir, &mut paths, exclude, 0)?;
     }
     let base = if root.is_file() {
         root.parent().unwrap_or(root)
     } else {
         root
     };
+    let mut left = disk::MAX_RAW;
     let mut out = paths
         .into_iter()
         .map(|path| {
@@ -615,7 +800,16 @@ fn collect_documents(root: &Path, store_dir: &Path) -> Result<Vec<(String, Strin
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| Error::NotUtf8 { path: path.clone() })?
                 .join("/");
-            let bytes = fs::read(&path).map_err(io_at(&path))?;
+            if sensitive(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default(),
+            ) || exclude.contains(&doc_id)
+            {
+                return Err(Error::Invalid("sensitive filename".into()));
+            }
+            let bytes = disk::read_file(&path, left)?;
+            left -= bytes.len();
             let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8 { path })?;
             Ok((doc_id, text))
         })
@@ -624,26 +818,47 @@ fn collect_documents(root: &Path, store_dir: &Path) -> Result<Vec<(String, Strin
     Ok(out)
 }
 
-fn walk(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn sensitive(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with('.')
+        || matches!(
+            name.as_str(),
+            "id_rsa" | "id_ed25519" | "credentials" | "credentials.json" | "secrets.json"
+        )
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+}
+fn walk(
+    dir: &Path,
+    skip: &Path,
+    out: &mut Vec<PathBuf>,
+    exclude: &[String],
+    depth: usize,
+) -> Result<()> {
+    disk::bound(depth, 64)?;
     if fs::canonicalize(dir).map_err(io_at(dir))? == skip {
         return Ok(());
     }
     for entry in fs::read_dir(dir).map_err(io_at(dir))? {
         let path = entry.map_err(io_at(dir))?.path();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::NotUtf8 { path: path.clone() })?;
+        if sensitive(name) || exclude.iter().any(|s| s == name) {
+            eprintln!("excluded {}", path.display());
+            continue;
+        }
         let kind = fs::symlink_metadata(&path)
             .map_err(io_at(&path))?
             .file_type();
         if kind.is_dir() {
-            walk(&path, skip, out)?;
+            walk(&path, skip, out, exclude, depth + 1)?;
         } else if kind.is_file() {
             out.push(path);
+            disk::bound(out.len(), 4096)?;
         }
     }
     Ok(())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(io_at(&tmp))?;
-    fs::rename(&tmp, path).map_err(io_at(path))
 }

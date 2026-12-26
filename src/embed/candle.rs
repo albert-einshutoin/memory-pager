@@ -151,14 +151,9 @@ impl Embedder for CandleEmbedder {
         let prefix = self.info.prefix(kind);
         let prefixed: Vec<String> = texts.iter().map(|text| format!("{prefix}{text}")).collect();
         let encoded = self.encode(&prefixed)?;
-        // A truncated passage would be indexed without its tail, so it could
-        // never be found by that tail. The segmenter keeps passages short
-        // enough; this catches any input that still is not.
-        if kind == TextKind::Document
-            && let Some(index) = encoded.iter().position(|(_, truncated)| *truncated)
-        {
+        if let Some(index) = encoded.iter().position(|(_, truncated)| *truncated) {
             return Err(Error::Embedding(format!(
-                "{}: a passage of {} bytes exceeds the {}-token input limit and would be truncated",
+                "{}: {kind:?} of {} bytes exceeds the {}-token input limit and would be truncated",
                 self.info.name,
                 texts[index].len(),
                 self.info.max_tokens

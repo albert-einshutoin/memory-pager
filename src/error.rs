@@ -5,6 +5,7 @@ use std::path::PathBuf;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    Invalid(String),
     /// A QZT read, write or verification failed.
     Qzt(qzt::QztError),
     /// Filesystem access failed.
@@ -15,17 +16,29 @@ pub enum Error {
     /// The index file could not be parsed or written.
     Index(serde_json::Error),
     /// An ingested file is not valid UTF-8 (QZT stores UTF-8 text).
-    NotUtf8 { path: PathBuf },
+    NotUtf8 {
+        path: PathBuf,
+    },
     /// The index was built for a different `.qzt` file than the one on disk.
-    StoreIdentityMismatch { expected: String, actual: String },
+    StoreIdentityMismatch {
+        expected: String,
+        actual: String,
+    },
     /// An evidence ref names a different QZT container.
-    ContainerMismatch { expected: String, actual: String },
+    ContainerMismatch {
+        expected: String,
+        actual: String,
+    },
     /// An evidence ref names a document the index does not know.
     UnknownDocument(String),
     /// An evidence ref range lies outside its document.
-    RangeOutsideDocument { doc_id: String },
+    RangeOutsideDocument {
+        doc_id: String,
+    },
     /// Restored ref bytes disagree with the verified document bytes.
-    DocumentRangeMismatch { doc_id: String },
+    DocumentRangeMismatch {
+        doc_id: String,
+    },
     /// The index file declares an unsupported format or version.
     UnsupportedIndex(String),
     /// The index's document list is not exactly the container's Document
@@ -35,11 +48,18 @@ pub enum Error {
     /// A hex digest field is malformed.
     InvalidHex(String),
     /// Verified evidence was not valid UTF-8.
-    SnippetNotUtf8 { doc_id: String },
+    SnippetNotUtf8 {
+        doc_id: String,
+    },
     /// Ingest target already holds files; containers are never overwritten.
-    StoreNotEmpty { path: PathBuf },
+    StoreNotEmpty {
+        path: PathBuf,
+    },
     /// The index was built by a different indexer than this build runs.
-    IndexerMismatch { expected: String, actual: String },
+    IndexerMismatch {
+        expected: String,
+        actual: String,
+    },
     /// Packing and re-count trimming left no snippet, and the token counter
     /// charges more than the budget for that empty context. Not returned when
     /// a non-empty context fits, even if the empty render would not.
@@ -49,9 +69,14 @@ pub enum Error {
         empty_cost: usize,
     },
     /// No embedder is registered under this name.
-    UnknownEmbedder { name: String, known: String },
+    UnknownEmbedder {
+        name: String,
+        known: String,
+    },
     /// A model embedder was selected but no models directory was given.
-    ModelsDirRequired { name: String },
+    ModelsDirRequired {
+        name: String,
+    },
     /// A model file could not be read.
     ModelFileMissing {
         path: PathBuf,
@@ -67,7 +92,10 @@ pub enum Error {
     /// Loading or running an embedding model failed.
     Embedding(String),
     /// The query embedder differs from the one that built the index vectors.
-    EmbedderMismatch { index: String, query: String },
+    EmbedderMismatch {
+        index: String,
+        query: String,
+    },
     /// Semantic ranking was requested but the index holds no vectors.
     NoEmbeddings,
 }
@@ -75,6 +103,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Invalid(message) => f.write_str(message),
             Self::Qzt(error) => write!(f, "qzt: {error}"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Index(error) => write!(f, "index: {error}"),

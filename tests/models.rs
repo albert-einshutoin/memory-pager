@@ -81,6 +81,43 @@ fn default_model_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let embedder = load("ruri-v3-130m");
     let store = Store::ingest(&corpus, &dir.path().join("store"), Some(&embedder)).unwrap();
+    let ranker = Ranker::Hybrid(&embedder);
+    assert!(
+        store
+            .lookup("契約更新の違約金はいくらですか", 5, ranker)
+            .unwrap()
+            .is_empty()
+    );
+    for (query, expected) in [
+        ("ディスクの空きがない", "ディスク"),
+        ("キャッシュの複製遅延は何秒だった？", "41"),
+    ] {
+        let hits = store.lookup(query, 5, ranker).unwrap();
+        let body = String::from_utf8(store.verify(&hits[0].evidence).unwrap()).unwrap();
+        assert!(body.contains(expected), "{body}");
+    }
+    let path = models_dir().join("ruri-v3-130m/tokenizer.json");
+    let counter = memory_pager::budget::ModelCounter::load(&path).unwrap();
+    let result = memory_pager::assemble_selected(
+        &store,
+        "ディスクの空きがない",
+        ranker,
+        ContextOptions {
+            budget_tokens: 100,
+            max_candidates: 64,
+        },
+        &counter,
+        memory_pager::Selection::Focused,
+    )
+    .unwrap();
+    let mut tokenizer = tokenizers::Tokenizer::from_file(path).unwrap();
+    tokenizer.with_padding(None).with_truncation(None).unwrap();
+    let count = tokenizer
+        .encode(result.context.render(), false)
+        .unwrap()
+        .len();
+    assert!(count > 0 && count <= 100);
+    assert_eq!(result.context.used_tokens(), count);
     let hits = store
         .search(
             "ストレージの空きがなくなった",
@@ -146,6 +183,6 @@ fn long_lines_keep_their_tail_searchable() {
     assert!(
         embedder
             .embed(&[too_long.as_str()], TextKind::Query)
-            .is_ok()
+            .is_err()
     );
 }

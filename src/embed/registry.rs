@@ -26,7 +26,7 @@ pub struct ModelSpec {
     /// Input token cap. Passages are at most 480 bytes (a hard cap of the
     /// segmenter), which stays under 512 tokens with the document prefix;
     /// a passage that would still be truncated is refused at index time.
-    /// Long queries are truncated to bound memory.
+    /// Long queries are refused too.
     pub max_tokens: usize,
 }
 

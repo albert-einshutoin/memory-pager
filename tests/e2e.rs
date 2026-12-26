@@ -6,8 +6,9 @@ use std::process::Command;
 
 use memory_pager::store::{INDEX_FILE, QZT_FILE};
 use memory_pager::{
-    Chars, Context, ContextOptions, Embedder, Error, EvidenceRef, HashEmbedder, Ranker, Store,
-    TokenCounter, Utf8Bytes, assemble,
+    Assembly, AssemblyPolicy, Chars, Context, ContextOptions, Embedder, Error, EvidenceRef,
+    HashEmbedder, Ranker, StopReason, Store, TokenCounter, Utf8Bytes, assemble,
+    assemble_with_policy,
 };
 use tempfile::TempDir;
 
@@ -17,6 +18,9 @@ const QUERIES: &[&str] = &[
     "evidence archive checksum",
     "log archives rotated",
     "ディスク 容量",
+    "キャッシュの複製遅延は何秒だった？",
+    "job placement",
+    "Review notes",
     "no such term anywhere",
 ];
 
@@ -154,6 +158,100 @@ fn duplicate_content_is_included_once() {
     assert!(context.skipped_duplicate() >= 1);
 }
 
+const SINGLE: AssemblyPolicy = AssemblyPolicy {
+    stop_on_verbatim: true,
+};
+
+// Equal BM25 scores keep these one-token documents in filename order.
+// Every header contains "alpha", even when the body has different case.
+fn alpha_store(bodies: &[&str]) -> (TempDir, Store) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input");
+    fs::create_dir(&input).unwrap();
+    for (i, body) in bodies.iter().enumerate() {
+        fs::write(input.join(format!("alpha-{i}")), body).unwrap();
+    }
+    let store = Store::ingest(&input, &dir.path().join("store"), None).unwrap();
+    (dir, store)
+}
+
+fn alpha_lookup(store: &Store, budget: usize, counter: &dyn TokenCounter) -> Assembly {
+    assemble_with_policy(
+        store,
+        "alpha",
+        Ranker::Lexical,
+        options(budget),
+        counter,
+        SINGLE,
+    )
+    .unwrap()
+}
+
+#[test]
+fn verbatim_stops_at_first_verified_body_across_sources() {
+    let (_dir, store) = alpha_store(&["alpha!", "alpha?", "alpha!"]);
+    let all = context(&store, "alpha", 4000);
+    assert_eq!(all.snippets().len(), 2);
+    assert_eq!(all.skipped_duplicate(), 1);
+    let result = alpha_lookup(&store, 4000, &Utf8Bytes);
+    assert_eq!(result.stop_reason, StopReason::Verbatim);
+    assert_eq!(result.verifications, 1);
+    assert_eq!(result.context.snippets().len(), 1);
+    assert_eq!(result.context.snippets()[0].text(), "alpha!");
+}
+
+#[test]
+fn verbatim_ignores_headers_scores_and_duplicate_content() {
+    let (_dir, store) = alpha_store(&["ALPHA", "ALPHA", "Alpha"]);
+    let result = alpha_lookup(&store, 4000, &Utf8Bytes);
+    assert!(result.context.render().contains("alpha"));
+    assert!(result.context.snippets().iter().all(|s| s.score() > 0.0));
+    assert_eq!(result.stop_reason, StopReason::CandidatesExhausted);
+    assert_eq!(result.context.skipped_duplicate(), 1);
+    assert_eq!(result.verifications, 2);
+    assert_eq!(
+        result.context.render(),
+        context(&store, "alpha", 4000).render()
+    );
+}
+
+#[test]
+fn oversized_verbatim_match_does_not_stop_selection() {
+    let (_dir, store) = alpha_store(&[&format!("alpha{}", "!".repeat(200)), "alpha"]);
+    let result = alpha_lookup(&store, 100, &Utf8Bytes);
+    assert_eq!(result.stop_reason, StopReason::Verbatim);
+    assert_eq!(result.verifications, 2);
+    assert_eq!(result.context.skipped_over_budget(), 1);
+    assert_eq!(result.context.snippets()[0].text(), "alpha");
+}
+
+#[test]
+fn verbatim_recounts_the_prefix_and_continues_after_rejection() {
+    struct BoundaryCost;
+    impl TokenCounter for BoundaryCost {
+        fn id(&self) -> &'static str {
+            "boundary"
+        }
+        fn count(&self, text: &str) -> usize {
+            if text.contains("ALPHA") && text.contains("alpha!") {
+                1000
+            } else {
+                text.len()
+            }
+        }
+    }
+    let (_dir, store) = alpha_store(&["ALPHA", "alpha!", "alpha?"]);
+    let result = alpha_lookup(&store, 90, &BoundaryCost);
+    assert_eq!(result.stop_reason, StopReason::Verbatim);
+    assert_eq!(result.verifications, 3);
+    let context = result.context;
+    assert_eq!(context.skipped_over_budget(), 1);
+    assert_eq!(context.snippets()[0].text(), "ALPHA");
+    assert_eq!(context.snippets()[1].text(), "alpha?");
+    assert_eq!(context.used_tokens(), BoundaryCost.count(&context.render()));
+    assert!(context.used_tokens() <= 90);
+}
+
 fn some_ref(store: &Store) -> EvidenceRef {
     store
         .search("disk full", 1, Ranker::Lexical)
@@ -221,25 +319,26 @@ fn tampered_index_blocks_context_assembly() {
     let (dir, _store) = ingest();
     let store_dir = dir.path().join("store");
     let index_path = store_dir.join(INDEX_FILE);
-    let mut index: serde_json::Value =
-        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
-    for passage in index["passages"].as_array_mut().unwrap() {
-        let offset = passage["evidence"]["offset"].as_u64().unwrap();
-        passage["evidence"]["offset"] = (offset + 1).into();
-    }
-    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
-
-    let store = Store::open(&store_dir).unwrap();
-    assert!(
-        assemble(
-            &store,
-            "disk full",
-            Ranker::Lexical,
-            options(4000),
-            &Utf8Bytes
-        )
-        .is_err()
-    );
+    let index: serde_json::Value = serde_json::from_slice(&fs::read(index_path).unwrap()).unwrap();
+    let payload = store_dir.join(format!(
+        "index-{}.bin",
+        index["layers"][0]["payload"].as_str().unwrap()
+    ));
+    let mut bytes = fs::read(&payload).unwrap();
+    bytes[36] ^= 1;
+    fs::write(&payload, &bytes).unwrap();
+    assert!(matches!(
+        Store::open(&store_dir),
+        Err(Error::UnsupportedIndex(_))
+    ));
+    let rebuilt = Store::reindex(&store_dir, None).unwrap();
+    assert!(!context(&rebuilt, "disk full", 4000).snippets().is_empty());
+    fs::remove_file(payload).unwrap();
+    assert!(Store::open(&store_dir).is_err());
+    Store::reindex(&store_dir, None)
+        .unwrap()
+        .verify_all()
+        .unwrap();
 }
 
 #[test]
@@ -368,6 +467,22 @@ fn cli_demonstrates_ingest_query_context() {
     assert_eq!(json["token_counter"], "chars");
     assert!(json["used_tokens"].as_u64().unwrap() <= 300);
 
+    assert_eq!(json["status"], "evidence");
+    assert!(json["stop_reason"].is_string());
+    let single = run(&[
+        "context",
+        "disk full",
+        "--mode",
+        "lexical",
+        "--stop-on-verbatim",
+        "--json",
+    ]);
+    assert!(single.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(json["stop_reason"], "verbatim");
+    assert_eq!(json["verifications"], 1);
+    assert_eq!(json["snippets"].as_array().unwrap().len(), 1);
+
     let lexical = run(&["query", "disk full", "--mode", "lexical"]);
     assert!(lexical.status.success());
 
@@ -489,6 +604,22 @@ fn ingest_embedded(embedder: &dyn Embedder) -> (TempDir, Store) {
 }
 
 #[test]
+fn empty_query_cannot_stop_at_a_semantic_hit() {
+    let embedder = HashEmbedder::new();
+    let (_dir, store) = ingest_embedded(&embedder);
+    let result = assemble_with_policy(
+        &store,
+        "",
+        Ranker::Semantic(&embedder),
+        options(4000),
+        &Utf8Bytes,
+        SINGLE,
+    );
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert!(store.search("  ", 1, Ranker::Lexical).is_err());
+}
+
+#[test]
 fn embedded_store_ranks_semantically_and_hybrid_with_verified_context() {
     let embedder = HashEmbedder::new();
     let (_dir, store) = ingest_embedded(&embedder);
@@ -603,7 +734,13 @@ fn index_vectors_that_do_not_match_passages_are_refused() {
     let index_path = store_dir.join(INDEX_FILE);
     let mut index: serde_json::Value =
         serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
-    index["embedding"]["vectors"].as_array_mut().unwrap().pop();
+    let hash = &mut index["layers"][0]["payload"];
+    let mut bytes =
+        fs::read(store_dir.join(format!("index-{}.bin", hash.as_str().unwrap()))).unwrap();
+    bytes.pop();
+    let digest = memory_pager::evidence::to_hex(&memory_pager::evidence::blake3(&bytes));
+    fs::write(store_dir.join(format!("index-{digest}.bin")), bytes).unwrap();
+    *hash = digest.into();
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
     assert!(matches!(
         Store::open(&store_dir),
@@ -657,14 +794,14 @@ fn cli_flags_a_model_change_and_reindex_clears_it() {
     let index_path = store.join(INDEX_FILE);
     let mut index: serde_json::Value =
         serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
-    index["embedding"]["embedder"]["revision"] = "0".into();
+    index["embedder"]["revision"] = "0".into();
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
 
     let stale = run(&["context", "disk full"]);
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("re-index required"));
     assert!(
-        run(&["query", "disk full", "--mode", "lexical"])
+        !run(&["query", "disk full", "--mode", "lexical"])
             .status
             .success()
     );
@@ -735,14 +872,14 @@ fn cli_flags_a_configured_model_over_a_lexical_only_index() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("re-index required"));
 }
 
-/// Rewrites `index.json`'s document list with `edit` and returns the store dir.
+/// Rewrites `catalog.json`'s document list with `edit` and returns the store dir.
 fn store_with_edited_documents(edit: impl Fn(&mut Vec<serde_json::Value>)) -> (TempDir, PathBuf) {
     let (dir, _store) = ingest();
     let store_dir = dir.path().join("store");
     let index_path = store_dir.join(INDEX_FILE);
     let mut index: serde_json::Value =
         serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
-    edit(index["documents"].as_array_mut().unwrap());
+    edit(index["layers"][0]["documents"].as_array_mut().unwrap());
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
     (dir, store_dir)
 }
@@ -781,7 +918,7 @@ fn reindex_and_open_refuse_a_document_list_that_disagrees_with_the_container() {
         assert_eq!(
             fs::read(store_dir.join(INDEX_FILE)).unwrap(),
             index_before,
-            "{name}: a refused reindex must not replace index.json"
+            "{name}: a refused reindex must not replace catalog.json"
         );
     }
 }
