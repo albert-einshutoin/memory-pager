@@ -28,12 +28,16 @@ archive=$(mktemp -d)
 printf 'cache ready\nworker finished\n' > "$archive/log.txt"
 "$mp" --store "$archive/data" archive build "$archive/log.txt"
 "$mp" --store "$archive/data" archive search 'worker'
+"$mp" --store "$archive/data" archive search --all 'worker'
 "$mp" --store "$archive/data" archive read 12 6
 ```
 
 最後のコマンドは先頭から 12 バイト目を起点に 6 バイト分の `worker` を返します。
 位置は 0 始まりです。大文字小文字を区別した 4〜4,096 バイトの部分一致検索です。
-`stop_reason` がある場合は途中で打ち切っています。作成時の `catalog_blake3` を別に保管し、
+通常の検索で `stop_reason` がある場合は途中で打ち切っています。全件取得には
+`--all` を使います。重なる一致も先頭から順に 1 件ずつ JSON Lines で出力します。
+終了コードが 0 で、最終行の `summary.hits` が受け取った件数と一致することを確認してください。
+作成時の `catalog_blake3` を別に保管し、
 検索・復元時に `--expected-catalog-blake3 HEX` で指定できます。
 [実データの測定結果と上限](docs/eval/archive.md)も参照してください。
 

@@ -4,11 +4,13 @@ Usage: python3 scripts/bench-archive.py MEMORY_PAGER CORPUS_TXT WORK_DIR
 Only the local fixture and a fresh temporary archive are accessed. No bodies
 or sampled phrases are included in the resulting JSON report.
 """
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,9 +29,9 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def reference(source):
-    """Independent streaming byte oracle. Keep only the first limit+1 offsets."""
-    queries = {word: word.encode() for word in WORDS}
+def reference(source, stack, work):
+    """Spool every overlapping offset to disk, including matches across read boundaries."""
+    queries = {word: word.encode() for word in [*WORDS, "tion"]}
     queries["absent"] = b"memory-pager-negative-control-36f8d06"
     with source.open("rb") as f:
         require(os.fstat(f.fileno()).st_size == SIZE, "unexpected fixture length")
@@ -42,7 +44,7 @@ def reference(source):
             queries[f"sample-{pos}"] = phrase
 
         f.seek(0)
-        offsets = {k: [] for k in queries}
+        offsets = {k: stack.enter_context(tempfile.TemporaryFile(dir=work)) for k in queries}
         digest = hashlib.sha256()
         carry = b""
         total = 0
@@ -51,28 +53,28 @@ def reference(source):
             buf = carry + chunk
             for name, q in queries.items():
                 pos = max(0, len(carry) - len(q) + 1)
-                while len(offsets[name]) <= LIMIT:
+                while True:
                     start = buf.find(q, pos)
                     if start < 0:
                         break
-                    offsets[name].append(total - len(carry) + start)
+                    offsets[name].write(struct.pack("<Q", total - len(carry) + start))
                     pos = start + 1
             carry = buf[-255:]
             total += len(chunk)
         require(digest.hexdigest() == SHA256, "unexpected fixture digest")
-    require(not offsets["absent"], "negative control found")
+    require(not offsets["absent"].tell(), "negative control found")
     for name in queries:
         if name.startswith("sample-"):
-            require(len(offsets[name]) == 1, f"expected unique phrase for {name}")
-        if name in WORDS:
-            require(len(offsets[name]) > LIMIT, f"expected repeated word for {name}")
+            require(offsets[name].tell() == 8, f"expected unique phrase for {name}")
+        if name in WORDS or name == "tion":
+            require(offsets[name].tell() > LIMIT * 8, f"expected repeated word for {name}")
     return queries, offsets
 
 
-def measure(command, samples):
+def measure(command, samples, output=None):
     start = time.perf_counter_ns()
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
-        data = child.stdout.read()
+    with subprocess.Popen(command, stdout=output or subprocess.PIPE) as child:
+        data = child.stdout.read() if output is None else None
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
     elapsed = (time.perf_counter_ns() - start) / 1e6
@@ -89,9 +91,30 @@ def summary(samples):
                 max_ms=max(times), max_rss_bytes=max(rss))
 
 
-def main(binary, source, work):
+def verify_stream(output, expected, query, pin, name):
+    output.seek(0)
+    expected.seek(0)
+    total = 0
+    while raw := expected.read(8):
+        hit = json.loads(output.readline())
+        if hit["offset"] != struct.unpack("<Q", raw)[0] or hit["length"] != len(query):
+            raise RuntimeError(f"{name} mismatch at hit {total}")
+        total += 1
+    result = json.loads(output.readline())["summary"]
+    require(not output.read(1), f"trailing data for {name}")
+    require(result["hits"] == total and result["stop_reason"] is None, name)
+    require(result["catalog_blake3"] == pin, "wrong snapshot")
+    require(result["status"] == ("evidence" if total else "unknown"), name)
+    if name in ("identity", "adenine", "tion"):
+        require(result["blocks_checked"] > 256, f"did not exceed candidate limit for {name}")
+    if name == "tion":
+        require(total > 1_000_000, "expected a high-volume result stream")
+    return result
+
+
+def main(binary, source, work, stack):
     require(sys.platform in ("darwin", "linux"), "requires macOS or Linux wait4")
-    queries, offsets = reference(source)
+    queries, offsets = reference(source, stack, work)
     ranges = [(0, 512), (65535, 512), (SIZE // 2, MIB), (SIZE - 512, 512)]
     ranges.extend((n - 128, 512) for n in BOUNDARIES)
     with source.open("rb") as f:
@@ -102,6 +125,8 @@ def main(binary, source, work):
 
     builds, searches, restores = [], [], []
     details = {}
+    streams = {k: [] for k in queries}
+    complete = {}
     for trial in range(3):
         with tempfile.TemporaryDirectory(dir=work) as archive:
             cmd = [binary, "--store", archive, "archive"]
@@ -111,9 +136,17 @@ def main(binary, source, work):
             sizes = {p.name: p.stat().st_size for p in Path(archive).iterdir()}
             cmd += ["--expected-catalog-blake3", pin]
             for name, query in queries.items():
+                with tempfile.TemporaryFile(dir=work) as output:
+                    measure(cmd + ["search", "--all", "--", query.decode()], streams[name], output)
+                    report = verify_stream(output, offsets[name], query, pin, name)
+                    complete[name] = dict(hits=report["hits"], blocks=report["blocks_checked"],
+                                          **report["work"], **summary(streams[name]))
+                if name == "tion":
+                    continue  # Extra output stress case, outside the original top-three benchmark.
                 args = ["search", "--limit", str(LIMIT), "--", query.decode()]
                 result = json.loads(measure(cmd + args, searches))
-                want = offsets[name]
+                offsets[name].seek(0)
+                want = [x for x, in struct.iter_unpack("<Q", offsets[name].read(8 * (LIMIT + 1)))]
                 hits = result["hits"]
                 require(result["catalog_blake3"] == pin, "wrong snapshot")
                 require(result["status"] == ("evidence" if want else "unknown"), name)
@@ -132,8 +165,9 @@ def main(binary, source, work):
         print(f"trial {trial + 1} complete", file=sys.stderr)
     print(json.dumps(dict(source_bytes=SIZE, source_sha256=SHA256, sizes=sizes,
                           build=summary(builds), search=summary(searches),
-                          read=summary(restores), queries=details), indent=2))
+                          read=summary(restores), queries=details, complete=complete), indent=2))
 
 
 if __name__ == "__main__":
-    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
+    with ExitStack() as files:
+        main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]), stack=files)
