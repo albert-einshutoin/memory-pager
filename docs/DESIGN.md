@@ -19,7 +19,7 @@ The test-only hash embedder works in both. No subprocess is needed for
 verification. The [MIT license](../LICENSE) covers this project.
 
 Cargo pins `qzt` and `qzt-onecomp-conditions` to the same Git revision,
-`7cb56b0ffb2a5243b15a86b31a4427ad7a58f575` (QZT 0.1.0-pre.8).
+`632826411bc00aeccdbb906cd6221c874a27ebaf` (QZT 0.1.0-pre.9).
 Update both pins together. Recheck the old-store migration, chunk crossings,
 verified reads and sampler outputs on a bump. The evaluation harness uses
 the shared corpus loader, sampler and SHA-256 implementation.
@@ -48,6 +48,18 @@ error reports uncertain durability. Inspect the catalog before retrying.
 Process termination or power loss can leave unreferenced files. Preserve
 them until the committed catalog and a backup have been checked. Automatic
 garbage collection and secure erasure are outside this preview.
+
+### Single-stream archives
+
+`memory_pager::store::archive::Archive` uses the same exclusive creation
+lock and catalog-last publication as document stores. Its separate
+`memory-pager-archive-v1` catalog binds a QZT stream, its logical length and
+a BLAKE3 digest table for the source blocks and search index pages. Build
+from one stable regular UTF-8 file in a private directory. Use a new
+destination. See [archive format and limits](eval/archive.md).
+An archive has one byte coordinate space and no Document Index. Its matches
+are range coordinates scoped to a catalog digest. Existing v3 document
+references and their full-document verification rules stay unchanged.
 
 ## 4. Store and evidence
 
@@ -251,10 +263,10 @@ hashes and corpus labels. Use non-sensitive inputs.
 
 ## 8. Integration status
 
-The pinned library provides the Document Index accessor, verified batch
-reads and shared evaluation conditions. The public QZT CLI is not needed
+The pinned library provides streaming file readers and writers, the Document
+Index accessor, verified batch reads and shared evaluation conditions. The public QZT CLI is not needed
 for runtime. The [separate documentation patch](qzt-pre8-guides.patch)
-targets QZT revision 7cb56b0. It is not applied to the dependency.
+is a historical patch for QZT revision 7cb56b0. It is not applied to pre.9.
 
 ## 9. Decisions and limits
 

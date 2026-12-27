@@ -18,6 +18,8 @@ use std::{
     path::Path,
 };
 
+pub mod archive;
+
 pub(super) const MAX_RAW: usize = 64 << 20;
 const MAX_INDEX: usize = 256 << 20;
 const MAX_CATALOG: usize = 8 << 20;
@@ -188,6 +190,12 @@ impl<'a> Publication<'a> {
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io_at(dir))?;
         tmp.write_all(bytes).map_err(io_at(&path))?;
+        self.publish(name, tmp, exists)
+    }
+
+    fn publish(&mut self, name: &str, tmp: tempfile::NamedTempFile, exists: bool) -> Result<()> {
+        let dir = self.dir;
+        let path = dir.join(name);
         tmp.as_file().sync_all().map_err(io_at(&path))?;
         if exists {
             tmp.persist(&path)
@@ -412,6 +420,20 @@ fn decode(
     })
 }
 
+fn read_catalog(dir: &Path, pin: Option<[u8; 32]>) -> Result<Vec<u8>> {
+    let bytes = read_file(&dir.join(INDEX_FILE), MAX_CATALOG)?;
+    if let Some(expected) = pin {
+        let actual = evidence::blake3(&bytes);
+        if actual != expected {
+            return Err(Error::CatalogMismatch {
+                expected: to_hex(&expected),
+                actual: to_hex(&actual),
+            });
+        }
+    }
+    Ok(bytes)
+}
+
 impl Catalog {
     fn new(embedder: Option<&dyn Embedder>) -> Self {
         Self {
@@ -429,16 +451,7 @@ impl Catalog {
     }
 
     fn read_pinned(dir: &Path, pin: Option<[u8; 32]>) -> Result<(Self, Vec<u8>)> {
-        let bytes = read_file(&dir.join(INDEX_FILE), MAX_CATALOG)?;
-        if let Some(expected) = pin {
-            let actual = evidence::blake3(&bytes);
-            if actual != expected {
-                return Err(Error::CatalogMismatch {
-                    expected: to_hex(&expected),
-                    actual: to_hex(&actual),
-                });
-            }
-        }
+        let bytes = read_catalog(dir, pin)?;
         Ok((Self::parse(&bytes)?, bytes))
     }
 

@@ -11,9 +11,10 @@ default-run = "memory-pager"
 
 [dependencies]
 # Pinned to an exact commit of the public qzt repository (v0.1 technical
-# preview, pre.8). Bump deliberately; see docs/DESIGN.md.
-qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "7cb56b0ffb2a5243b15a86b31a4427ad7a58f575" }
-qzt-onecomp-conditions = { git = "https://github.com/albert-einshutoin/qzt", rev = "7cb56b0ffb2a5243b15a86b31a4427ad7a58f575" }
+# preview, pre.9). Bump deliberately; see docs/DESIGN.md.
+qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "632826411bc00aeccdbb906cd6221c874a27ebaf" }
+qzt-onecomp-conditions = { git = "https://github.com/albert-einshutoin/qzt", rev = "632826411bc00aeccdbb906cd6221c874a27ebaf" }
+memchr = "2"
 tempfile = "3"
 zstd = "0.13"
 clap = { version = "4", features = ["derive", "env"] }
