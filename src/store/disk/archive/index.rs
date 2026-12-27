@@ -189,58 +189,143 @@ impl Index {
         })
     }
 
-    fn read_page(
-        &self,
-        id: usize,
-        size: usize,
-        read: &mut usize,
-        decoder: &mut zstd::bulk::Decompressor<'_>,
-    ) -> Result<Vec<u8>> {
-        let page = &self.pages[id];
-        let mut bytes = vec![0; page.len];
-        self.file
-            .read_exact_at(page.offset, &mut bytes)
-            .map_err(io_at(&self.path))?;
-        *read += bytes.len();
-        check_hash(&bytes, page.digest)?;
-        match self.format {
-            Format::V1 => Ok(bytes),
+    pub(super) fn probe<'a>(&'a self, keys: &'a [usize]) -> Probe<'a> {
+        let (per_page, _, _, _) = self.format.layout();
+        let groups = keys
+            .chunk_by(|a, b| a / per_page == b / per_page)
+            .map(|group| (group, u32::MAX))
+            .collect();
+        Probe {
+            index: self,
+            groups,
+            frame: Vec::new(),
+            decoded: Vec::new(),
+            decoder: zstd::bulk::Decompressor::default(),
+        }
+    }
+}
+
+/// Reuse scratch space within one query. Scores only affect the order in
+/// which necessary columns are intersected, never which blocks may match.
+pub(super) struct Probe<'a> {
+    index: &'a Index,
+    groups: Vec<(&'a [usize], u32)>,
+    frame: Vec<u8>,
+    decoded: Vec<u8>,
+    decoder: zstd::bulk::Decompressor<'static>,
+}
+
+impl Probe<'_> {
+    fn read_page(&mut self, id: usize, size: usize, read: &mut usize) -> Result<&[u8]> {
+        let page = &self.index.pages[id];
+        self.frame.resize(page.len, 0);
+        self.index
+            .file
+            .read_exact_at(page.offset, &mut self.frame)
+            .map_err(io_at(&self.index.path))?;
+        *read += self.frame.len();
+        check_hash(&self.frame, page.digest)?;
+        match self.index.format {
+            Format::V1 => Ok(&self.frame),
             Format::V2 => {
-                if zstd::zstd_safe::find_frame_compressed_size(&bytes) != Ok(bytes.len())
-                    || zstd::zstd_safe::get_frame_content_size(&bytes)
+                if zstd::zstd_safe::find_frame_compressed_size(&self.frame) != Ok(self.frame.len())
+                    || zstd::zstd_safe::get_frame_content_size(&self.frame)
                         .ok()
                         .flatten()
                         != Some(size as u64)
                 {
                     return Err(Error::Invalid("invalid compressed archive page".into()));
                 }
-                decoder.decompress(&bytes, size).map_err(io_at(&self.path))
+                self.decoded.resize(size, 0);
+                let n = self
+                    .decoder
+                    .decompress_to_buffer(&self.frame, self.decoded.as_mut_slice())
+                    .map_err(io_at(&self.index.path))?;
+                if n != size {
+                    return Err(Error::Invalid("wrong decoded archive page length".into()));
+                }
+                Ok(&self.decoded)
             }
         }
     }
 
-    pub(super) fn candidates(
-        &self,
-        keys: &[usize],
-        base: usize,
-        read: &mut usize,
-    ) -> Result<Vec<u8>> {
-        let (per_page, per_stripe, _, _) = self.format.layout();
-        let width = (self.hashes.len() - base).min(STRIPE).div_ceil(8);
+    pub(super) fn candidates(&mut self, base: usize, read: &mut usize) -> Result<Vec<u8>> {
+        let (per_page, per_stripe, _, _) = self.index.format.layout();
+        let width = (self.index.hashes.len() - base).min(STRIPE).div_ceil(8);
         let mut bits = vec![0xff; width];
-        let mut decoder = zstd::bulk::Decompressor::default();
-        for group in keys.chunk_by(|a, b| a / per_page == b / per_page) {
+        // Try the sparsest previously observed columns first. Only an empty
+        // intersection proves that the remaining pages can be skipped.
+        if base != 0 {
+            self.groups.sort_by_key(|&(_, score)| score);
+        }
+        for i in 0..self.groups.len() {
+            let group = self.groups[i].0;
             let id = base / STRIPE * per_stripe + group[0] / per_page;
-            let page = self.read_page(id, per_page * width, read, &mut decoder)?;
+            let page = self.read_page(id, per_page * width, read)?;
+            let mut score = u32::MAX;
             for &key in group {
-                for (dst, src) in bits.iter_mut().zip(&page[key % per_page * width..]) {
+                let start = key % per_page * width;
+                let column = &page[start..start + width];
+                score = score.min(column.iter().map(|b| b.count_ones()).sum());
+                for (dst, src) in bits.iter_mut().zip(column) {
                     *dst &= src;
                 }
-                if bits.iter().all(|&b| b == 0) {
-                    return Ok(bits);
-                }
+            }
+            self.groups[i].1 = score;
+            if bits.iter().all(|&b| b == 0) {
+                break;
             }
         }
         Ok(bits)
     }
+}
+
+#[test]
+fn sparse_page_can_eliminate_the_next_stripe_before_a_dense_read() {
+    // Only two pages per stripe are addressed. The final stripe is short.
+    let mut file = tempfile::tempfile().unwrap();
+    let stride = COLUMNS / PER_PAGE;
+    let mut pages = Vec::new();
+    let mut offset = 0;
+    for id in 0..stride + 2 {
+        let (width, first) = match id {
+            0 => (STRIPE / 8, 0xff),
+            1 => (STRIPE / 8, 1),
+            i if i == stride => (1, 1),
+            i if i == stride + 1 => (1, 0),
+            _ => {
+                pages.push(Page {
+                    offset,
+                    len: 0,
+                    digest: [0; 32],
+                });
+                continue;
+            }
+        };
+        let mut raw = vec![0; width * PER_PAGE];
+        raw[..width].fill(first);
+        let frame = zstd::bulk::compress(&raw, 1).unwrap();
+        file.write_all(&frame).unwrap();
+        pages.push(Page {
+            offset,
+            len: frame.len(),
+            digest: blake3(&frame),
+        });
+        offset += frame.len() as u64;
+    }
+    let index = Index {
+        file: Source::from(file),
+        path: INDEX.into(),
+        format: Format::V2,
+        pages,
+        columns: Columns::from_table(&[]).unwrap(),
+        hashes: vec![[0; 32]; STRIPE + 1],
+        open_bytes: 0,
+    };
+    let mut probe = index.probe(&[0, PER_PAGE]);
+    let mut read = 0;
+    assert_eq!(probe.candidates(0, &mut read).unwrap(), vec![1; STRIPE / 8]);
+    read = 0;
+    assert_eq!(probe.candidates(STRIPE, &mut read).unwrap(), [0]);
+    assert_eq!(read, index.pages[stride + 1].len);
 }

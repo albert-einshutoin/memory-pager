@@ -46,13 +46,21 @@ than the input. In Rust, `Archive::search_all` passes each match to a
 fallible callback and returns `SearchReport<usize>` on success. A callback error
 stops the search immediately.
 
-Both modes verify matches using the same index and source checks. The
-streaming mode groups up to 15 adjacent candidate blocks per read and
-adds at most the query length minus one byte, so each match start belongs
-to exactly one group. Reads stay within the 1 MiB range limit. Dense queries
-can select every block. Cumulative decoded bytes can exceed the input size
-when windows touch the same QZT chunks. Neither the input nor the match
-list needs to be retained in full.
+Both modes visit candidate blocks in byte order. A match belongs to the
+block containing its first byte. Only if the first query byte occurs in
+the final `query.len() - 1` bytes can a match extend into the next block.
+The search then verifies that block and includes just enough lookahead
+to cover all such starts, including overlapping matches.
+
+The search window retains the current 64 KiB block, at most one block of
+lookahead and the decoded tail of the last QZT chunk (at most 128 KiB).
+This bounds the retained source bytes at 256 KiB per search. QZT verifies
+chunks on decode. Each block must also pass its catalog hash check before
+matching, including when its bytes came from a retained tail. The window
+moves forward across stripe boundaries so even a dense search that selects
+every block decodes each chunk at most once. The implementation depends on
+the chunk table exposed by the pinned QZT pre.9 reader's
+`skeleton_details()`. Recheck this unstable interface when upgrading QZT.
 
 ## Why this index
 
@@ -92,6 +100,12 @@ trailer and length totals. Queries verify each touched frame before
 decompression and require the exact expected size. They intersect up to
 32 necessary keys per stripe. Every hit requires an exact comparison
 against checked source bytes. A block owns only matches starting in it.
+
+One search reuses its page buffers and Zstandard decoder across stripes.
+For each page it records the smallest population count among the queried
+columns. Later stripes try pages with smaller observed counts first.
+The score changes only the order. Skipping the remaining pages requires
+an empty intersection in the current stripe.
 
 The catalog selects the layout explicitly. Existing
 `memory-pager-archive-v1` files use their original 16-column raw pages
@@ -154,10 +168,67 @@ from the child's `wait4` record. The runner rejects any measured process
 at or above 256 MiB RSS. This is an acceptance check for this workload,
 not a universal allocation bound. The oracle is outside timed operations.
 
-## Comparison with the v1 writer
+## Search performance with the v2 index
 
-Run the same script with the release binary built from `cbe3b97` for v1
-and from this revision for v2. Each binary built its own archives. The v1
+Run the commands above at [7b2c39a](https://github.com/albert-einshutoin/memory-pager/tree/7b2c39a)
+and at this revision, using each revision's own script. The new script
+also rejects any exhaustive query whose cumulative QZT decoding exceeds
+the input size. The baseline ran first. Each version built its own v2
+archives with identical file sizes. No rebuild is needed to use the new
+reader on existing v1 or v2 archives.
+
+Each version passed 39 exhaustive searches (9,998,466 ordered offsets),
+36 bounded searches and 24 partial reads. All 13 exhaustive queries
+checked the same number of candidate blocks as before. On a separate
+pinned v1 archive the new reader also matched all 3,332,822 offsets
+across the 13 queries and seven 4 KiB reads.
+
+The sum of the 13 per-query medians fell from 6,999.34 to 5,201.12 ms
+(25.69% less time). Peak RSS across the 39 exhaustive searches fell
+from 14.75 to 11.50 MiB. The median of the 36 bounded searches fell
+from 7.946 to 6.715 ms. The times include faster hexadecimal encoding
+of each hit digest, particularly relevant for `tion`. These are warm-cache
+measurements on one host. Small differences can reflect scheduling.
+
+| Query | Matches | Median before (ms) | Median after (ms) | Min–max after (ms) | Peak RSS after (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Rutherford` | 1,321 | 191.03 | 122.00 | 121.73–127.17 | 11.06 |
+| `entropy` | 1,546 | 331.49 | 257.32 | 255.37–278.65 | 11.08 |
+| `adenine` | 259 | 237.13 | 168.55 | 167.91–184.35 | 11.05 |
+| `Turing` | 2,720 | 899.34 | 633.39 | 631.50–678.45 | 11.09 |
+| `identity` | 9,143 | 1,491.72 | 1,314.90 | 1,216.44–1,360.08 | 11.50 |
+| `tion` | 3,317,827 | 3,795.15 | 2,657.29 | 2,650.37–2,788.37 | 11.00 |
+| `absent` | 0 | 6.40 | 6.01 | 5.70–6.08 | 10.47 |
+| Byte 0 | 1 | 7.33 | 5.78 | 5.75–5.84 | 10.66 |
+| Byte 268435328 | 1 | 9.19 | 8.34 | 8.27–8.39 | 10.80 |
+| Byte 536870784 | 1 | 6.80 | 6.22 | 6.17–6.24 | 10.70 |
+| Byte 805306240 | 1 | 7.91 | 6.81 | 6.64–6.89 | 10.63 |
+| Byte 1073741696 | 1 | 8.67 | 7.90 | 7.77–8.01 | 10.73 |
+| Byte 1181167291 | 1 | 7.18 | 6.60 | 6.59–6.61 | 10.70 |
+
+The following totals cover one pass over the 13 exhaustive queries or
+the 12 bounded queries. Index traffic excludes the 1,001,216 bytes of
+metadata read at open. In a separate untimed run on one pinned v2 archive,
+we logged page IDs and decoded sizes at each page read. We mapped each QZT
+range to chunk IDs using the chunk table, checked the counts against QZT
+metrics and counted repeated IDs within each query. Avoiding unnecessary
+lookahead also reduces the number of distinct chunks touched.
+
+| Work | Exhaustive before | Exhaustive after | Bounded before | Bounded after |
+| --- | ---: | ---: | ---: | ---: |
+| Index pages decoded | 716 | 664 | 619 | 567 |
+| Index bytes decoded | 10,444,000 | 9,729,568 | 9,090,528 | 8,376,096 |
+| Index bytes read | 7,386,033 | 6,901,344 | 6,408,815 | 5,924,126 |
+| QZT chunks decoded | 50,936 | 41,564 | 260 | 175 |
+| Repeat chunk decodes | 4,367 | 0 | 48 | 0 |
+| QZT bytes decoded | 3,306,726,516 | 2,698,497,068 | 16,858,800 | 11,339,455 |
+
+## Historical comparison of the v1 and v2 writers
+
+These measurements predate the search changes above. They used the
+[benchmark at 7b2c39a](https://github.com/albert-einshutoin/memory-pager/blob/7b2c39a/scripts/bench-archive.py)
+with release binaries built from `cbe3b97` for v1 and `7b2c39a` for v2.
+Each binary built its own archives. The v1
 trials ran first. The two sets use the same fixture, host and measurement
 method. Small timing differences can reflect scheduling and cache state.
 After timing, a Clippy change to fixed-size row iteration in the writer
@@ -185,7 +256,7 @@ It read 1,001,216 bytes of index metadata at open, down from 1,232,128.
 The bounded queries read another 38,069–1,360,426 index bytes for v2
 and 24,576–1,137,152 for v1.
 
-## Exhaustive results
+### Exhaustive results for the two writers
 
 Both versions passed all 39 comparisons. Each trial returned 3,332,822
 matches across 13 queries for a total of 9,998,466 offsets checked per
