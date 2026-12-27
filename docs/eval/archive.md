@@ -62,24 +62,44 @@ pre.9's `build_search_sidecar_from_file_grouped` with Unicode trigrams,
 64 KiB groups and default options stopped at key 262,145 against a limit
 of 262,144. Grouping reduces postings but cannot bound vocabulary. The new
 path uses QZT's file writer and positioned reader with a Memory Pager index
-whose size is determined by input length. It does not change QZI limits.
+whose memory budget is independent of vocabulary size. It does not change QZI limits.
 
-The v1 archive writer reads each source byte once. It feeds QZT in
+The v2 archive writer reads each source byte once. It feeds QZT in
 64 KiB units and keeps at most 4,095 extra bytes of lookahead to cover
-searches that start in the current block. A bitmap column records which
-blocks contain a given hash of four consecutive bytes. There are 65,536
-columns. Each stripe holds up to 4,096 blocks (256 MiB of logical input)
-with at most 32 MiB of bitmaps. The final stripe stores only its active
-rows, rounded to whole bytes.
+searches that start in the current block. Each four-byte window, interpreted
+as a little-endian integer, is multiplied by `0x9e3779b1` modulo 2³².
+The upper 16 bits choose one of the 65,536 original bitmap columns.
+
+The writer counts column occurrences in the first 4 MiB and reuses those
+bytes as input. In each of the busiest 8,192 columns it assigns the first
+observed key to a dedicated column. Ties favor lower column numbers.
+For unused columns the low 16 bits of the selector default to zero.
+All other keys keep their original columns. Each v2 posting is a subset
+of its v1 posting for the same source, including when the language changes
+after the prefix. Hash collisions still require byte verification.
+
+Each stripe holds up to 4,096 blocks (256 MiB of logical input) with at most
+36 MiB of bitmaps. The last stripe rounds its active rows up to whole bytes.
 
 `blocks.bin` stores the stripes in order, column-major within each stripe.
-The trailing BLAKE3 table covers each original block, then every index
-page of 16 adjacent columns. The catalog binds the table, logical size,
-QZT container id and footer digest. Opening loads the table and QZT
-metadata. A query intersects up to 32 necessary keys per stripe, checking
-each touched index page. Only candidate ranges are decoded. Collisions
-can increase work. Every hit requires an exact comparison against checked
-source bytes. A block owns only matches starting in that block.
+Each page of 32 columns is a separate Zstandard frame with at most 16 KiB
+of decoded data. The authenticated trailer contains a 32-byte BLAKE3 per
+source block, the selected 32-bit keys ordered by original column and
+a 16-bit frame length plus 32-byte BLAKE3 per page in storage order.
+Integers use little-endian byte order. The catalog binds the trailer,
+logical size, QZT container id and footer digest. Opening checks the
+trailer and length totals. Queries verify each touched frame before
+decompression and require the exact expected size. They intersect up to
+32 necessary keys per stripe. Every hit requires an exact comparison
+against checked source bytes. A block owns only matches starting in it.
+
+The catalog selects the layout explicitly. Existing
+`memory-pager-archive-v1` files use their original 16-column raw pages
+and block/page hashes. Unknown versions and malformed pages fail closed.
+For v2, rebuild from the original file in a new directory, compare results
+and retain the new pin. The v1 reader serves previously built snapshots,
+including the pinned Wikipedia archive. Review its use by 2027-06-30.
+Retire it only after supported v1 snapshots have been rebuilt and checked.
 
 Reads check the QZT chunks and the covering original blocks. They do
 not deep-verify unrelated payloads or prove that an untrusted writer
@@ -123,6 +143,8 @@ expected offset to a temporary file. Each CLI invocation writes JSON Lines
 to a separate temporary file. After the process exits, the runner compares
 every offset in order and checks lengths, the summary count, stop condition,
 status, catalog digest and end of output. Neither list is loaded in full.
+The report also counts checked blocks with no match starting inside them
+by subtracting distinct match-start blocks from `blocks_checked`.
 
 Measurements use a fresh CLI process per operation on macOS 27.0 arm64,
 Rust 1.96.0 release, no embeddings. Wall times include process startup,
@@ -132,56 +154,63 @@ from the child's `wait4` record. The runner rejects any measured process
 at or above 256 MiB RSS. This is an acceptance check for this workload,
 not a universal allocation bound. The oracle is outside timed operations.
 
-## Build, bounded search and range reads
+## Comparison with the v1 writer
 
-| Operation | Runs | Median (ms) | Min–max (ms) | Peak RSS (MiB) |
-| --- | ---: | ---: | ---: | ---: |
-| Build | 3 | 8739.10 | 8542.45–8826.62 | 61.72 |
-| Search | 36 | 7.64 | 5.64–20.31 | 11.02 |
-| Read | 24 | 6.19 | 5.67–11.74 | 12.86 |
+Run the same script with the release binary built from `cbe3b97` for v1
+and from this revision for v2. Each binary built its own archives. The v1
+trials ran first. The two sets use the same fixture, host and measurement
+method. Small timing differences can reflect scheduling and cache state.
+After timing, a Clippy change to fixed-size row iteration in the writer
+produced a byte-identical v2 index on rebuild. The final binary also
+passed all 13 exhaustive queries and seven 4 KiB range comparisons on
+each of the pinned v1 and v2 snapshots.
 
-All 36 bounded search responses matched the reference offsets and stop conditions.
-All 24 restored ranges were byte-identical. The repeated-word checks
-establish the first three matches only. Each search opened 1,232,128 bytes
-of index metadata and read another 24,576–1,137,152 index bytes for the
-query. QZT decoded 0–8,007,923 bytes per search, at most 0.68% of the source
-for the bounded searches.
+| Operation | Format | Runs | Median (ms) | Min–max (ms) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Build | v1 | 3 | 8,094.88 | 8,058.16–9,166.30 | 61.72 |
+| Build | v2 | 3 | 7,549.70 | 7,542.85–7,551.47 | 68.80 |
+| Bounded search | v1 | 36 | 6.90 | 5.28–26.63 | 10.89 |
+| Bounded search | v2 | 36 | 7.46 | 5.98–15.15 | 10.73 |
+| Partial read | v1 | 24 | 5.17 | 4.90–7.31 | 11.58 |
+| Partial read | v2 | 24 | 5.37 | 5.07–7.57 | 12.98 |
 
-The archive occupied 592,742,035 bytes (50.18% of the source), including
-443,857,042 bytes of QZT data, 148,884,736 bytes of index and a 257-byte
-catalog. These are logical file sizes. The measurements do not establish
-cold-cache latency or performance relative to other engines.
+For each version, all 36 bounded responses matched the reference offsets
+and stop conditions and all 24 reads were byte-identical. The v2 index
+occupied 116,192,817 bytes compared with 148,884,736 bytes for v1, a reduction
+of 21.96%. With 443,857,042 bytes of QZT data and a 257-byte
+catalog, the v2 archive occupied 560,050,116 bytes (47.41% of the source).
+These are logical file sizes. Index size depends on posting density.
+V2 uses additional build memory and can grow on incompressible bitmaps.
+It read 1,001,216 bytes of index metadata at open, down from 1,232,128.
+The bounded queries read another 38,069–1,360,426 index bytes for v2
+and 24,576–1,137,152 for v1.
 
 ## Exhaustive results
 
-All 39 streams matched the independent reference exactly. Each of the
-three trials returned 3,332,822 matches across 13 queries. The comparison
-covered 9,998,466 offsets including repetitions across trials. Sample
-labels give the byte position of the original 256-byte sampling window.
-Counts are per run. Times include writing the matches to a temporary file.
+Both versions passed all 39 comparisons. Each trial returned 3,332,822
+matches across 13 queries for a total of 9,998,466 offsets checked per
+version. Sample labels give the original sampling position. Counts are
+per trial. Timing includes writing the JSON Lines file.
 
-| Query | Matches | Blocks checked | Median (ms) | Min–max (ms) | Peak RSS (MiB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `Rutherford` | 1,321 | 626 | 190.78 | 184.15–201.87 | 11.25 |
-| `entropy` | 1,546 | 1,266 | 383.59 | 365.42–385.86 | 11.25 |
-| `adenine` | 259 | 1,097 | 331.47 | 330.90–353.20 | 11.06 |
-| `Turing` | 2,720 | 3,757 | 943.09 | 927.96–993.51 | 12.81 |
-| `identity` | 9,143 | 11,646 | 2094.66 | 2072.01–2111.17 | 15.03 |
-| `tion` | 3,317,827 | 18,024 | 3870.86 | 3809.71–3993.47 | 16.66 |
-| `absent` | 0 | 0 | 6.10 | 5.46–6.40 | 10.13 |
-| Byte 0 | 1 | 1 | 6.57 | 6.56–6.67 | 10.39 |
-| Byte 268435328 | 1 | 5 | 7.94 | 7.71–8.28 | 10.50 |
-| Byte 536870784 | 1 | 1 | 6.59 | 6.42–7.74 | 10.42 |
-| Byte 805306240 | 1 | 2 | 7.02 | 6.91–7.89 | 10.39 |
-| Byte 1073741696 | 1 | 10 | 9.11 | 8.86–10.08 | 10.52 |
-| Byte 1181167291 | 1 | 2 | 6.93 | 6.60–7.22 | 10.42 |
+| Query | Matches | Blocks v1 | Blocks v2 | Median v1 (ms) | Median v2 (ms) | Min–max v2 (ms) | Peak RSS v2 (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Rutherford` | 1,321 | 626 | 615 | 177.70 | 177.50 | 175.74–178.06 | 11.86 |
+| `entropy` | 1,546 | 1,266 | 1,150 | 346.98 | 326.55 | 319.06–331.35 | 12.36 |
+| `adenine` | 259 | 1,097 | 756 | 314.09 | 225.81 | 224.30–226.13 | 11.45 |
+| `Turing` | 2,720 | 3,757 | 3,733 | 909.87 | 893.57 | 891.81–908.41 | 12.67 |
+| `identity` | 9,143 | 11,646 | 7,239 | 2,013.71 | 1,551.69 | 1,537.91–1,558.03 | 14.58 |
+| `tion` | 3,317,827 | 18,024 | 18,021 | 3,767.13 | 3,756.03 | 3,687.30–3,855.00 | 16.09 |
+| `absent` | 0 | 0 | 0 | 5.87 | 6.47 | 6.34–6.58 | 10.41 |
+| Byte 0 | 1 | 1 | 1 | 6.00 | 6.93 | 6.59–7.24 | 10.58 |
+| Byte 268435328 | 1 | 5 | 4 | 7.12 | 9.17 | 9.04–9.47 | 10.70 |
+| Byte 536870784 | 1 | 1 | 1 | 5.68 | 6.87 | 6.83–7.15 | 10.64 |
+| Byte 805306240 | 1 | 2 | 2 | 6.07 | 7.51 | 7.41–7.58 | 10.61 |
+| Byte 1073741696 | 1 | 10 | 5 | 8.45 | 8.49 | 8.33–8.58 | 10.69 |
+| Byte 1181167291 | 1 | 2 | 2 | 5.85 | 7.13 | 6.93–7.25 | 10.72 |
 
-On the same pinned v1 archive the previous CLI at `8bc270a` with
-`--limit 1024` stopped at 256 candidates for `identity` (180 hits) and
-`adenine` (83 hits). Both lists were exact prefixes of the corresponding
-`--all` streams. No index rebuild was required.
-
-For `tion`, all 18,024 blocks were candidates. The reader cumulatively
-decoded 1,338,352,871 bytes including repeated chunks at read boundaries.
-The peak RSS of 16.66 MiB measures the CLI process and excludes the
-operating system file cache, output storage and independent verifier.
+Across all 13 queries, checked blocks without a single match start fell
+from 13,269 to 8,361 (36.99% fewer). Cumulative QZT decoding fell from
+3,677,879,613 to 3,306,726,516 bytes. For `tion`, almost every block
+contains a hit, so finer filtering saves little work. For long queries
+that already select one block, decoding the index pages can add latency.
+The tests do not measure cold-cache latency or competitors.

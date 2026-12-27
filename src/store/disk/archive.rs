@@ -6,23 +6,21 @@ use crate::{
     Status,
     evidence::{blake3, to_hex},
 };
-use qzt::{QztFileReader, QztFileWriter, ReadAt};
+mod index;
+use index::Index;
+use qzt::{QztFileReader, QztFileWriter};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use tempfile::NamedTempFile;
 
-const FORMAT: &str = "memory-pager-archive-v1";
 const INDEX: &str = "blocks.bin";
 const MAX_BYTES: u64 = 2 << 30;
 const BLOCK: usize = 64 << 10;
 const STRIPE: usize = 4096;
-const SLOTS: usize = 1 << 16;
-const PER_PAGE: usize = 16;
-const PAGES: usize = SLOTS / PER_PAGE;
 const MAX_QUERY: usize = 4096;
 const MAX_CANDIDATES: usize = 256;
 const MAX_RANGE: usize = 1 << 20;
@@ -45,13 +43,11 @@ struct Manifest {
     hashes: [u8; 32],
 }
 
-/// An open snapshot. Only the digest table and QZT metadata stay resident.
+/// An open snapshot. Only index and QZT metadata stay resident.
 pub struct Archive {
     source: QztFileReader<Source>,
-    index: Source,
-    path: PathBuf,
+    index: Index,
     manifest: Manifest,
-    hashes: Vec<[u8; 32]>,
     digest: [u8; 32],
 }
 
@@ -84,9 +80,9 @@ pub struct SearchReport<Hits> {
     pub hits: Hits,
     pub stop_reason: Option<&'static str>,
     pub blocks_checked: usize,
-    /// Digest table loaded once per open archive.
+    /// Index metadata loaded once per open archive.
     pub index_open_bytes: usize,
-    /// Index pages read for this query, excluding the digest table.
+    /// Index pages read for this query, excluding metadata.
     pub index_query_bytes: usize,
     pub work: Work,
 }
@@ -114,16 +110,6 @@ fn regular(path: &Path) -> Result<(File, u64)> {
     Ok((f, size))
 }
 
-// A fixed dictionary avoids an unbounded vocabulary. Collisions can only
-// add verification work. Never emit a hit based on a posting alone.
-fn slot(gram: &[u8]) -> usize {
-    let value = u32::from_le_bytes(gram.try_into().expect("four-byte window"));
-    (value.wrapping_mul(0x9e37_79b1) >> 16) as usize
-}
-
-// Each column is a bitmap of blocks containing a four-byte key. Flush
-// stripes independently to cap construction memory at 32 MiB of postings.
-// A block owns match starts, including those that cross its right edge.
 fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Result<Vec<u8>> {
     let count = blocks(size)?;
     let options = qzt::WriterOptions {
@@ -135,14 +121,21 @@ fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Res
     };
     let mut writer = QztFileWriter::new(source, options)?;
     let mut hashes = Vec::with_capacity(count * 32);
-    let mut pages = Vec::new();
+    // Replay the training prefix from RAM so the input stays single-pass.
+    let mut prefix = vec![0; position(size)?.min(4 << 20)];
+    input
+        .read_exact(&mut prefix)
+        .map_err(io_at("archive input"))?;
+    let mut pages = index::Columns::train(&prefix);
+    let columns = index::Columns::from_table(&pages)?;
+    let mut input = prefix.as_slice().chain(input);
     let mut buf = vec![0; BLOCK + MAX_QUERY - 1];
     let mut remaining = position(size)?;
     let mut carried = 0;
     for base in (0..count).step_by(STRIPE) {
         let rows = (count - base).min(STRIPE);
         let width = rows.div_ceil(8);
-        let mut bitmap = vec![0u8; SLOTS * width];
+        let mut bitmap = vec![0u8; index::COLUMNS * width];
         for row in 0..rows {
             let n = remaining.min(buf.len());
             input
@@ -151,17 +144,12 @@ fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Res
             let take = n.min(BLOCK);
             writer.push(&buf[..take])?;
             hashes.extend(blake3(&buf[..take]));
-            for gram in buf[..n].windows(4) {
-                bitmap[slot(gram) * width + row / 8] |= 1 << (row % 8);
-            }
+            columns.insert(&mut bitmap, row, &buf[..n]);
             buf.copy_within(take..n, 0);
             carried = n - take;
             remaining -= take;
         }
-        for page in bitmap.chunks_exact(width * PER_PAGE) {
-            pages.extend(blake3(page));
-        }
-        index.write_all(&bitmap).map_err(io_at(INDEX))?;
+        index::write_stripe(index, &bitmap, width, &mut pages)?;
     }
     if input.read(&mut [0]).map_err(io_at("archive input"))? != 0 {
         return Err(Error::Invalid("input grew while archiving".into()));
@@ -185,7 +173,7 @@ impl Archive {
         tx.publish(INDEX, index, false)?;
         let source = QztFileReader::open_path(dir.join(QZT_FILE))?;
         let manifest = Manifest {
-            format: FORMAT.into(),
+            format: index::FORMAT.into(),
             bytes,
             container_id: source.info().container_id,
             footer: source.footer_checksum()?.value,
@@ -212,33 +200,17 @@ impl Archive {
             ..Default::default()
         };
         let source = QztFileReader::open_read_at_with_limits(Source::from(file), size, limits)?;
-        if manifest.format != FORMAT
-            || source.info().container_id != manifest.container_id
+        if source.info().container_id != manifest.container_id
             || source.info().original_size != manifest.bytes
             || source.footer_checksum()?.value != manifest.footer
         {
             return Err(Error::Invalid("archive identity mismatch".into()));
         }
-        let path = dir.join(INDEX);
-        let (f, len) = regular(&path)?;
-        let index = Source::from(f);
-        let offset = count.div_ceil(8) * SLOTS;
-        let n = (count + count.div_ceil(STRIPE) * PAGES) * 32;
-        if (offset + n) as u64 != len {
-            return Err(Error::Invalid("archive index length mismatch".into()));
-        }
-        let mut table = vec![0; n];
-        index
-            .read_exact_at(offset as u64, &mut table)
-            .map_err(io_at(&path))?;
-        check_hash(&table, manifest.hashes)?;
-        let hashes = table.as_chunks::<32>().0.to_vec();
+        let index = Index::open(dir, count, &manifest.format, manifest.hashes)?;
         Ok(Self {
             source,
             index,
-            path,
             manifest,
-            hashes,
             digest,
         })
     }
@@ -271,7 +243,7 @@ impl Archive {
             .source
             .read_range_with_metrics(start as u64, (end - start) as u64)?;
         for (n, block) in report.bytes.chunks(BLOCK).enumerate() {
-            check_hash(block, self.hashes[start / BLOCK + n])?;
+            check_hash(block, self.index.hashes[start / BLOCK + n])?;
         }
         let m = report.metrics;
         Ok((
@@ -282,38 +254,6 @@ impl Archive {
                 decoded_chunks: m.decoded_chunks,
             },
         ))
-    }
-
-    fn candidates(
-        &self,
-        keys: &[usize],
-        base: usize,
-        count: usize,
-        read: &mut usize,
-    ) -> Result<Vec<u8>> {
-        let width = (count - base).min(STRIPE).div_ceil(8);
-        let mut bits = vec![0xff; width];
-        let mut page = vec![0; PER_PAGE * width];
-        let mut current = None;
-        for &key in keys {
-            let id = key / PER_PAGE;
-            if current != Some(id) {
-                let offset = base / 8 * SLOTS + id * page.len();
-                self.index
-                    .read_exact_at(offset as u64, &mut page)
-                    .map_err(io_at(&self.path))?;
-                *read += page.len();
-                check_hash(&page, self.hashes[count + base / STRIPE * PAGES + id])?;
-                current = Some(id);
-            }
-            for (dst, src) in bits.iter_mut().zip(&page[key % PER_PAGE * width..]) {
-                *dst &= src;
-            }
-            if bits.iter().all(|&b| b == 0) {
-                break;
-            }
-        }
-        Ok(bits)
     }
 
     /// Case-sensitive literal search, in byte order. Reports partial results
@@ -363,7 +303,7 @@ impl Archive {
             hits,
             stop_reason: None,
             blocks_checked: 0,
-            index_open_bytes: self.hashes.len() * 32,
+            index_open_bytes: self.index.open_bytes,
             index_query_bytes: 0,
             work: Work::default(),
         };
@@ -372,7 +312,7 @@ impl Archive {
             .as_bytes()
             .windows(4)
             .step_by((query.len() - 3).div_ceil(32))
-            .map(slot)
+            .map(|gram| self.index.columns.slot(gram))
             .collect();
         keys.sort_unstable();
         keys.dedup();
@@ -380,7 +320,9 @@ impl Archive {
         let digest = blake3(query.as_bytes());
         let size = position(self.manifest.bytes)?;
         for base in (0..count).step_by(STRIPE) {
-            let bits = self.candidates(&keys, base, count, &mut result.index_query_bytes)?;
+            let bits = self
+                .index
+                .candidates(&keys, base, &mut result.index_query_bytes)?;
             let rows = (count - base).min(STRIPE);
             let candidate = |i: usize| bits[i / 8] & (1 << (i % 8)) != 0;
             let mut row = 0;

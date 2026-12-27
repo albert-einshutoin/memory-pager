@@ -53,8 +53,10 @@ garbage collection and secure erasure are outside this preview.
 
 `memory_pager::store::archive::Archive` uses the same exclusive creation
 lock and catalog-last publication as document stores. Its separate
-`memory-pager-archive-v1` catalog binds a QZT stream, its logical length and
-a BLAKE3 digest table for the source blocks and search index pages. Build
+`memory-pager-archive-v2` catalog binds a QZT stream, its logical length and
+a BLAKE3 digest of the source block hashes, column selectors and compressed
+page directory. Existing v1 archives retain read access through the same
+search and verification code. Build
 from one stable regular UTF-8 file in a private directory. Use a new
 destination. See [archive format and limits](eval/archive.md).
 An archive has one byte coordinate space and no Document Index. Its matches
