@@ -95,7 +95,7 @@ fn interrupted_rebuild_keeps_old_catalog_and_indexes() {
             .collect::<HashSet<_>>()
     };
     let before = files();
-    let second = dir.join(&store.catalog.layers[1].evidence.file);
+    let second = dir.join(&store.evidence.catalog.layers[1].evidence.file);
     let bytes = fs::read(&second).unwrap();
     fs::write(&second, b"damaged").unwrap();
     assert!(matches!(

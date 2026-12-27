@@ -4,10 +4,10 @@ mod metadata;
 #[cfg(test)]
 mod tests;
 use super::{
-    DocumentRecord, Embedder, EmbedderInfo, EmbeddingIndex, Error, EvidenceFile, INDEX_FILE,
-    INDEX_FORMAT, INDEX_FORMAT_VERSION, Index, IndexerInfo, PassageRecord, QZT_FILE, Result, Store,
-    build_index, check_documents, checksum_from, collect_documents, evidence, io_at, segment,
-    to_hex, validate_vectors,
+    DocumentRecord, Embedder, EmbedderInfo, EmbeddingIndex, Error, EvidenceFile, EvidenceStore,
+    INDEX_FILE, INDEX_FORMAT, INDEX_FORMAT_VERSION, Index, IndexerInfo, PassageRecord, QZT_FILE,
+    Result, Store, build_index, check_documents, checksum_from, collect_documents, evidence, io_at,
+    segment, to_hex, validate_vectors,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -62,6 +62,13 @@ pub(super) fn now() -> Result<u64> {
 
 fn invalid(message: &str) -> Error {
     Error::UnsupportedIndex(format!("{message}; re-index required"))
+}
+
+// Reindex consumes the catalog and original files. It cannot repair either.
+fn invalid_source(message: &str) -> Error {
+    Error::UnsupportedIndex(format!(
+        "{message}. Check the v3 catalog and original QZT files"
+    ))
 }
 
 pub(super) fn bound(value: usize, max: usize) -> Result<()> {
@@ -177,7 +184,7 @@ impl<'a> Publication<'a> {
             if read_file(&path, bytes.len())? == bytes {
                 return Ok(());
             }
-            return Err(invalid("refusing to replace evidence"));
+            return Err(invalid_source("refusing to replace evidence"));
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io_at(dir))?;
         tmp.write_all(bytes).map_err(io_at(&path))?;
@@ -245,12 +252,18 @@ fn docs(reader: &qzt::QztReader) -> Result<Vec<DocumentRecord>> {
     Ok(records)
 }
 
-fn open_layer(dir: &Path, layer: &Layer, first: bool) -> Result<qzt::QztReader> {
+fn open_layer(
+    dir: &Path,
+    layer: &Layer,
+    first: bool,
+    raw_left: &mut usize,
+) -> Result<qzt::QztReader> {
     let e = &layer.evidence;
     if e.file != evidence_name(&e.file_blake3, first) {
-        return Err(invalid("invalid evidence filename"));
+        return Err(invalid_source("invalid evidence filename"));
     }
-    let bytes = read_file(&dir.join(&e.file), MAX_RAW * 2)?;
+    let bytes = read_file(&dir.join(&e.file), *raw_left)?;
+    *raw_left -= bytes.len();
     check_hash(&bytes, e.file_blake3)?;
     let reader = qzt::QztReader::open(bytes)?;
     if reader.info().container_id != e.container_id {
@@ -260,7 +273,7 @@ fn open_layer(dir: &Path, layer: &Layer, first: bool) -> Result<qzt::QztReader> 
         });
     }
     if reader.info().original_size > MAX_RAW as u64 {
-        return Err(invalid("oversize source"));
+        return Err(invalid_source("oversize source"));
     }
     if docs(&reader)? != layer.documents {
         return Err(Error::DocumentListMismatch("metadata changed".into()));
@@ -412,15 +425,30 @@ impl Catalog {
     }
 
     fn read(dir: &Path) -> Result<Self> {
-        Self::parse(&read_file(&dir.join(INDEX_FILE), MAX_CATALOG)?)
+        Ok(Self::read_pinned(dir, None)?.0)
     }
+
+    fn read_pinned(dir: &Path, pin: Option<[u8; 32]>) -> Result<(Self, Vec<u8>)> {
+        let bytes = read_file(&dir.join(INDEX_FILE), MAX_CATALOG)?;
+        if let Some(expected) = pin {
+            let actual = evidence::blake3(&bytes);
+            if actual != expected {
+                return Err(Error::CatalogMismatch {
+                    expected: to_hex(&expected),
+                    actual: to_hex(&actual),
+                });
+            }
+        }
+        Ok((Self::parse(&bytes)?, bytes))
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self> {
         let catalog: Self = serde_json::from_slice(bytes)?;
         if catalog.format != INDEX_FORMAT
             || catalog.format_version != INDEX_FORMAT_VERSION
             || catalog.layers.is_empty()
         {
-            return Err(invalid("unsupported catalog"));
+            return Err(invalid_source("expected a nonempty v3 catalog"));
         }
         bound(catalog.layers.len(), MAX_LAYERS)?;
         Ok(catalog)
@@ -525,19 +553,19 @@ impl Catalog {
                     .any(|l| l.documents.iter().any(|d| d.doc_id == *id))
             })
         {
-            return Err(invalid("inconsistent retention metadata"));
+            return Err(invalid_source("inconsistent retention metadata"));
         }
         let mut total = 0u64;
         let mut seen = HashSet::new();
         for layer in &self.layers {
             if !seen.insert(layer.evidence.container_id) {
-                return Err(invalid("duplicate container id"));
+                return Err(invalid_source("duplicate container id"));
             }
             for doc in &layer.documents {
                 total = total
                     .checked_add(doc.length)
                     .filter(|&n| n <= MAX_RAW as u64)
-                    .ok_or_else(|| invalid("store exceeds 64 MiB raw limit"))?;
+                    .ok_or_else(|| invalid_source("store exceeds 64 MiB raw limit"))?;
             }
         }
         Ok(())
@@ -557,8 +585,9 @@ impl Catalog {
     fn commit(self, mut tx: Publication<'_>) -> Result<Store> {
         let bytes = serde_json::to_vec(&self)?;
         bound(bytes.len(), MAX_CATALOG)?;
-        let store = Store::from_catalog(tx.dir, self)?;
-        tx.write(INDEX_FILE, &bytes, true)?;
+        let evidence = EvidenceStore::from_catalog(tx.dir, self, bytes)?;
+        let store = Store::from_evidence(evidence)?;
+        tx.write(INDEX_FILE, &store.evidence.catalog_bytes, true)?;
         Ok(store)
     }
 }
@@ -637,21 +666,15 @@ impl Store {
     }
 
     pub fn open_pinned(dir: &Path, pin: Option<[u8; 32]>) -> Result<Self> {
-        let bytes = read_file(&dir.join(INDEX_FILE), MAX_CATALOG)?;
-        if let Some(expected) = pin {
-            check_hash(&bytes, expected)?;
-        }
-        let mut store = Self::from_catalog(dir, Catalog::parse(&bytes)?)?;
-        store.catalog_bytes = bytes;
-        Ok(store)
+        Self::from_evidence(EvidenceStore::open_pinned(dir, pin)?)
     }
 
     pub fn catalog_digest(&self) -> String {
-        to_hex(&evidence::blake3(&self.catalog_bytes))
+        self.evidence.catalog_digest()
     }
 
-    fn from_catalog(dir: &Path, catalog: Catalog) -> Result<Self> {
-        catalog.validate_size()?;
+    fn from_evidence(evidence: EvidenceStore) -> Result<Self> {
+        let catalog = &evidence.catalog;
         let expected = IndexerInfo::lexical();
         if catalog.indexer != expected {
             return Err(Error::IndexerMismatch {
@@ -671,10 +694,7 @@ impl Store {
                 vectors: vec![],
             }),
         };
-        let mut readers = HashMap::new();
-        let mut stores = Vec::new();
         let mut bytes_left = MAX_INDEX;
-        let mut raw_left = MAX_RAW * 2;
         let mut metadata_left = MAX_INDEX;
         let mut index_bytes = 0;
         let at = now()?;
@@ -686,18 +706,10 @@ impl Store {
             }
         }
         for (i, layer) in catalog.layers.iter().enumerate() {
-            let size = fs::metadata(dir.join(evidence_name(&layer.evidence.file_blake3, i == 0)))
-                .map_err(io_at(dir))?
-                .len();
-            raw_left = raw_left
-                .checked_sub(usize::try_from(size).map_err(|_| invalid("size"))?)
-                .ok_or_else(|| invalid("oversize collection"))?;
-            let reader = open_layer(dir, layer, i == 0)?;
-            readers.insert(layer.evidence.container_id, i);
-            let raw = read_file(&dir.join(payload_name(&layer.payload)), bytes_left)?;
+            let raw = read_file(&evidence.dir.join(payload_name(&layer.payload)), bytes_left)?;
             bytes_left -= raw.len();
             index_bytes += raw.len();
-            let part = decode(&raw, layer, &catalog, &mut metadata_left, &mut rows_left)?;
+            let part = decode(&raw, layer, catalog, &mut metadata_left, &mut rows_left)?;
             let active = |id: &String| {
                 owners.get(id) == Some(&i)
                     && !catalog.deleted.contains_key(id)
@@ -716,16 +728,10 @@ impl Store {
                     }
                 }
             }
-
-            stores.push(reader);
         }
         Ok(Self {
-            dir: dir.into(),
+            evidence,
             index,
-            catalog_bytes: serde_json::to_vec(&catalog)?,
-            catalog,
-            readers,
-            stores,
             bm25: std::sync::OnceLock::new(),
             index_bytes,
         })
@@ -780,14 +786,25 @@ impl Store {
 
     /// Reconstruct derived files without consulting any previous index.
     pub fn reindex(dir: &Path, embedder: Option<&dyn Embedder>) -> Result<Self> {
+        Self::reindex_pinned(dir, embedder, None)
+    }
+
+    /// Check the input catalog under the writer lock before rebuilding anything.
+    /// A successful publication may have a different digest.
+    pub fn reindex_pinned(
+        dir: &Path,
+        embedder: Option<&dyn Embedder>,
+        pin: Option<[u8; 32]>,
+    ) -> Result<Self> {
         let mut tx = Publication::new(dir, false)?;
-        let mut catalog = Catalog::read(dir)?;
+        let (mut catalog, _) = Catalog::read_pinned(dir, pin)?;
         catalog.validate_size()?;
+        let mut raw_left = MAX_RAW * 2;
         catalog.indexer = IndexerInfo::lexical();
         catalog.embedder = embedder.map(|e| e.info().clone());
         for i in 0..catalog.layers.len() {
             let mut layer = catalog.layers[i].clone();
-            let reader = open_layer(dir, &layer, i == 0)?;
+            let reader = open_layer(dir, &layer, i == 0, &mut raw_left)?;
             catalog.rebuild_layer(&mut tx, &mut layer, &reader, embedder)?;
             catalog.layers[i] = layer;
         }
@@ -795,16 +812,59 @@ impl Store {
     }
 
     pub fn describe(&self) -> Result<serde_json::Value> {
-        Ok(
-            serde_json::json!({"schema":"memory-pager-info-v1","catalog_blake3":self.catalog_digest(),
-        "catalog":self.catalog,"active_documents":self.index.documents,"passages":self.index.passages.len(),"index_bytes":self.index_bytes}),
-        )
+        Ok(serde_json::json!({
+            "schema": "memory-pager-info-v1",
+            "catalog_blake3": self.catalog_digest(),
+            "catalog": self.evidence.catalog,
+            "active_documents": self.index.documents,
+            "passages": self.index.passages.len(),
+            "index_bytes": self.index_bytes,
+        }))
     }
 
     /// Copy only committed sources and their catalog. Restore by reindexing.
     pub fn backup(&self, destination: &Path) -> Result<()> {
+        self.evidence.backup(destination)
+    }
+}
+
+impl EvidenceStore {
+    /// Validate the catalog and every original container without opening
+    /// any search payload. The optional pin covers the exact catalog bytes.
+    pub fn open_pinned(dir: &Path, pin: Option<[u8; 32]>) -> Result<Self> {
+        let (catalog, bytes) = Catalog::read_pinned(dir, pin)?;
+        Self::from_catalog(dir, catalog, bytes)
+    }
+
+    fn from_catalog(dir: &Path, catalog: Catalog, catalog_bytes: Vec<u8>) -> Result<Self> {
+        catalog.validate_size()?;
+        let mut raw_left = MAX_RAW * 2;
+        let mut readers = HashMap::new();
+        let mut stores = Vec::with_capacity(catalog.layers.len());
+        for (i, layer) in catalog.layers.iter().enumerate() {
+            stores.push(open_layer(dir, layer, i == 0, &mut raw_left)?);
+            readers.insert(layer.evidence.container_id, i);
+        }
+        Ok(Self {
+            dir: dir.into(),
+            catalog,
+            catalog_bytes,
+            readers,
+            stores,
+        })
+    }
+
+    /// Digest of this snapshot, including any whitespace in the catalog.
+    pub fn catalog_digest(&self) -> String {
+        to_hex(&evidence::blake3(&self.catalog_bytes))
+    }
+
+    /// Verify each QZT layer and copy its original bytes, publishing the
+    /// unchanged catalog last. Reindex the destination before searching.
+    pub fn backup(&self, destination: &Path) -> Result<()> {
         let mut tx = Publication::new(destination, true)?;
-        for layer in &self.catalog.layers {
+        for (layer, reader) in self.catalog.layers.iter().zip(&self.stores) {
+            reader.verify(qzt::VerifyLevel::Deep)?;
             let bytes = read_file(&self.dir.join(&layer.evidence.file), MAX_RAW * 2)?;
             check_hash(&bytes, layer.evidence.file_blake3)?;
             tx.write(&layer.evidence.file, &bytes, false)?;

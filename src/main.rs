@@ -9,7 +9,7 @@ use memory_pager::budget::Measure;
 use memory_pager::context::DEFAULT_MAX_CANDIDATES;
 use memory_pager::embed::{self, DEFAULT_EMBEDDER, Embedder, EmbedderInfo};
 use memory_pager::{
-    Chars, ContextOptions, Ranker, Selection, Store, Utf8Bytes, assemble_selected,
+    Chars, ContextOptions, EvidenceStore, Ranker, Selection, Store, Utf8Bytes, assemble_selected,
     evidence::from_hex,
 };
 
@@ -26,7 +26,7 @@ struct Cli {
     /// (see scripts/fetch-model.sh). Nothing is downloaded at run time.
     #[arg(long, global = true, env = "MEMORY_PAGER_MODELS")]
     models_dir: Option<PathBuf>,
-    /// Require this trusted BLAKE3 of catalog.json for read commands.
+    /// Require this trusted BLAKE3 of the input catalog for reads or reindex.
     #[arg(long, global = true)]
     expected_catalog_blake3: Option<String>,
     #[command(subcommand)]
@@ -59,11 +59,11 @@ enum Command {
     Update(Change),
     /// Hide an id from future searches. Original bytes remain verifiable.
     Delete { doc_id: String },
-    /// Copy the catalog and all evidence. Run reindex at the destination.
+    /// Copy the catalog and all evidence without using search indexes.
     Backup { destination: PathBuf },
     /// Show identities, revisions, counts and retention metadata as JSON.
     Info,
-    /// Deep-check evidence or verify one JSON `EvidenceRef` file.
+    /// Check the whole store, or verify one JSON reference using only original evidence.
     Verify { reference: Option<PathBuf> },
     /// Print the registered download pins for scripts/fetch-model.sh.
     ModelFiles { name: String },
@@ -292,6 +292,7 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
         && !matches!(
             cli.command,
             Command::Info
+                | Command::Reindex { .. }
                 | Command::Verify { .. }
                 | Command::Backup { .. }
                 | Command::Query { .. }
@@ -299,7 +300,7 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 | Command::Batch(_)
         )
     {
-        return Err("--expected-catalog-blake3 only applies to read commands".into());
+        return Err("--expected-catalog-blake3 only applies to reads and reindex".into());
     }
     Ok(pin)
 }
@@ -345,7 +346,10 @@ fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Reindex { embedder } => {
             let model = load_embedder(&embedder, models)?;
-            print_summary("re-indexed", &Store::reindex(dir, model.as_deref())?);
+            print_summary(
+                "re-indexed",
+                &Store::reindex_pinned(dir, model.as_deref(), pin)?,
+            );
         }
         Command::Add(change) | Command::Update(change) => {
             let (_, model) = query_embedder(&open()?, None, &change.expected, models)?;
@@ -366,9 +370,11 @@ fn run(cli: Cli) -> CliResult<()> {
             "active after logical deletion:",
             &Store::delete(dir, &doc_id)?,
         ),
-        Command::Backup { destination } => open()?.backup(&destination)?,
+        Command::Backup { destination } => {
+            EvidenceStore::open_pinned(dir, pin)?.backup(&destination)?;
+        }
         Command::Info => println!("{}", serde_json::to_string_pretty(&open()?.describe()?)?),
-        Command::Verify { reference } => verify(&open()?, reference.as_deref())?,
+        Command::Verify { reference } => verify(dir, pin, reference.as_deref())?,
         Command::Query {
             query,
             top_k,
@@ -398,28 +404,35 @@ fn run(cli: Cli) -> CliResult<()> {
     Ok(())
 }
 
-fn verify(store: &Store, reference: Option<&Path>) -> CliResult<()> {
-    if let Some(path) = reference {
-        let mut bytes = vec![];
-        std::fs::File::open(path)?
-            .take(16385)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 16384 {
-            return Err("expected a reference up to 16 KiB".into());
-        }
-        let evidence = serde_json::from_slice(&bytes)?;
-        let bytes = store.verify(&evidence)?;
-        println!(
-            "{}",
-            serde_json::json!({"verified":true,"evidence":evidence,"length":bytes.len()})
-        );
-    } else {
+fn verify(dir: &Path, pin: Option<[u8; 32]>, reference: Option<&Path>) -> CliResult<()> {
+    let Some(path) = reference else {
+        let store = Store::open_pinned(dir, pin)?;
         store.verify_all()?;
         println!(
             "{}",
             serde_json::json!({"verified":true,"catalog_blake3":store.catalog_digest()})
         );
+        return Ok(());
+    };
+    let store = EvidenceStore::open_pinned(dir, pin)?;
+    let mut bytes = vec![];
+    std::fs::File::open(path)?
+        .take(16385)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 16384 {
+        return Err("expected a reference up to 16 KiB".into());
     }
+    let evidence = serde_json::from_slice(&bytes)?;
+    let bytes = store.verify(&evidence)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "verified": true,
+            "evidence": evidence,
+            "length": bytes.len(),
+            "catalog_blake3": store.catalog_digest(),
+        })
+    );
     Ok(())
 }
 

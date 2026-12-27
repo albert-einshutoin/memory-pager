@@ -1,6 +1,7 @@
 //! Public product flows with synthetic local stores. No model download.
 use memory_pager::{
-    ContextOptions, HashEmbedder, Ranker, Selection, Status, Store, Utf8Bytes, assemble_selected,
+    ContextOptions, EvidenceStore, HashEmbedder, Ranker, Selection, Status, Store, Utf8Bytes,
+    assemble_selected,
     evidence::{blake3, from_hex},
     store::{INDEX_FILE, QZT_FILE},
 };
@@ -214,7 +215,10 @@ fn revisions_tombstones_and_restore_keep_exact_originals() {
     assert!(revise(Some("missing")).is_err());
     assert!(Store::add(&dir, &file, None, false, None, None, &[]).is_err());
     let changed = revise(Some("sub/a")).unwrap();
-    assert!(Store::open_pinned(&dir, Some(pin)).is_err());
+    assert!(matches!(
+        Store::open_pinned(&dir, Some(pin)),
+        Err(memory_pager::Error::CatalogMismatch { .. })
+    ));
     assert_eq!(
         changed.verify(&changed.document_ref("a").unwrap()).unwrap(),
         b"unrelated"
@@ -289,10 +293,16 @@ fn exclusions_import_and_expiration_are_fail_closed() {
         object.as_object_mut().unwrap().remove(field).unwrap();
         let bytes = serde_json::to_vec(&broken).unwrap();
         fs::write(&path, &bytes).unwrap();
+        assert!(EvidenceStore::open_pinned(&store, Some(blake3(&bytes))).is_err());
         assert!(Store::open(&store).is_err());
         assert!(Store::reindex(&store, None).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
+    state["format_version"] = 99.into();
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let err = EvidenceStore::open_pinned(&store, None).err().unwrap();
+    assert!(err.to_string().contains("v3 catalog"));
+    assert!(!err.to_string().contains("re-index required"));
 }
 
 #[test]
@@ -314,6 +324,11 @@ fn failed_backup_does_not_leave_uncommitted_evidence() {
     );
     let bytes = fs::read(&path).unwrap();
     fs::write(&path, "corrupt").unwrap();
+    let pin = from_hex(&store.catalog_digest()).unwrap();
+    assert!(matches!(
+        EvidenceStore::open_pinned(&dir, Some(pin)),
+        Err(memory_pager::Error::StoreIdentityMismatch { .. })
+    ));
     assert!(store.backup(&out).is_err());
     assert!(!out.join(QZT_FILE).exists());
     assert!(!out.join(INDEX_FILE).exists());
@@ -327,6 +342,94 @@ fn cli(store: &Path) -> Command {
         .arg("--store")
         .arg(store);
     cmd
+}
+
+#[test]
+fn pinned_recovery_and_historical_refs_do_not_need_search_indexes() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("store");
+    let backup = root.path().join("backup");
+    let input = root.path().join("note");
+    fs::write(&input, "first version").unwrap();
+    let store = Store::ingest(&input, &dir, None).unwrap();
+    let reference = store.document_ref("note").unwrap();
+    let path = root.path().join("ref.json");
+    fs::write(&path, serde_json::to_vec(&reference).unwrap()).unwrap();
+    let stale = store.catalog_digest();
+    fs::write(&input, "revised").unwrap();
+    Store::add(&dir, &input, None, true, Some("note"), None, &[]).unwrap();
+    let store = Store::delete(&dir, "note").unwrap();
+    let pin = store.catalog_digest();
+    let catalog = fs::read(dir.join(INDEX_FILE)).unwrap();
+    let info = store.describe().unwrap();
+    let index = info["catalog"]["layers"][0]["payload"].as_str().unwrap();
+    fs::write(dir.join(format!("index-{index}.bin")), b"truncated").unwrap();
+
+    let pinned = |dir: &Path, digest: &str| {
+        let mut cmd = cli(dir);
+        cmd.args(["--expected-catalog-blake3", digest]);
+        cmd
+    };
+    for args in [&["verify"][..], &["query", "first"]] {
+        let out = pinned(&dir, &pin).args(args).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("index"));
+    }
+    let copy = |digest| {
+        pinned(&dir, digest)
+            .arg("backup")
+            .arg(&backup)
+            .output()
+            .unwrap()
+    };
+    assert!(!copy(&stale).status.success());
+    assert!(!backup.exists());
+    let out = copy(&pin);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read(backup.join(INDEX_FILE)).unwrap(), catalog);
+    assert!(Store::open(&backup).is_err());
+    for source in [&dir, &backup] {
+        let check = |digest| {
+            pinned(source, digest)
+                .arg("verify")
+                .arg(&path)
+                .output()
+                .unwrap()
+        };
+        let out = check(&pin);
+        assert!(out.status.success(), "{out:?}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["catalog_blake3"], pin);
+        assert_eq!(result["length"], reference.length);
+        assert!(!check(&stale).status.success());
+    }
+    let mut forged = reference.clone();
+    forged.blake3[0] ^= 1;
+    let evidence = EvidenceStore::open_pinned(&backup, Some(blake3(&catalog))).unwrap();
+    assert!(evidence.verify(&forged).is_err());
+    let rebuild = |digest| {
+        pinned(&backup, digest)
+            .args(["reindex", "--embedder", "none"])
+            .output()
+            .unwrap()
+    };
+    let rejected = rebuild(&stale);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("catalog"));
+    assert_eq!(fs::read(backup.join(INDEX_FILE)).unwrap(), catalog);
+    assert!(fs::read_dir(&backup).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("index-")
+    }));
+    let out = rebuild(&pin);
+    assert!(out.status.success(), "{out:?}");
+    let restored = Store::open(&backup).unwrap();
+    restored.verify_all().unwrap();
+    assert!(restored.document_ref("note").is_err());
+    assert_eq!(restored.verify(&reference).unwrap(), b"first version");
+    assert_eq!(fs::read(dir.join(INDEX_FILE)).unwrap(), catalog);
 }
 
 #[test]

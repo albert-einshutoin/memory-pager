@@ -23,4 +23,4 @@ pub use context::{
 pub use embed::{Embedder, EmbedderInfo, HashEmbedder, TextKind};
 pub use error::{Error, Result};
 pub use evidence::EvidenceRef;
-pub use store::{Hit, Ranker, Store};
+pub use store::{EvidenceStore, Hit, Ranker, Store};
