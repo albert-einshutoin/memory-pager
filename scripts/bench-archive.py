@@ -111,6 +111,7 @@ def verify_stream(output, expected, query, pin, name):
     require(result["hits"] == total and result["stop_reason"] is None, name)
     require(result["catalog_blake3"] == pin, "wrong snapshot")
     require(result["status"] == ("evidence" if total else "unknown"), name)
+    require(result["work"]["decoded_bytes"] <= SIZE, f"excessive decoding for {name}")
     require(hit_blocks <= result["blocks_checked"] <= (SIZE + 65535) // 65536, name)
     if name in ("identity", "adenine", "tion"):
         require(result["blocks_checked"] > 256, f"did not exceed candidate limit for {name}")

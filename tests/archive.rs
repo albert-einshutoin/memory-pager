@@ -89,6 +89,8 @@ fn split_columns_prune_a_known_collision_and_reopen_v1() {
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.hits[0].offset, pos as u64);
         assert_eq!(result.blocks_checked, 1);
+        let (_, single) = current.read(pos as u64, 1).unwrap();
+        assert_eq!(result.work.decoded_chunks, single.decoded_chunks);
     }
     drop(current);
 
@@ -286,6 +288,7 @@ fn unverified_candidates_never_turn_into_matches_or_a_claim_of_absence() {
     let a = Archive::build(&input, &dir.path().join("store")).unwrap();
     let result = a.search("abcdef", 1).unwrap();
     assert_eq!(result.status, Status::CandidateLimit);
+    assert!(result.work.decoded_bytes <= a.source_bytes());
     assert_eq!(result.stop_reason, Some("candidate_limit"));
     assert!(result.hits.is_empty());
     let hit = a.search("uvwxyz", 1).unwrap();
@@ -302,6 +305,7 @@ fn unverified_candidates_never_turn_into_matches_or_a_claim_of_absence() {
         .unwrap();
     assert_eq!(all.hits, 1);
     assert_eq!(all.blocks_checked, 257);
+    assert_eq!(all.work.decoded_bytes, a.source_bytes());
     assert_eq!(all.status, Status::Evidence);
     assert_eq!(all.stop_reason, None);
     let early = a
@@ -324,7 +328,7 @@ fn unverified_candidates_never_turn_into_matches_or_a_claim_of_absence() {
 fn streaming_keeps_overlaps_across_runs_and_propagates_output_failure() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("source");
-    // Adjacent candidates spanning a coalesced read, including starts in its lookahead.
+    // Starts on both sides of a block boundary, including its lookahead.
     let size = 16 * BLOCK + 3;
     let mut bytes = vec![b' '; size];
     for block in bytes.chunks_mut(BLOCK).take(16) {
@@ -342,6 +346,7 @@ fn streaming_keeps_overlaps_across_runs_and_propagates_output_failure() {
         .unwrap();
     assert!(want.next().is_none());
     assert_eq!(summary.hits, 15 + BLOCK + 3);
+    assert_eq!(summary.work.decoded_bytes, archive.source_bytes());
     assert_eq!(summary.stop_reason, None);
     let mut calls = 0;
     let failed = archive.search_all("aaaa", |_| {

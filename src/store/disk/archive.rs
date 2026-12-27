@@ -68,6 +68,73 @@ pub struct Work {
     pub decoded_chunks: u64,
 }
 
+impl Work {
+    fn record(&mut self, metrics: qzt::RangeReadMetrics) {
+        self.decoded_bytes += metrics.decoded_bytes;
+        self.compressed_bytes += metrics.compressed_bytes;
+        self.decoded_chunks += metrics.decoded_chunks;
+    }
+}
+
+/// A forward-only window for one search. The end of a QZT chunk can
+/// extend past the last verified logical block. Never search that tail
+/// until the covering block has passed its own catalog hash check.
+#[derive(Default)]
+struct Window {
+    start: usize,
+    verified: usize,
+    bytes: Vec<u8>,
+    work: Work,
+}
+
+impl Window {
+    fn cover(&mut self, archive: &Archive, end: usize) -> Result<()> {
+        if self.verified >= end {
+            return Ok(());
+        }
+        let next = self.start + self.bytes.len();
+        if next < end {
+            // The pinned pre.9 reader caches chunks within one range call.
+            // Use its validated table to keep the rest of the final chunk
+            // across calls. QZT still performs the decoding and verification.
+            let chunks = &archive.source.skeleton_details().chunk_entries;
+            let count = chunks.partition_point(|chunk| chunk.logical_offset < end as u64);
+            let chunk_end = chunks[..count]
+                .last()
+                .and_then(|c| c.logical_offset.checked_add(c.uncompressed_size))
+                .filter(|&last| last >= end as u64 && last <= archive.source_bytes())
+                .ok_or_else(|| Error::Invalid("missing archive chunk".into()))?;
+            let report = archive
+                .source
+                .read_range_with_metrics(next as u64, chunk_end - next as u64)?;
+            self.work.record(report.metrics);
+            self.bytes.extend_from_slice(&report.bytes);
+        }
+        let from = self.verified.max(self.start);
+        archive.check_blocks(from, &self.bytes[from - self.start..end - self.start])?;
+        self.verified = end;
+        Ok(())
+    }
+
+    fn candidate(&mut self, archive: &Archive, offset: usize, query: &[u8]) -> Result<&[u8]> {
+        let skip = (offset - self.start).min(self.bytes.len());
+        self.bytes.drain(..skip);
+        self.start = offset;
+        let size = position(archive.source_bytes())?;
+        let end = (offset + BLOCK).min(size);
+        self.cover(archive, end)?;
+        // A crossing match must start in the final query.len() - 1 bytes.
+        // Prove that it cannot start there before skipping the next block.
+        if end < size
+            && memchr::memchr(query[0], &self.bytes[BLOCK + 1 - query.len()..BLOCK]).is_some()
+        {
+            self.cover(archive, (end + BLOCK).min(size))?;
+            return Ok(&self.bytes[..(size - offset).min(BLOCK + query.len() - 1)]);
+        }
+        Ok(&self.bytes[..end - offset])
+    }
+}
+
 /// A bounded search retains its matches, including when no matches are found.
 pub type Search = SearchReport<Vec<Match>>;
 
@@ -242,18 +309,20 @@ impl Archive {
         let report = self
             .source
             .read_range_with_metrics(start as u64, (end - start) as u64)?;
-        for (n, block) in report.bytes.chunks(BLOCK).enumerate() {
-            check_hash(block, self.index.hashes[start / BLOCK + n])?;
-        }
-        let m = report.metrics;
+        self.check_blocks(start, &report.bytes)?;
+        let mut work = Work::default();
+        work.record(report.metrics);
         Ok((
             report.bytes[pos - start..pos - start + length].to_vec(),
-            Work {
-                decoded_bytes: m.decoded_bytes,
-                compressed_bytes: m.compressed_bytes,
-                decoded_chunks: m.decoded_chunks,
-            },
+            work,
         ))
+    }
+
+    fn check_blocks(&self, start: usize, bytes: &[u8]) -> Result<()> {
+        for (n, block) in bytes.chunks(BLOCK).enumerate() {
+            check_hash(block, self.index.hashes[start / BLOCK + n])?;
+        }
+        Ok(())
     }
 
     /// Case-sensitive literal search, in byte order. Reports partial results
@@ -318,17 +387,13 @@ impl Archive {
         keys.dedup();
         let finder = memchr::memmem::Finder::new(query.as_bytes());
         let digest = blake3(query.as_bytes());
-        let size = position(self.manifest.bytes)?;
-        for base in (0..count).step_by(STRIPE) {
-            let bits = self
-                .index
-                .candidates(&keys, base, &mut result.index_query_bytes)?;
+        let mut probe = self.index.probe(&keys);
+        let mut window = Window::default();
+        'stripes: for base in (0..count).step_by(STRIPE) {
+            let bits = probe.candidates(base, &mut result.index_query_bytes)?;
             let rows = (count - base).min(STRIPE);
-            let candidate = |i: usize| bits[i / 8] & (1 << (i % 8)) != 0;
-            let mut row = 0;
-            while row < rows {
-                if !candidate(row) {
-                    row += 1;
+            for row in 0..rows {
+                if bits[row / 8] & (1 << (row % 8)) == 0 {
                     continue;
                 }
                 if Some(result.blocks_checked) == candidate_limit {
@@ -336,24 +401,11 @@ impl Archive {
                     if result.status == Status::Unknown {
                         result.status = Status::CandidateLimit;
                     }
-                    return Ok(result);
+                    break 'stripes;
                 }
                 let offset = (base + row) * BLOCK;
-                // Coalesce consecutive candidates only for exhaustive reads.
-                // Reserve space for lookahead so each start belongs to one run.
-                let mut run = 1;
-                if candidate_limit.is_none() {
-                    while run < MAX_RANGE / BLOCK - 1 && row + run < rows && candidate(row + run) {
-                        run += 1;
-                    }
-                }
-                let length = (size - offset).min(run * BLOCK + query.len() - 1);
-                let (text, work) = self.read(offset as u64, length)?;
-                row += run;
-                result.blocks_checked += run;
-                result.work.decoded_bytes += work.decoded_bytes;
-                result.work.compressed_bytes += work.compressed_bytes;
-                result.work.decoded_chunks += work.decoded_chunks;
+                let text = window.candidate(self, offset, query.as_bytes())?;
+                result.blocks_checked += 1;
                 let mut start = 0;
                 while let Some(delta) = finder.find(&text[start..]) {
                     let pos = start + delta;
@@ -364,13 +416,35 @@ impl Archive {
                     };
                     if !accept(&mut result.hits, hit)? {
                         result.stop_reason = Some("hit_limit");
-                        return Ok(result);
+                        break 'stripes;
                     }
                     result.status = Status::Evidence;
                     start = pos + 1;
                 }
             }
         }
+        result.work = window.work;
         Ok(result)
     }
+}
+
+#[test]
+fn cached_chunk_tail_requires_its_own_verified_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let mut bytes = vec![b'x'; 2 * BLOCK];
+    bytes[..4].copy_from_slice(b"head");
+    bytes[BLOCK - 1..BLOCK + 3].copy_from_slice(b"edge");
+    bytes[BLOCK + 3..BLOCK + 7].copy_from_slice(b"head");
+    fs::write(&input, bytes).unwrap();
+    let mut archive = Archive::build(&input, &dir.path().join("store")).unwrap();
+    archive.index.hashes[1][0] ^= 1;
+    let mut hits = Vec::new();
+    let result = archive.search_all("head", |hit| {
+        hits.push(hit.offset);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(hits, [0]);
+    assert!(archive.search("edge", 1).is_err());
 }
