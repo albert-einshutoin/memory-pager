@@ -72,11 +72,16 @@ pub struct Work {
     pub decoded_chunks: u64,
 }
 
+/// A bounded search retains its matches, including when no matches are found.
+pub type Search = SearchReport<Vec<Match>>;
+
+/// Bounded search returns a vector of matches. Streaming search returns their count.
 #[derive(Debug, Serialize)]
-pub struct Search {
+#[serde(rename = "Search")]
+pub struct SearchReport<Hits> {
     pub catalog_blake3: String,
     pub status: Status,
-    pub hits: Vec<Match>,
+    pub hits: Hits,
     pub stop_reason: Option<&'static str>,
     pub blocks_checked: usize,
     /// Digest table loaded once per open archive.
@@ -314,16 +319,48 @@ impl Archive {
     /// Case-sensitive literal search, in byte order. Reports partial results
     /// explicitly when the output or verification budget is exhausted.
     pub fn search(&self, query: &str, limit: usize) -> Result<Search> {
-        if !(4..=MAX_QUERY).contains(&query.len()) || !(1..=1024).contains(&limit) {
-            return Err(Error::Invalid(
-                "expected 4..4096 query bytes and 1..1024 hits".into(),
-            ));
+        if !(1..=1024).contains(&limit) {
+            return Err(Error::Invalid("expected 1..1024 hits".into()));
+        }
+        self.scan(query, Some(MAX_CANDIDATES), Vec::new(), |hits, hit| {
+            if hits.len() == limit {
+                return Ok(false);
+            }
+            hits.push(hit);
+            Ok(true)
+        })
+    }
+
+    /// Deliver every verified match, including overlaps, in increasing byte order.
+    /// Only a successful return certifies completion. On error the consumer may
+    /// have received a prefix. A common query can touch every candidate block.
+    pub fn search_all(
+        &self,
+        query: &str,
+        mut emit: impl FnMut(Match) -> std::io::Result<()>,
+    ) -> Result<SearchReport<usize>> {
+        self.scan(query, None, 0, |total, hit| {
+            emit(hit).map_err(io_at("archive match output"))?;
+            *total += 1;
+            Ok(true)
+        })
+    }
+
+    fn scan<H>(
+        &self,
+        query: &str,
+        candidate_limit: Option<usize>,
+        hits: H,
+        mut accept: impl FnMut(&mut H, Match) -> Result<bool>,
+    ) -> Result<SearchReport<H>> {
+        if !(4..=MAX_QUERY).contains(&query.len()) {
+            return Err(Error::Invalid("expected 4..4096 query bytes".into()));
         }
         let count = blocks(self.manifest.bytes)?;
-        let mut result = Search {
+        let mut result = SearchReport {
             catalog_blake3: self.catalog_digest(),
             status: Status::Unknown,
-            hits: vec![],
+            hits,
             stop_reason: None,
             blocks_checked: 0,
             index_open_bytes: self.hashes.len() * 32,
@@ -344,36 +381,49 @@ impl Archive {
         let size = position(self.manifest.bytes)?;
         for base in (0..count).step_by(STRIPE) {
             let bits = self.candidates(&keys, base, count, &mut result.index_query_bytes)?;
-            for row in 0..(count - base).min(STRIPE) {
-                if bits[row / 8] & (1 << (row % 8)) == 0 {
+            let rows = (count - base).min(STRIPE);
+            let candidate = |i: usize| bits[i / 8] & (1 << (i % 8)) != 0;
+            let mut row = 0;
+            while row < rows {
+                if !candidate(row) {
+                    row += 1;
                     continue;
                 }
-                if result.blocks_checked == MAX_CANDIDATES {
+                if Some(result.blocks_checked) == candidate_limit {
                     result.stop_reason = Some("candidate_limit");
-                    if result.hits.is_empty() {
+                    if result.status == Status::Unknown {
                         result.status = Status::CandidateLimit;
                     }
                     return Ok(result);
                 }
                 let offset = (base + row) * BLOCK;
-                let length = (size - offset).min(BLOCK + query.len() - 1);
+                // Coalesce consecutive candidates only for exhaustive reads.
+                // Reserve space for lookahead so each start belongs to one run.
+                let mut run = 1;
+                if candidate_limit.is_none() {
+                    while run < MAX_RANGE / BLOCK - 1 && row + run < rows && candidate(row + run) {
+                        run += 1;
+                    }
+                }
+                let length = (size - offset).min(run * BLOCK + query.len() - 1);
                 let (text, work) = self.read(offset as u64, length)?;
-                result.blocks_checked += 1;
+                row += run;
+                result.blocks_checked += run;
                 result.work.decoded_bytes += work.decoded_bytes;
                 result.work.compressed_bytes += work.compressed_bytes;
                 result.work.decoded_chunks += work.decoded_chunks;
                 let mut start = 0;
                 while let Some(delta) = finder.find(&text[start..]) {
                     let pos = start + delta;
-                    if result.hits.len() == limit {
-                        result.stop_reason = Some("hit_limit");
-                        return Ok(result);
-                    }
-                    result.hits.push(Match {
+                    let hit = Match {
                         offset: (offset + pos) as u64,
                         length: query.len(),
                         blake3: digest,
-                    });
+                    };
+                    if !accept(&mut result.hits, hit)? {
+                        result.stop_reason = Some("hit_limit");
+                        return Ok(result);
+                    }
                     result.status = Status::Evidence;
                     start = pos + 1;
                 }

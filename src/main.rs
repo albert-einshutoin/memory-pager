@@ -22,6 +22,9 @@ enum ArchiveAction {
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Stream every match as JSON Lines and end with a summary.
+        #[arg(long, conflicts_with = "limit")]
+        all: bool,
     },
     /// Write exactly LENGTH verified bytes starting at OFFSET to stdout.
     Read { offset: u64, length: usize },
@@ -39,11 +42,20 @@ fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResul
                 serde_json::json!({"catalog_blake3":store.catalog_digest(),"source_bytes":store.source_bytes()})
             );
         }
-        ArchiveAction::Search { query, limit } => {
-            println!(
-                "{}",
-                serde_json::to_string(&open()?.search(&query, limit)?)?
-            );
+        ArchiveAction::Search { query, limit, all } => {
+            let store = open()?;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            if all {
+                let summary = store.search_all(&query, |hit| {
+                    serde_json::to_writer(&mut out, &hit)?;
+                    writeln!(out)
+                })?;
+                serde_json::to_writer(&mut out, &serde_json::json!({"summary": summary}))?;
+            } else {
+                serde_json::to_writer(&mut out, &store.search(&query, limit)?)?;
+            }
+            writeln!(out)?;
+            out.flush()?;
         }
         ArchiveAction::Read { offset, length } => {
             let (bytes, _) = open()?.read(offset, length)?;

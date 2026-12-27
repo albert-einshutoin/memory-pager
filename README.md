@@ -39,12 +39,16 @@ archive=$(mktemp -d)
 printf 'cache ready\nworker finished\n' > "$archive/log.txt"
 "$mp" --store "$archive/data" archive build "$archive/log.txt"
 "$mp" --store "$archive/data" archive search 'worker'
+"$mp" --store "$archive/data" archive search --all 'worker'
 "$mp" --store "$archive/data" archive read 12 6
 ```
 
 The last command emits exactly `worker`. Offsets and lengths are bytes.
 Search is literal, case-sensitive and accepts 4–4,096 bytes. Inspect
-`stop_reason` for partial results. Keep the build receipt's `catalog_blake3`
+`stop_reason` for partial results in a bounded search. Use `--all` to stream
+every occurrence, including overlaps, as JSON Lines in byte order. Require a
+successful exit and a final `summary.hits` equal to the number of matches
+received. Keep the build receipt's `catalog_blake3`
 separately and pass `--expected-catalog-blake3 HEX` on searches and reads.
 The [archive guide and measurements](docs/eval/archive.md) cover limits,
 memory and checks. Use ordinary ingest for ranked multi-document search.
