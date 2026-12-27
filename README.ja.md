@@ -48,6 +48,8 @@ printf '%s\n' '"ストレージの空きがなくなった"' '"契約更新の�
 
 `AB-12` のような識別子の一部は、大文字・小文字や記号を原文と同じにして検索します。lexical と hybrid は検証した原文で連続して一致する箇所だけを採用します。結果がある場合も `candidates_capped` が真なら候補を調べ切れていません。
 
+`INFO worker 123 paused` のようなログは `INFO worker paused` でも探せます。lexical と hybrid は、数字を含む項目を除き、残りの語順と記号が一致する原文の行を優先します。対象は英字を含む項目が2つ以上ある ASCII の検索語です。同じ文面が繰り返される場合は、時刻や ID を加えて絞り込んでください。複数の候補を調べるには `--selection all` と大きめの予算を指定します。[部分一致の評価結果](docs/eval/product.md#partial-log-messages)も参照してください。
+
 `context --json` の `rendered` が予算を適用した文字列です。既定は UTF-8 バイト数、`--token-counter chars` は Unicode スカラー数、`--tokenizer PATH` は受け手のローカル tokenizer.json によるトークン数です。指示文、質問、特殊トークン、回答枠、JSON 全体は別に見積もります。
 
 既定の `focused` は最大3件です。複数資料の調査は `--selection diverse`、予算を増やしても先頭の選択を維持する場合は `prefix`、弱い候補も含めて確認する場合は `all` を指定します。`--stop-on-verbatim` は本文に検索語全体が含まれた時点で止まるため、同じ語を含む別の資料で止まることがあります。

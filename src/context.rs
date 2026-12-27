@@ -300,7 +300,7 @@ fn prepare(
 ) -> Result<crate::store::Candidates> {
     let lazy = selection == Selection::Verbatim;
     let mut result = if lazy {
-        let (hits, capped) = store.ranked(query, limit, ranker)?;
+        let (hits, capped) = store.ranked(query, limit, ranker, None)?;
         crate::store::Candidates {
             rows: hits.into_iter().map(|h| (h, String::new())).collect(),
             capped,

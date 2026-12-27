@@ -45,7 +45,7 @@ pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 const SEPARATORS: &[u8] = b"-_.:/";
-const MAX_GRAM_PROBES: usize = 65_536;
+const MAX_POSTING_PROBES: usize = 65_536;
 
 fn id_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || SEPARATORS.contains(&b)
@@ -76,6 +76,41 @@ pub(crate) fn identifier(text: &str) -> bool {
             || bytes.len() >= 5 && bytes.windows(3).any(|w| w.iter().all(u8::is_ascii_digit)))
 }
 
+fn has_digit(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_digit())
+}
+
+// Do not throw away a timestamp or id the user supplied. Require two
+// words so punctuation alone cannot suggest a matching message.
+pub(crate) fn partial_message(query: &str) -> Option<&str> {
+    if query.len() > crate::segment::MAX_PASSAGE_BYTES
+        || !query.is_ascii()
+        || has_digit(query)
+        || query.contains(['\r', '\n'])
+    {
+        return None;
+    }
+    query
+        .split_ascii_whitespace()
+        .filter(|s| s.bytes().any(|b| b.is_ascii_alphabetic()))
+        .nth(1)?;
+    Some(query)
+}
+
+pub(crate) fn matches_message(text: &str, query: &str) -> bool {
+    text.lines().any(|line| {
+        let mut expected = query.split_ascii_whitespace();
+        line.is_ascii()
+            && !line.contains('\r')
+            && has_digit(line)
+            && line
+                .split_ascii_whitespace()
+                .filter(|s| !has_digit(s))
+                .all(|s| expected.next().is_some_and(|q| s.eq_ignore_ascii_case(q)))
+            && expected.next().is_none()
+    })
+}
+
 /// Term counts for one passage, sorted for deterministic serialisation.
 pub fn term_counts(text: &str) -> BTreeMap<String, u32> {
     counts(tokenize(text).chain(fragments(text)))
@@ -85,6 +120,15 @@ fn counts(terms: impl Iterator<Item = String>) -> BTreeMap<String, u32> {
     terms.fold(BTreeMap::new(), |mut m, t| {
         *m.entry(t).or_insert(0) += 1;
         m
+    })
+}
+
+type Posting<'a> = (&'a [(usize, u32)], u32);
+
+fn in_all(lists: &[Posting<'_>], id: usize) -> bool {
+    lists.iter().all(|&(list, min)| {
+        list.binary_search_by_key(&id, |(i, _)| *i)
+            .is_ok_and(|pos| list[pos].1 >= min)
     })
 }
 
@@ -146,6 +190,41 @@ impl<'a> Bm25<'a> {
         self.rank_live(query, usize::MAX, |_| true).0
     }
 
+    // The same postings support ordered message searches without adding
+    // stored terms. Check the rarest list backwards for later occurrences.
+    pub(crate) fn later_candidates(
+        &self,
+        message: &str,
+        eligible: impl Fn(usize) -> bool,
+        limit: usize,
+    ) -> Vec<usize> {
+        let terms = counts(tokenize(message));
+        let Some(lists) = self.lists(terms) else {
+            return vec![];
+        };
+        let Some(&(first, required)) = lists.first() else {
+            return vec![];
+        };
+        first
+            .iter()
+            .rev()
+            .take(MAX_POSTING_PROBES / lists.len())
+            .filter(|&&(id, tf)| tf >= required && in_all(&lists[1..], id) && eligible(id))
+            .take(limit)
+            .map(|&(id, _)| id)
+            .collect()
+    }
+
+    fn lists(&self, terms: BTreeMap<String, u32>) -> Option<Vec<Posting<'_>>> {
+        let mut lists = Vec::new();
+        for (term, required) in terms {
+            let list = self.postings.get(term.as_str())?;
+            lists.push((list.as_slice(), required));
+        }
+        lists.sort_by_key(|(list, _)| list.len());
+        Some(lists)
+    }
+
     pub(crate) fn rank_live(
         &self,
         query: &str,
@@ -160,27 +239,16 @@ impl<'a> Bm25<'a> {
         if query.len() > crate::segment::MAX_PASSAGE_BYTES {
             return (vec![], false);
         }
-        let mut lists = Vec::new();
-        for (gram, required) in counts(fragments(query)) {
-            let Some(list) = self.postings.get(gram.as_str()) else {
-                return (vec![], false);
-            };
-            lists.push((list, required));
-        }
-        lists.sort_by_key(|(list, _)| list.len());
+        let Some(lists) = self.lists(counts(fragments(query))) else {
+            return (vec![], false);
+        };
         // Charge one probe per gram per row even on early rejection. This
         // bounds work when common grams rarely coincide in a live passage.
-        let scan = MAX_GRAM_PROBES / lists.len();
+        let scan = MAX_POSTING_PROBES / lists.len();
         let mut matches = Vec::new();
         let (first, required) = lists[0];
         for &(id, tf) in first.iter().take(scan) {
-            if tf >= required
-                && live(id)
-                && lists[1..].iter().all(|&(list, min)| {
-                    list.binary_search_by_key(&id, |(i, _)| *i)
-                        .is_ok_and(|pos| list[pos].1 >= min)
-                })
-            {
+            if tf >= required && live(id) && in_all(&lists[1..], id) {
                 if matches.len() == limit {
                     return (matches, true);
                 }
@@ -230,6 +298,28 @@ mod tests {
     }
 
     #[test]
+    fn partial_messages_keep_order_punctuation_and_supplied_numbers() {
+        let query = partial_message("WARN  worker: paused").unwrap();
+        assert!(matches_message("warn\tworker: pid=42 PAUSED\r\n", query));
+        for other in [
+            "warn worker: 42 not paused",
+            "warn worker 42 paused",
+            "warn 42 paused worker:",
+            "warn worker:\n42 paused",
+        ] {
+            assert!(!matches_message(other, query));
+        }
+        for explicit in [
+            "WARN worker: 42 paused",
+            "WARN\npaused",
+            "容量不足",
+            "WARN --",
+        ] {
+            assert_eq!(partial_message(explicit), None);
+        }
+    }
+
+    #[test]
     fn ranks_matching_passages_first_and_drops_non_matches() {
         let docs = [
             term_counts("the cache warmed up"),
@@ -267,9 +357,9 @@ mod tests {
     #[test]
     fn common_gram_scan_is_bounded_and_skips_inactive_rows() {
         let one = term_counts("A-1");
-        let index = Bm25::new(std::iter::repeat_n(&one, MAX_GRAM_PROBES + 1));
+        let index = Bm25::new(std::iter::repeat_n(&one, MAX_POSTING_PROBES + 1));
         assert_eq!(
-            index.rank_live("A-1", 1, |i| i == MAX_GRAM_PROBES),
+            index.rank_live("A-1", 1, |i| i == MAX_POSTING_PROBES),
             (vec![], true)
         );
         assert_eq!(index.rank_live("A-1", 1, |i| i > 0), (vec![(1, 1.0)], true));
