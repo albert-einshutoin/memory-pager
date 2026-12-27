@@ -63,8 +63,9 @@ and model. A little-endian u32 gives the length of a zstd frame of JSON
 passage metadata. Vectors follow in passage order as little-endian f32.
 Digest, binding, containment, dimensions, row count and finite normalized
 values are checked. Test hash vectors can be zero. The lexical postings
-are built once per open store on first lexical use. Semantic scoring still
-visits every active vector. A process holds the container bytes in memory.
+are built once per open store on first lexical use. Semantic scoring
+visits every active vector except in hybrid identifier lookups, where it
+scores only the lexical candidates. A process holds the container bytes in memory.
 
 Use `Store::document_ref(id)` for an active document. `Index::evidence`
 identifies only the initial snapshot. Each full `EvidenceRef` has a container
@@ -121,10 +122,22 @@ shadows every earlier one even after it expires.
 Passages are non-overlapping paragraph ranges of at most 480 UTF-8 bytes,
 split at line boundaries or safe character boundaries. BM25 uses k1 1.2
 and b 0.75, lowercased alphanumeric words and overlapping CJK pairs.
-An ASCII id-like query of at least five bytes containing three consecutive
-digits intersects numeric trigram postings. A candidate must then match
-the literal identifier in verified text. Trigrams do not affect BM25
-lengths. A phrase crossing a passage boundary may be missed.
+A single ASCII run of at least three bytes containing a digit and a
+separator (`-_.:/`) uses case-sensitive trigrams over the whole query,
+including punctuation. Runs otherwise contain only letters and digits.
+For example, `AB-12` matches inside `xAB-12y`. Alphanumeric queries with
+at least five bytes and three consecutive digits use numeric trigrams.
+Neither type of trigram contributes to BM25 scores or lengths.
+
+Start with the shortest posting list. Require each gram at least as often
+as in the query. The scan budgets 65,536 posting checks per lookup,
+charging one per distinct gram for each row considered, including rejected
+rows. Stop on the first additional live candidate beyond the window.
+Either limit sets `candidates_capped`. A collision can consume a slot, so
+only accept a contiguous literal match in verified text for lexical and
+hybrid identifier lookups. A phrase crossing a passage boundary may be missed.
+The tokenizer identity is `unicode-cjk-pairs-id-v3`. Rebuild earlier
+v3 stores with `reindex` and the intended embedder before querying.
 
 `Store::search` returns a broad verified ranking. `lookup` applies the
 support filter. `query` also reports caps and status. The CLI uses the filter
@@ -135,8 +148,9 @@ embedding inputs exceeding the registered token limit fail with diagnostics.
 
 - Hybrid records reciprocal rank fusion with k=60. CJK queries with a
   registered ruri model use cosine order with a normalized BM25 tie-break
-  of at most 0.005. For id-like and numeric multiline or multiword searches
-  lexical order protects the verification window. Verified literal bodies
+  of at most 0.005. For identifiers the lexical intersection sets the
+  verification window before fusion. For numeric multiline or multiword
+  searches lexical order protects the window. Verified literal bodies
   precede other hits in lexical and hybrid retrieval. The raw `score` can
   therefore differ from the final order. Inspect `lexical_score`,
   `semantic_score` and `literal` separately.

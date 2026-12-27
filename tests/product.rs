@@ -73,6 +73,92 @@ fn japanese_and_numeric_fragments_have_verified_support() {
     );
     assert!(store.search("", 2, Ranker::Lexical).is_err());
     assert!(store.search("text", 0, Ranker::Lexical).is_err());
+    assert!(matches!(
+        store.search("missing-12", 1, Ranker::Hybrid(&HashEmbedder::new())),
+        Err(memory_pager::Error::NoEmbeddings)
+    ));
+}
+
+#[test]
+fn identifier_fragments_keep_punctuation_inside_the_candidate_window() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("data");
+    let mut body = "run-12 xAA.123_456y\n\nAA-1111\n\n".repeat(80);
+    body.push_str("xAA-123_456y\n\nembeddedAB-12tail\n\nnode:3/v2.7\n\nAA-1111111\n\nxID789y");
+    fs::write(&input, body).unwrap();
+    let embedder = HashEmbedder::new();
+    let store = Store::ingest(&input, &root.path().join("store"), Some(&embedder)).unwrap();
+    for ranker in [Ranker::Lexical, Ranker::Hybrid(&embedder)] {
+        for q in [
+            "AA-123_456",
+            "AB-12",
+            ":3/v2.",
+            "AA-1111111",
+            "B-1",
+            "ID789",
+        ] {
+            let result = store.query(q, 1, ranker, false).unwrap();
+            assert_eq!(result.status, Status::Evidence, "{q}");
+            assert_eq!(result.verifications, 1, "{q}");
+            assert!(!result.candidates_capped);
+            let hit = &result.hits[0];
+            assert!(hit.literal);
+            assert!(
+                String::from_utf8(store.verify(&hit.evidence).unwrap())
+                    .unwrap()
+                    .contains(q)
+            );
+        }
+        for q in ["AA:123_456", "aa-123_456", "AB-13"] {
+            let result = store.query(q, 1, ranker, false).unwrap();
+            assert_eq!(result.status, Status::Unknown, "{q}");
+            assert_eq!(result.verifications, 0);
+        }
+    }
+    let common = store.query("AA.123_456", 1, Ranker::Lexical, true).unwrap();
+    assert!(common.candidates_capped);
+    assert_eq!(common.verifications, 64);
+    assert!(common.hits[0].literal);
+}
+
+#[test]
+fn previous_tokenizer_requires_reindex_and_preserves_evidence() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("data");
+    let dir = root.path().join("store");
+    fs::write(&input, "embeddedAB-12tail").unwrap();
+    let store = Store::ingest(&input, &dir, None).unwrap();
+    let original = fs::read(dir.join(QZT_FILE)).unwrap();
+    let path = dir.join(INDEX_FILE);
+    let mut catalog: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    catalog["indexer"]["tokenizer"] = "unicode-cjk-pairs-id-v2".into();
+    fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    assert!(matches!(
+        Store::open(&dir),
+        Err(memory_pager::Error::IndexerMismatch { .. })
+    ));
+    let rebuilt = Store::reindex(&dir, None).unwrap();
+    let hit = rebuilt
+        .search("AB-12", 1, Ranker::Lexical)
+        .unwrap()
+        .remove(0);
+    assert_eq!(store.verify(&hit.evidence).unwrap(), b"embeddedAB-12tail");
+    assert_eq!(fs::read(dir.join(QZT_FILE)).unwrap(), original);
+}
+
+#[test]
+fn trigram_collisions_are_not_evidence_even_when_capped() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("data");
+    fs::write(&input, "xAB-1 xB-12\n\n".repeat(65)).unwrap();
+    let store = Store::ingest(&input, &root.path().join("store"), None).unwrap();
+    for mode in [Selection::All, Selection::Verbatim] {
+        let result = selected(&store, "AB-12", 600, mode);
+        assert_eq!(result.status, Status::CandidateLimit);
+        assert!(result.candidates_capped);
+        assert_eq!(result.verifications, 64);
+        assert_eq!(result.context.snippets().len(), 0);
+    }
 }
 
 #[test]

@@ -41,10 +41,12 @@ printf '%s\n' '"ストレージの空きがなくなった"' '"契約更新の�
 | `evidence` | 原本と一致する引用があります。質問に答えられるかは内容を確認してください。 |
 | `ambiguous` | 複数の異なる行で同じ語が順に一致しました。時刻・ホスト名・ID を補います。 |
 | `unknown` | 採用できる根拠がありません。記録が存在しないという判定には使えません。 |
-| `candidate_limit` | 調べた候補の中に根拠がありません。`--max-candidates` を増やして確認します。 |
+| `candidate_limit` | 探索上限までに根拠が見つかりませんでした。識別子の前後を補うか、引用候補の上限なら `--max-candidates` を増やします。 |
 | `insufficient_budget` | 引用が収まりません。予算を増やします。 |
 
 空の質問、長すぎる入力、モデル不一致、破損はエラーです。`possible_record_gap` は記録の欠落を示唆する表現への注意です。否定や条件を含む前後の記載を確認してください。
+
+`AB-12` のような識別子の一部は、大文字・小文字や記号を原文と同じにして検索します。lexical と hybrid は検証した原文で連続して一致する箇所だけを採用します。結果がある場合も `candidates_capped` が真なら候補を調べ切れていません。
 
 `context --json` の `rendered` が予算を適用した文字列です。既定は UTF-8 バイト数、`--token-counter chars` は Unicode スカラー数、`--tokenizer PATH` は受け手のローカル tokenizer.json によるトークン数です。指示文、質問、特殊トークン、回答枠、JSON 全体は別に見積もります。
 
@@ -55,6 +57,7 @@ printf '%s\n' '"ストレージの空きがなくなった"' '"契約更新の�
 - `info` で文書 ID と履歴を確認し、`add DIR` で追加します。単一ファイルの更新は `update FILE --doc-id ID` で既存の対象を指定します。ディレクトリの更新は相対パスが ID です。
 - `delete ID` と `--expires-at UNIX秒` は検索対象から外します。**過去の原本とバックアップには残ります。** 非公開の保存先を使い、取り込み前に入力を確認してください。ドットで始まる名前などの自動除外と `--exclude 名前` だけで全ての秘密情報を検出することはできません。
 - `backup NEW` で全原本とカタログをコピーし、復元先で `reindex --embedder none` と `verify` を実行します。ベクトルも必要な場合は利用するモデルを指定します。信頼できるカタログのハッシュは別に保管し、読み取り時に `--expected-catalog-blake3 HEX` で照合できます。
+- v3 ストアで旧索引 `unicode-cjk-pairs-id-v2` を使っている場合は `memory-pager --store STORE reindex --embedder none` を実行します。ベクトルを再作成する場合は `none` をモデル名に置き換えます。QZT 原本は変わりません。カタログのハッシュは更新されます。
 - v2 は `memory-pager --store NEW migrate OLD --embedder none` で別の保存先へ移行します。Document Index 付きの既存 QZT には `memory-pager --store NEW import FILE --blake3 HEX --embedder none` を使います。検証値は信頼できる経路から取得します。
 
 [設計と上限](docs/DESIGN.md) · [実測と再現手順](docs/eval/product.md) · [English](README.md)

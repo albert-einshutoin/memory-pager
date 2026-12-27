@@ -49,11 +49,12 @@ pub struct EmbeddingIndex {
 /// How [`Store::search`] ranks passages.
 #[derive(Clone, Copy)]
 pub enum Ranker<'a> {
-    /// BM25 over the lexical terms.
+    /// BM25 for words and verified literal matches for identifier fragments.
     Lexical,
     /// Cosine similarity between the query vector and passage vectors.
     Semantic(&'a dyn Embedder),
-    /// Reciprocal rank fusion, with separate CJK and log lookup ordering.
+    /// Reciprocal rank fusion with CJK and log ordering. Identifier fragments
+    /// must match literally within the lexical candidate window.
     Hybrid(&'a dyn Embedder),
 }
 
@@ -264,20 +265,28 @@ impl Store {
         let layer = |i: usize| {
             &self.catalog.layers[self.readers[&self.index.passages[i].evidence.container_id]]
         };
-        let live = |&(i, _): &(usize, f64)| layer(i).expires_at.is_none_or(|end| end > at);
-        let mut lexical = if matches!(ranker, Ranker::Semantic(_)) {
-            vec![]
+        let live = |i| layer(i).expires_at.is_none_or(|end| end > at);
+        let identifier = lexical::identifier(query);
+        let (lexical, gram_cap) = if matches!(ranker, Ranker::Semantic(_)) {
+            (vec![], false)
         } else {
             self.bm25
                 .get_or_init(|| Bm25::owned(self.index.passages.iter().map(|p| &p.terms)))
-                .rank(query)
+                .rank_live(query, limit, live)
         };
-        let mut semantic = match ranker {
+        let semantic = match ranker {
             Ranker::Lexical => vec![],
-            Ranker::Hybrid(e) | Ranker::Semantic(e) => self.semantic(query, e)?,
+            // A semantic-only hit cannot satisfy the literal verification
+            // rule. Score just the surviving candidates for hybrid ids.
+            Ranker::Hybrid(e) if identifier => {
+                self.semantic(query, e, lexical.iter().map(|&(i, _)| i))?
+            }
+            Ranker::Hybrid(e) | Ranker::Semantic(e) => self.semantic(
+                query,
+                e,
+                (0..self.index.passages.len()).filter(|&i| live(i)),
+            )?,
         };
-        lexical.retain(live);
-        semantic.retain(live);
         let lex: HashMap<_, _> = lexical.iter().copied().collect();
         let sem: HashMap<_, _> = semantic.iter().copied().collect();
         // A single common CJK pair used to put even a poor semantic
@@ -301,8 +310,8 @@ impl Store {
         // of the verification window. Preserve fusion scores as diagnostics.
         if !natural
             && matches!(ranker, Ranker::Hybrid(_))
-            && (lexical::identifier(query)
-                || query.bytes().any(|c| c.is_ascii_digit()) && query.contains(char::is_whitespace))
+            && query.bytes().any(|c| c.is_ascii_digit())
+            && query.contains(char::is_whitespace)
         {
             order.sort_by(|a, b| {
                 lex.get(&b.0)
@@ -310,7 +319,7 @@ impl Store {
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
-        let capped = order.len() > limit;
+        let capped = gram_cap || order.len() > limit;
         let hits = order
             .into_iter()
             .take(limit)
@@ -467,7 +476,12 @@ impl Store {
         Ok(())
     }
 
-    fn semantic(&self, query: &str, embedder: &dyn Embedder) -> Result<Vec<(usize, f64)>> {
+    fn semantic(
+        &self,
+        query: &str,
+        embedder: &dyn Embedder,
+        candidates: impl Iterator<Item = usize>,
+    ) -> Result<Vec<(usize, f64)>> {
         let embedding = self.index.embedding.as_ref().ok_or(Error::NoEmbeddings)?;
         if embedder.info() != &embedding.embedder {
             return Err(Error::EmbedderMismatch {
@@ -476,11 +490,13 @@ impl Store {
             });
         }
         let query = embed_checked(embedder, &[query], TextKind::Query)?.remove(0);
-        let mut scored: Vec<(usize, f64)> = embedding
-            .vectors
-            .iter()
-            .enumerate()
-            .map(|(index, vector)| (index, f64::from(embed::cosine(&query, vector))))
+        let mut scored: Vec<_> = candidates
+            .map(|index| {
+                (
+                    index,
+                    f64::from(embed::cosine(&query, &embedding.vectors[index])),
+                )
+            })
             .collect();
         sort_ranked(&mut scored);
         Ok(scored)

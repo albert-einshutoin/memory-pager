@@ -1,11 +1,11 @@
 //! Lexical retrieval: a tokenizer and Okapi BM25 over passage term counts.
-//! Word terms, overlapping CJK pairs and a separate numeric fragment lookup.
+//! Word terms, overlapping CJK pairs and a separate identifier fragment lookup.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 /// Tokenizer identity recorded in the index.
-pub const TOKENIZER: &str = "unicode-cjk-pairs-id-v2";
+pub const TOKENIZER: &str = "unicode-cjk-pairs-id-v3";
 
 /// BM25 term-frequency saturation.
 pub const BM25_K1: f64 = 1.2;
@@ -44,31 +44,48 @@ pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-// Keep numeric trigrams out of BM25 length and frequency. Intersect their
-// postings for an identifier lookup, then require an exact verified body match.
+const SEPARATORS: &[u8] = b"-_.:/";
+const MAX_GRAM_PROBES: usize = 65_536;
+
+fn id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || SEPARATORS.contains(&b)
+}
+
+fn has_separator_and_digit(run: &[u8]) -> bool {
+    run.iter().any(|b| SEPARATORS.contains(b)) && run.iter().any(u8::is_ascii_digit)
+}
+
+// Whole ASCII runs retain embedded fragments, including windows on either
+// side of a separator. Plain words only contribute numeric trigrams.
 fn fragments(text: &str) -> impl Iterator<Item = String> + '_ {
     text.as_bytes()
-        .windows(3)
-        .filter(|w| w.iter().all(u8::is_ascii_digit))
+        .split(|&b| !id_byte(b))
+        .flat_map(|run| {
+            let full = has_separator_and_digit(run);
+            run.windows(3)
+                .filter(move |w| full || w.iter().all(u8::is_ascii_digit))
+        })
         .map(|w| format!("#{}{}{}", w[0] as char, w[1] as char, w[2] as char))
 }
 
 pub(crate) fn identifier(text: &str) -> bool {
-    text.len() >= 5
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
-        && fragments(text).next().is_some()
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && text.bytes().all(id_byte)
+        && (has_separator_and_digit(bytes)
+            || bytes.len() >= 5 && bytes.windows(3).any(|w| w.iter().all(u8::is_ascii_digit)))
 }
 
 /// Term counts for one passage, sorted for deterministic serialisation.
 pub fn term_counts(text: &str) -> BTreeMap<String, u32> {
-    tokenize(text)
-        .chain(fragments(text))
-        .fold(BTreeMap::new(), |mut m, t| {
-            *m.entry(t).or_insert(0) += 1;
-            m
-        })
+    counts(tokenize(text).chain(fragments(text)))
+}
+
+fn counts(terms: impl Iterator<Item = String>) -> BTreeMap<String, u32> {
+    terms.fold(BTreeMap::new(), |mut m, t| {
+        *m.entry(t).or_insert(0) += 1;
+        m
+    })
 }
 
 /// BM25 scorer over a fixed passage collection.
@@ -122,27 +139,58 @@ impl<'a> Bm25<'a> {
         }
     }
 
-    /// Scores matching passages; returns `(passage index, score)` for score > 0,
-    /// best first, ties broken by passage index.
+    /// Scores matching passages, best first, ties broken by passage index.
+    /// Identifier results are bounded, unverified candidates. Use
+    /// [`crate::Store::query`] for verified hits and cap diagnostics.
     pub fn rank(&self, query: &str) -> Vec<(usize, f64)> {
-        if identifier(query) {
-            let Some(mut lists) = fragments(query)
-                .map(|t| self.postings.get(t.as_str()))
-                .collect::<Option<Vec<_>>>()
-            else {
-                return vec![];
-            };
-            lists.sort_by_key(|v| v.len());
-            return lists[0]
-                .iter()
-                .filter(|(id, _)| {
-                    lists[1..]
-                        .iter()
-                        .all(|l| l.binary_search_by_key(id, |(i, _)| *i).is_ok())
-                })
-                .map(|&(id, _)| (id, 1.0))
-                .collect();
+        self.rank_live(query, usize::MAX, |_| true).0
+    }
+
+    pub(crate) fn rank_live(
+        &self,
+        query: &str,
+        limit: usize,
+        live: impl Fn(usize) -> bool,
+    ) -> (Vec<(usize, f64)>, bool) {
+        if !identifier(query) {
+            let mut ranked = self.words(query);
+            ranked.retain(|&(i, _)| live(i));
+            return (ranked, false);
         }
+        if query.len() > crate::segment::MAX_PASSAGE_BYTES {
+            return (vec![], false);
+        }
+        let mut lists = Vec::new();
+        for (gram, required) in counts(fragments(query)) {
+            let Some(list) = self.postings.get(gram.as_str()) else {
+                return (vec![], false);
+            };
+            lists.push((list, required));
+        }
+        lists.sort_by_key(|(list, _)| list.len());
+        // Charge one probe per gram per row even on early rejection. This
+        // bounds work when common grams rarely coincide in a live passage.
+        let scan = MAX_GRAM_PROBES / lists.len();
+        let mut matches = Vec::new();
+        let (first, required) = lists[0];
+        for &(id, tf) in first.iter().take(scan) {
+            if tf >= required
+                && live(id)
+                && lists[1..].iter().all(|&(list, min)| {
+                    list.binary_search_by_key(&id, |(i, _)| *i)
+                        .is_ok_and(|pos| list[pos].1 >= min)
+                })
+            {
+                if matches.len() == limit {
+                    return (matches, true);
+                }
+                matches.push((id, 1.0));
+            }
+        }
+        (matches, first.len() > scan)
+    }
+
+    fn words(&self, query: &str) -> Vec<(usize, f64)> {
         let mut terms: Vec<String> = tokenize(query).collect();
         terms.sort();
         terms.dedup();
@@ -214,6 +262,17 @@ mod tests {
         assert_eq!(bm25.rank("BETA alpha beta"), expected);
         assert_eq!(bm25.rank("missing"), []);
         assert_eq!(bm25.rank("alpha beta"), expected);
+    }
+
+    #[test]
+    fn common_gram_scan_is_bounded_and_skips_inactive_rows() {
+        let one = term_counts("A-1");
+        let index = Bm25::new(std::iter::repeat_n(&one, MAX_GRAM_PROBES + 1));
+        assert_eq!(
+            index.rank_live("A-1", 1, |i| i == MAX_GRAM_PROBES),
+            (vec![], true)
+        );
+        assert_eq!(index.rank_live("A-1", 1, |i| i > 0), (vec![(1, 1.0)], true));
     }
 
     #[test]

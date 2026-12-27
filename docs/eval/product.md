@@ -87,6 +87,43 @@ ingest took about 388 seconds on this Apple Silicon run. The single warm
 pass and simultaneous local work make timing indicative only. This is not a
 controlled comparison with a hosted system or with the historical study.
 
+## Identifier fragments (issue #9)
+
+These lexical runs compare tokenizer `unicode-cjk-pairs-id-v2` at
+`8ba38d4` with `unicode-cjk-pairs-id-v3`. Both use the v3 store format.
+The earlier tables on this page predate the tokenizer change. Corpus
+digests, query sets and settings matched between runs. Index bytes include
+the catalog. All snippets reverified, all contexts fit, and every original
+was reconstructed and checksum-verified. No query returned an empty context.
+
+| Corpus and query set | Target found, both | Rank 1, both | Median chars to hit, both | Warm query p95 ms, v2 → v3 | Warm assembly p95 ms, v2 → v3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scale exact | 8/8 | 8/8 | 437 | 30.29 → 4.15 | 30.73 → 4.12 |
+| Scale partial | 8/8 | 8/8 | 437 | 30.29 → 4.17 | 30.27 → 4.12 |
+| LogHub exact | 8/8 | 8/8 | 428.5 | 1.46 → 1.53 | 1.45 → 1.54 |
+| LogHub digit-stripped | 4/8 | 0/8 | 7,730 | 2.07 → 2.26 | 2.09 → 2.24 |
+| LogHub paraphrase | 8/8 | 7/8 | 428.5 | 2.68 → 2.86 | 2.70 → 2.86 |
+
+| Corpus | Index bytes, v2 → v3 | Cold ingest ms, v2 → v3 | Warm ingest p50 ms, v2 → v3 |
+| --- | ---: | ---: | ---: |
+| Scale | 12,720,535 → 12,721,488 | 1,037.76 → 1,140.40 | 1,016.74 → 1,114.45 |
+| LogHub | 732,692 → 1,049,324 | 146.67 → 230.31 | 147.20 → 228.34 |
+
+The numeric index already recovered all scale markers. For the first
+observation it verified eight passages per query, dropping to one with
+the new index. The other seven needed one on both versions. With a
+second seed (20260304, eight observations of 12,000 characters each),
+both v3 query sets recovered all eight targets at rank one.
+
+LogHub digit-stripped ranks stayed at miss, 19, 17, miss, 18, miss, miss,
+10 in observation order. The first paraphrase hit at rank two, all others
+at rank one. Storing punctuation and letters increased LogHub index bytes
+by 43%. The fixed fixtures and local timings do not establish a general
+latency improvement. A separate regression places 80 wrong-separator
+passages before a true match. Only the true match requires verification.
+If the grams occur out of order a candidate still costs a verification
+and can exhaust the window, reported by `candidates_capped`.
+
 ## Reproduce
 
 Use a fresh output directory and non-sensitive inputs. Run from the
@@ -113,6 +150,23 @@ target/release/memory-pager-eval onecomp --corpus "$CORPUS" \
   --paraphrases eval/onecomp/paraphrases.tsv --selection focused \
   --context-chars 2000 --embedder ruri-v3-130m --output-dir "$out/hybrid" \
   --ingest-repeats 0 --warm-rounds 1
+```
+
+For the identifier comparison use the same release build and pinned corpus
+on each revision. Run the following separately in each checkout.
+
+```sh
+out=$(mktemp -d)
+measure_lexical() {
+  target/release/memory-pager-eval onecomp --selection all --max-candidates 64 \
+    --ingest-repeats 2 --warm-rounds 5 "$@"
+}
+measure_lexical --output-dir "$out/scale" --observations 8 --body-chars 1600000 \
+  --seed 20260829 --context-chars 32000
+measure_lexical --output-dir "$out/loghub" --corpus "$CORPUS" \
+  --paraphrases eval/onecomp/paraphrases.tsv --seed 20260829 --context-chars 24000
+measure_lexical --output-dir "$out/small" --observations 8 --body-chars 12000 \
+  --seed 20260304 --context-chars 32000
 ```
 
 `result.json` contains per-query ranks, status, counts and relative ids.
