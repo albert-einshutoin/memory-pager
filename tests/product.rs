@@ -494,6 +494,73 @@ fn cli_reuses_store_and_verifies_exported_json() {
 }
 
 #[test]
+fn partial_log_lines_survive_a_window_full_of_scattered_words() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("events");
+    let decoy = "paused worker INFO\nINFO worker\npaused\n\n";
+    let event = "INFO host-42 worker 123 paused";
+    fs::write(&input, format!("{}{event}", decoy.repeat(80))).unwrap();
+    let model = HashEmbedder::new();
+    let store = Store::ingest(&input, &root.path().join("store"), Some(&model)).unwrap();
+    let query = "info   worker paused";
+    for ranker in [Ranker::Lexical, Ranker::Hybrid(&model)] {
+        let result = store.query(query, 1, ranker, true).unwrap();
+        assert!(result.candidates_capped);
+        assert_eq!(result.verifications, 64);
+        let hit = &result.hits[0];
+        assert_eq!(store.verify(&hit.evidence).unwrap(), event.as_bytes());
+        assert!(!hit.literal);
+        assert_eq!(result.status, Status::Evidence);
+    }
+    let result = selected(&store, query, 600, Selection::Focused);
+    assert_eq!(result.context.snippets()[0].text(), event);
+}
+
+#[test]
+fn a_partial_window_cannot_evict_the_only_plain_literal() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("events");
+    let query = "INFO worker paused";
+    let before = "paused worker INFO\n\n".repeat(32);
+    let after = "INFO worker 1 paused\n\n".repeat(32);
+    fs::write(&input, format!("{before}{query}\n\n{after}")).unwrap();
+    let store = Store::ingest(&input, &root.path().join("store"), None).unwrap();
+    let result = store.query(query, 1, Ranker::Lexical, true).unwrap();
+    assert!(result.hits[0].literal);
+    assert_eq!(result.verifications, 64);
+}
+
+#[test]
+fn a_split_or_carriage_return_cannot_hide_the_rest_of_a_message() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("events");
+    let long = format!("INFO 1 worker {}denied", "1 ".repeat(233));
+    fs::write(&input, format!("worker INFO\n\n{long}\n\nINFO 1\rworker\n")).unwrap();
+    let store = Store::ingest(&input, &root.path().join("store"), None).unwrap();
+    let hits = store.search("info worker", 3, Ranker::Lexical).unwrap();
+    assert_eq!(store.verify(&hits[0].evidence).unwrap(), b"worker INFO\n");
+}
+
+#[test]
+fn repeated_partial_events_keep_ranked_and_late_occurrences() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("events");
+    let mut log = fs::File::create(&input).unwrap();
+    for i in 100..200 {
+        writeln!(log, "INFO worker {i} paused\n").unwrap();
+    }
+    let store = Store::ingest(&input, &root.path().join("store"), None).unwrap();
+    let result = selected(&store, "INFO worker paused", 24000, Selection::All);
+    assert_eq!(result.status, Status::Ambiguous);
+    assert!(result.candidates_capped);
+    assert_eq!(result.verifications, 64);
+    let snippets = result.context.snippets();
+    assert_eq!(snippets.len(), 64);
+    assert_eq!(snippets[0].text(), "INFO worker 100 paused\n");
+    assert_eq!(snippets[1].text(), "INFO worker 199 paused\n");
+}
+
+#[test]
 fn partial_logs_signal_ambiguity_before_budgeting() {
     let root = tempdir().unwrap();
     let input = root.path().join("events");

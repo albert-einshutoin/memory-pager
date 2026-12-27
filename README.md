@@ -81,6 +81,13 @@ mismatch requires reindexing or an explicit `--mode lexical` on an intact store.
   Lexical and hybrid searches require a literal match in verified text.
   Check `candidates_capped` even on a hit. A longer, more distinctive fragment
   can reduce the work needed for common identifiers.
+- To look up a log message such as `INFO worker 123 paused`, try
+  `INFO worker paused`. Lexical and hybrid searches prefer verified lines
+  matching the remaining fields in order. Keep punctuation. If the same
+  event recurs, add the worker ID or timestamp to find a specific occurrence.
+  Use `--selection all` with a larger budget to inspect more candidates.
+  The [partial search checks](docs/eval/product.md#partial-log-messages)
+  show how often the original line fits.
 
 ## Keep evidence recoverable
 

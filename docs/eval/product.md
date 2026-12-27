@@ -155,6 +155,44 @@ corpus and an added document with identifiers, Unicode and repeated terms.
 Reindexing preserved the QZT files, ordered evidence references and scores
 in 35 lookups across lexical-only, hash and ruri-v3-130m stores.
 
+## Partial log messages
+
+Compared with `ac10cbb` on the same LogHub files, seed 20260829, 64
+candidates. A hit still requires the exact original line from the target
+file in the rendered context. Matching only the remembered fields does
+not count. The earlier LogHub tables record historical builds.
+
+| Ranking and selection | Character budget | Exact | Digit-stripped | Paraphrase |
+| --- | ---: | ---: | ---: | ---: |
+| Lexical, all | 24,000 | 8 → 8 | 4 → 6 | 8 → 8 |
+| Hybrid with hash-ngram-v1, all | 24,000 | 8 → 8 | 4 → 6 | 8 → 8 |
+| Lexical, focused | 2,000 | 8 → 8 | 0 → 0 | 8 → 8 |
+
+Lexical partial ranks with `all` changed from miss, 19, 17, miss, 18, miss,
+miss, 10 to miss, 37, 17, 44, 8, miss, 12, 19. Snippet precision changed
+from 4/411 to 6/414. The median characters through a hit increased from
+7,730 to 8,083. All eight queries remained ambiguous. With only three
+focused passages, a matching log message still did not identify the
+particular event. Include the timestamp or ID when available.
+
+On eight more seeds (integers 20260830 through 20260837), lexical `all`
+recovered 35/64 partial targets versus 33/64, with 8 gains and 6 losses.
+Rank-one hits increased from 3 to 6. Only 44 partial query strings were
+distinct. Exact recall stayed at 63/64. The same corpus and recurring
+templates limit what these numbers say about other logs.
+
+All snippets reverified and fit the configured budgets. The scale exact
+and identifier-fragment checks both retained 8/8 at rank one. The LogHub
+lexical index and catalog stayed at 1,034,942 bytes. Cold ingest was
+224.84 → 221.37 ms. Warm partial query and assembly p95 were
+2.24 → 2.39 ms and 2.35 → 2.40 ms respectively on this local run.
+
+Use the release build and `measure_lexical` commands below on both revisions.
+For the hybrid control, add `--embedder hash-ngram-v1` to the LogHub command
+and use zero ingest repeats and one warm round. For the additional seeds,
+use those same repeat counts, omit the embedder and seed-specific paraphrase
+file, and use a fresh output directory for each seed.
+
 ## Reproduce
 
 Use a fresh output directory and non-sensitive inputs. Run from the

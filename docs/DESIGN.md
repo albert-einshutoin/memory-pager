@@ -185,6 +185,25 @@ embedding inputs exceeding the registered token limit fail with diagnostics.
   registered ruri candidate with cosine at least 0.82 and within 0.025
   of the best in the window. These heuristic cutoffs have limited local
   evidence. They are not probabilities or portable calibration.
+- For a single ASCII line of at most 480 bytes with no digits and at least
+  two whitespace-separated fields containing letters, lexical and hybrid
+  retrieval also look for a log message. In a capped window, keep the
+  highest-ranked half rounded up and the first copy of each digit-free
+  passage in the original window. Use available slots for numeric passages
+  with all query terms at the required frequencies, then fill any unused
+  slots in score order. This uses existing live postings, starting from the
+  end of the rarest list with the same 65,536-probe bound as identifiers.
+  A lower-ranked duplicate or passage with digits can leave the window,
+  even if it contains a literal. No extra passages are verified beyond the cap.
+- Verified literals still lead. For partial matches, compare complete ASCII
+  lines in each passage, ignoring ASCII case and spacing. Skip fields with
+  digits in the original line, preserving all remaining fields, punctuation
+  and order. Check the line boundaries against the verified document.
+  When a capped search has several such matches in one document, alternate
+  the stronger half with the rest in descending byte offset. Input order
+  need not be chronological. Remaining candidates retain their ranking.
+  A partial match alone never sets `literal`. Semantic-only ranking and lazy
+  verbatim selection do not use this policy. No index migration is required.
 - `ambiguous` detects distinct verified lines sharing ordered ASCII query
   terms with intervening fields. `possible_record_gap` is a short phrase
   check in English and Japanese. Both can miss cases. Negative evidence

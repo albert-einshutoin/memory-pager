@@ -187,6 +187,45 @@ pub(crate) fn ambiguous_lines(query: &str, rows: &[(Hit, String)]) -> bool {
     false
 }
 
+fn rank_messages(
+    verifier: &Verifier<'_>,
+    rows: &mut Vec<(Hit, String)>,
+    message: &str,
+    capped: bool,
+) {
+    let mut events = Vec::new();
+    let mut rest = Vec::new();
+    let mut ranked = Vec::with_capacity(rows.len());
+    for (hit, text) in rows.drain(..) {
+        if hit.literal {
+            ranked.push((hit, text));
+        } else if lexical::matches_message(verifier.complete_lines(&hit.evidence, &text), message) {
+            events.push((hit, text));
+        } else {
+            rest.push((hit, text));
+        }
+    }
+    // Alternate the strongest verified matches with later occurrences.
+    // Offsets are comparable only within one active document.
+    if capped
+        && events.len() > 2
+        && events
+            .iter()
+            .all(|(h, _)| h.evidence.doc_id == events[0].0.evidence.doc_id)
+    {
+        let mut later = events.split_off(events.len().div_ceil(2));
+        later.sort_unstable_by_key(|(h, _)| h.evidence.offset);
+        for row in events {
+            ranked.push(row);
+            ranked.extend(later.pop());
+        }
+    } else {
+        ranked.extend(events);
+    }
+    ranked.extend(rest);
+    *rows = ranked;
+}
+
 /// An opened store whose index is bound to its evidence file.
 pub struct Store {
     evidence: EvidenceStore,
@@ -262,6 +301,7 @@ impl Store {
         query: &str,
         limit: usize,
         ranker: Ranker<'_>,
+        message: Option<&str>,
     ) -> Result<(Vec<Hit>, bool)> {
         if query.trim().is_empty() || query.len() > 16384 || !(1..=4096).contains(&limit) {
             return Err(Error::Invalid(
@@ -328,6 +368,12 @@ impl Store {
             });
         }
         let capped = gram_cap || order.len() > limit;
+        if order.len() > limit
+            && let Some(message) = message
+            && let Some(bm25) = self.bm25.get()
+        {
+            self.include_messages(bm25, message, &mut order, &lex, limit);
+        }
         let hits = order
             .into_iter()
             .take(limit)
@@ -343,6 +389,53 @@ impl Store {
             })
             .collect();
         Ok((hits, capped))
+    }
+
+    // Keep the best half and the first copy of every plain-text passage
+    // in the original window. Only duplicate or numeric rows can give up
+    // a slot to a later candidate. Input order need not be time order.
+    fn include_messages(
+        &self,
+        bm25: &Bm25<'_>,
+        message: &str,
+        order: &mut Vec<(usize, f64)>,
+        lexical: &HashMap<usize, f64>,
+        limit: usize,
+    ) {
+        let passages = &self.index.passages;
+        let numeric = |i: usize| {
+            passages[i]
+                .terms
+                .keys()
+                .any(|s| s.bytes().any(|b| b.is_ascii_digit()))
+        };
+        let mut seen = HashSet::new();
+        let mut keep = HashSet::new();
+        for (rank, &(i, _)) in order[..limit].iter().enumerate() {
+            let first = seen.insert(passages[i].evidence.blake3);
+            if rank < limit.div_ceil(2) || first && !numeric(i) {
+                keep.insert(i);
+            }
+        }
+        if keep.len() == limit {
+            return;
+        }
+        let later = bm25.later_candidates(
+            message,
+            |i| !keep.contains(&i) && lexical.contains_key(&i) && numeric(i),
+            limit - keep.len(),
+        );
+        if later.is_empty() {
+            return;
+        }
+        keep.extend(later);
+        for &(i, _) in &order[..limit] {
+            if keep.len() == limit {
+                break;
+            }
+            keep.insert(i);
+        }
+        order.retain(|(i, _)| keep.contains(i));
     }
 
     /// Default CLI lookup. Keep lexical evidence or a strong ruri match.
@@ -394,10 +487,13 @@ impl Store {
         ranker: Ranker<'_>,
         focused: bool,
     ) -> Result<Candidates> {
-        let (hits, capped) = self.ranked(query, limit, ranker)?;
-        let verified = self
-            .verifier()
-            .verify_many(&hits.iter().map(|h| &h.evidence).collect::<Vec<_>>())?;
+        let message = match ranker {
+            Ranker::Semantic(_) => None,
+            _ => lexical::partial_message(query),
+        };
+        let (hits, capped) = self.ranked(query, limit, ranker, message)?;
+        let mut verifier = self.verifier();
+        let bodies = verifier.verify_many(&hits.iter().map(|h| &h.evidence).collect::<Vec<_>>())?;
         let verifications = hits.len();
         let mut rows = Vec::new();
         let identifier = lexical::identifier(query) && !matches!(ranker, Ranker::Semantic(_));
@@ -431,7 +527,7 @@ impl Store {
             })
             .collect();
         let min_shared = if terms.len() >= 5 { 2 } else { 1 };
-        for (mut hit, bytes) in hits.into_iter().zip(verified) {
+        for (mut hit, bytes) in hits.into_iter().zip(bodies) {
             let text = String::from_utf8(bytes).map_err(|_| Error::SnippetNotUtf8 {
                 doc_id: hit.evidence.doc_id.clone(),
             })?;
@@ -456,7 +552,9 @@ impl Store {
             }
             rows.push((hit, text));
         }
-        if !matches!(ranker, Ranker::Semantic(_)) {
+        if let Some(message) = message {
+            rank_messages(&verifier, &mut rows, message, capped);
+        } else if !matches!(ranker, Ranker::Semantic(_)) {
             rows.sort_by_key(|(h, _)| !h.literal);
         }
         Ok(Candidates {
@@ -556,10 +654,26 @@ pub(crate) struct Candidates {
 /// Verifies evidence refs against the container.
 pub struct Verifier<'a> {
     store: &'a EvidenceStore,
-    documents: HashMap<([u8; 16], String), Vec<u8>>,
+    documents: HashMap<([u8; 16], String), (u64, Vec<u8>)>,
 }
 
 impl Verifier<'_> {
+    // Segmentation can split a long line. Only compare complete lines
+    // inside this verified range, including an unterminated final line.
+    fn complete_lines<'t>(&self, evidence: &EvidenceRef, text: &'t str) -> &'t str {
+        let (base, doc) = &self.documents[&(evidence.container_id, evidence.doc_id.clone())];
+        let start = usize::try_from(evidence.offset - base).expect("verified document offset");
+        let end = start + text.len();
+        let mut lines = text;
+        if start > 0 && doc[start - 1] != b'\n' {
+            lines = lines.split_once('\n').map_or("", |(_, rest)| rest);
+        }
+        if end < doc.len() && !lines.ends_with('\n') {
+            lines = lines.rsplit_once('\n').map_or("", |(head, _)| head);
+        }
+        lines
+    }
+
     /// Returns the ref's bytes only if all of these hold:
     /// the ref names this container; its document is known and contains the
     /// range; `read_range_verified` matches the ref checksum;
@@ -618,9 +732,9 @@ impl Verifier<'_> {
                 if !self.documents.contains_key(&key) {
                     let verified =
                         reader.read_document_verified(&doc.doc_id, &checksum_from(doc.blake3))?;
-                    self.documents.insert(key.clone(), verified);
+                    self.documents.insert(key.clone(), (doc.offset, verified));
                 }
-                let doc_bytes = &self.documents[&key];
+                let doc_bytes = &self.documents[&key].1;
                 let start = usize::try_from(evidence.offset - doc.offset).map_err(|_| {
                     Error::RangeOutsideDocument {
                         doc_id: doc.doc_id.clone(),
