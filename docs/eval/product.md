@@ -193,6 +193,12 @@ and use zero ingest repeats and one warm round. For the additional seeds,
 use those same repeat counts, omit the embedder and seed-specific paraphrase
 file, and use a fresh output directory for each seed.
 
+## Large single-file archives
+
+See the [pre.9 streaming archive benchmark](archive.md) for the separate
+literal search and byte-range path. The historical document retrieval
+measurements above used pre.8.
+
 ## Reproduce
 
 Use a fresh output directory and non-sensitive inputs. Run from the

@@ -951,6 +951,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "clap",
+ "memchr",
  "qzt",
  "qzt-onecomp-conditions",
  "serde",
@@ -1152,8 +1153,8 @@ dependencies = [
 
 [[package]]
 name = "qzt"
-version = "0.1.0-pre.8"
-source = "git+https://github.com/albert-einshutoin/qzt?rev=7cb56b0ffb2a5243b15a86b31a4427ad7a58f575#7cb56b0ffb2a5243b15a86b31a4427ad7a58f575"
+version = "0.1.0-pre.9"
+source = "git+https://github.com/albert-einshutoin/qzt?rev=632826411bc00aeccdbb906cd6221c874a27ebaf#632826411bc00aeccdbb906cd6221c874a27ebaf"
 dependencies = [
  "blake3",
  "libc",
@@ -1165,7 +1166,7 @@ dependencies = [
 [[package]]
 name = "qzt-onecomp-conditions"
 version = "0.0.0"
-source = "git+https://github.com/albert-einshutoin/qzt?rev=7cb56b0ffb2a5243b15a86b31a4427ad7a58f575#7cb56b0ffb2a5243b15a86b31a4427ad7a58f575"
+source = "git+https://github.com/albert-einshutoin/qzt?rev=632826411bc00aeccdbb906cd6221c874a27ebaf#632826411bc00aeccdbb906cd6221c874a27ebaf"
 
 [[package]]
 name = "r-efi"

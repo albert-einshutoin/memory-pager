@@ -13,6 +13,46 @@ use memory_pager::{
     evidence::from_hex,
 };
 
+#[derive(Subcommand)]
+enum ArchiveAction {
+    /// Create a new archive from one regular UTF-8 file (up to 2 GiB).
+    Build { input: PathBuf },
+    /// Find a literal substring (4..4096 bytes). Offsets are zero-based.
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Write exactly LENGTH verified bytes starting at OFFSET to stdout.
+    Read { offset: u64, length: usize },
+}
+
+fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResult<()> {
+    use memory_pager::store::archive::Archive;
+    use std::io::Write;
+    let open = || Archive::open(dir, pin);
+    match action {
+        ArchiveAction::Build { input } => {
+            let store = Archive::build(&input, dir)?;
+            println!(
+                "{}",
+                serde_json::json!({"catalog_blake3":store.catalog_digest(),"source_bytes":store.source_bytes()})
+            );
+        }
+        ArchiveAction::Search { query, limit } => {
+            println!(
+                "{}",
+                serde_json::to_string(&open()?.search(&query, limit)?)?
+            );
+        }
+        ArchiveAction::Read { offset, length } => {
+            let (bytes, _) = open()?.read(offset, length)?;
+            std::io::stdout().lock().write_all(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
 /// `--embedder` value that builds a lexical-only index.
 const NO_EMBEDDER: &str = "none";
 
@@ -105,6 +145,11 @@ enum Command {
     },
     /// Read one JSON string per line, reusing one store snapshot and model.
     Batch(ContextArgs),
+    /// Stream, search or partially restore a large immutable UTF-8 file.
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveAction,
+    },
 }
 
 #[derive(clap::Args)]
@@ -298,6 +343,9 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 | Command::Query { .. }
                 | Command::Context { .. }
                 | Command::Batch(_)
+                | Command::Archive {
+                    action: ArchiveAction::Search { .. } | ArchiveAction::Read { .. }
+                }
         )
     {
         return Err("--expected-catalog-blake3 only applies to reads and reindex".into());
@@ -385,14 +433,8 @@ fn run(cli: Cli) -> CliResult<()> {
         } => {
             let store = open()?;
             let (mode, model) = query_embedder(&store, mode, &expected, models)?;
-            print_hits(
-                &store,
-                &query,
-                top_k,
-                ranker(mode, model.as_deref()),
-                all,
-                json,
-            )?;
+            let ranker = ranker(mode, model.as_deref());
+            print_hits(&store, &query, top_k, ranker, all, json)?;
         }
         Command::Context {
             query,
@@ -400,6 +442,7 @@ fn run(cli: Cli) -> CliResult<()> {
             json,
         } => contexts(&open()?, &options, models, Some(&query), json)?,
         Command::Batch(options) => contexts(&open()?, &options, models, None, true)?,
+        Command::Archive { action } => archive(dir, action, pin)?,
     }
     Ok(())
 }

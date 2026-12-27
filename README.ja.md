@@ -18,6 +18,25 @@ work=$(mktemp -d)
 
 「41 秒」を含む日本語メモと出典が表示されます。`query --json` の `hits[0].evidence` を JSON ファイルとして保存すると、`verify ref.json` で原本と再照合できます。短縮表示だけでは再検証できません。
 
+## 大きなファイルを検索して一部だけ復元する
+
+最大 2 GiB の UTF-8 ファイルを、全体をメモリに載せずに QZT と検索索引へ変換できます。
+上の `mp` を使います。保存先は通常の文書ストアと分けてください。
+
+```sh
+archive=$(mktemp -d)
+printf 'cache ready\nworker finished\n' > "$archive/log.txt"
+"$mp" --store "$archive/data" archive build "$archive/log.txt"
+"$mp" --store "$archive/data" archive search 'worker'
+"$mp" --store "$archive/data" archive read 12 6
+```
+
+最後のコマンドは先頭から 12 バイト目を起点に 6 バイト分の `worker` を返します。
+位置は 0 始まりです。大文字小文字を区別した 4〜4,096 バイトの部分一致検索です。
+`stop_reason` がある場合は途中で打ち切っています。作成時の `catalog_blake3` を別に保管し、
+検索・復元時に `--expected-catalog-blake3 HEX` で指定できます。
+[実データの測定結果と上限](docs/eval/archive.md)も参照してください。
+
 ## 言い換えで探す
 
 Apple Silicon では `cargo build --release --locked --features accelerate --bins`、その他の環境では `cargo build --release --locked --bins` を先に実行します。
