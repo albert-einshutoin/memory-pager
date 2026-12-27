@@ -124,6 +124,37 @@ passages before a true match. Only the true match requires verification.
 If the grams occur out of order a candidate still costs a verification
 and can exhaust the window, reported by `candidates_capped`.
 
+## Compact passage records (issue #10)
+
+The baseline is `5919258`, which already stores vectors as binary f32
+values. Both builds use the same tokenizer, v3 catalog, QZT revision,
+release profile and Apple Accelerate features. The new `MPG1` payload
+replaces compressed JSON passage records with compressed binary records.
+The numbers below compare the baseline with this change on one Apple
+Silicon machine. Each cell lists the baseline followed by the new result.
+
+| Input | Index plus catalog (bytes) | First ingest (ms) | Fresh open p50 (ms) | Fresh open p95 (ms) | Max RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scale, 40,097 passages | 12,721,488 → 12,231,744 | 1,093.29 → 904.44 | 226.15 → 90.51 | 226.56 → 94.94 | 1,192.7 → 1,179.9 |
+| LogHub, 5,214 passages | 1,049,324 → 1,034,942 | 212.95 → 190.71 | 46.20 → 15.78 | 46.40 → 17.25 | 132.4 → 131.1 |
+| ruri-v3-130m, 80 passages | 192,493 → 191,402 | 6,681.49 → 6,596.26 | 0.77 → 0.52 | 0.81 → 0.60 | 1,794.6 → 1,795.4 |
+
+Open timings use the eight exact queries on each store, lexical for scale
+and LogHub and hybrid for ruri. Each open parses a fresh store with the OS
+page cache left intact. Max RSS covers the entire evaluation process,
+including the lexical path and model load in the ruri run. The separate
+macOS peak memory footprint metric increased from 78.2 to 89.1 MiB for
+LogHub. Memory savings are workload-dependent. The small embedded run
+does not establish the cost of a full embedded scale run.
+
+Every recorded per-query outcome, including rank, matched the baseline.
+The catalog listed all eight observations, every body reconstructed
+exactly, all checksums matched and all returned snippets reverified
+within budget. A separate CLI comparison used two layers, the fixture
+corpus and an added document with identifiers, Unicode and repeated terms.
+Reindexing preserved the QZT files, ordered evidence references and scores
+in 35 lookups across lexical-only, hash and ruri-v3-130m stores.
+
 ## Reproduce
 
 Use a fresh output directory and non-sensitive inputs. Run from the
@@ -167,6 +198,17 @@ measure_lexical --output-dir "$out/loghub" --corpus "$CORPUS" \
   --paraphrases eval/onecomp/paraphrases.tsv --seed 20260829 --context-chars 24000
 measure_lexical --output-dir "$out/small" --observations 8 --body-chars 12000 \
   --seed 20260304 --context-chars 32000
+```
+
+For the compact index comparison, run the scale and LogHub cases above
+on each revision and add the following small model case. On macOS, prefix
+each evaluation binary invocation with `/usr/bin/time -l` for peak memory.
+
+```sh
+target/release/memory-pager-eval onecomp --output-dir "$out/model" \
+  --observations 8 --body-chars 3200 --seed 20260829 --context-chars 24000 \
+  --max-candidates 64 --embedder ruri-v3-130m --models-dir "$MEMORY_PAGER_MODELS" \
+  --ingest-repeats 0 --warm-rounds 1
 ```
 
 `result.json` contains per-query ranks, status, counts and relative ids.

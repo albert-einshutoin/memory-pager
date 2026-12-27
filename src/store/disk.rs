@@ -1,5 +1,8 @@
 //! The catalog is the only publication point. Immutable files already opened
 //! by another reader remain usable while a writer publishes a new generation.
+mod metadata;
+#[cfg(test)]
+mod tests;
 use super::{
     DocumentRecord, Embedder, EmbedderInfo, EmbeddingIndex, Error, EvidenceFile, INDEX_FILE,
     INDEX_FORMAT, INDEX_FORMAT_VERSION, Index, IndexerInfo, PassageRecord, QZT_FILE, Result, Store,
@@ -20,7 +23,9 @@ const MAX_INDEX: usize = 256 << 20;
 const MAX_CATALOG: usize = 8 << 20;
 const MAX_FILES: usize = 4096;
 const MAX_LAYERS: usize = 256;
-const MAX_ROWS: usize = 150_000;
+pub(super) const MAX_ROWS: usize = 150_000;
+pub(super) const MAX_TERMS: usize = 4_000_000;
+const PAYLOAD_VERSION: &[u8; 4] = b"MPG1";
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -274,11 +279,12 @@ fn check_hash(bytes: &[u8], expected: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
-// A bounded zstd frame of JSON passage metadata, then contiguous LE f32 rows.
+// A bounded zstd frame of binary passage metadata, then contiguous LE f32 rows.
 // A fixed-size prefix binds the payload to the source and model, independent
 // of which other containers have been added to the collection.
 fn binding(layer: &Layer, catalog: &Catalog) -> Result<[u8; 32]> {
     Ok(evidence::blake3(&serde_json::to_vec(&(
+        PAYLOAD_VERSION,
         INDEX_FORMAT_VERSION,
         &layer.evidence,
         &catalog.indexer,
@@ -286,10 +292,15 @@ fn binding(layer: &Layer, catalog: &Catalog) -> Result<[u8; 32]> {
     ))?))
 }
 fn encode(index: &Index, binding: [u8; 32]) -> Result<Vec<u8>> {
-    let metadata = serde_json::to_vec(&index.passages)?;
-    bound(metadata.len(), MAX_INDEX)?;
+    let metadata = metadata::encode(index)?;
     let compressed = zstd::bulk::compress(&metadata, 1).map_err(|e| invalid(&e.to_string()))?;
-    let mut out = binding.to_vec();
+    let mut out = PAYLOAD_VERSION.to_vec();
+    out.extend(binding);
+    out.extend(
+        u32::try_from(index.passages.len())
+            .map_err(|_| invalid("row count"))?
+            .to_le_bytes(),
+    );
     out.extend_from_slice(
         &u32::try_from(compressed.len())
             .map_err(|_| invalid("metadata size"))?
@@ -310,59 +321,54 @@ fn decode(
     layer: &Layer,
     catalog: &Catalog,
     metadata_left: &mut usize,
+    rows_left: &mut usize,
 ) -> Result<Index> {
-    if evidence::blake3(bytes) != layer.payload
-        || bytes.get(..32) != Some(&binding(layer, catalog)?)
-        || bytes.len() < 36
-    {
+    let (header, body) = bytes
+        .split_first_chunk::<44>()
+        .ok_or_else(|| invalid("truncated header"))?;
+    if &header[..4] != PAYLOAD_VERSION {
+        return Err(invalid("unsupported payload version"));
+    }
+    if evidence::blake3(bytes) != layer.payload || header[4..36] != binding(layer, catalog)? {
         return Err(invalid("index digest or binding mismatch"));
     }
-    let n = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
-    let (frame, raw) = bytes[36..]
+    let rows = u32::from_le_bytes(header[36..40].try_into().unwrap()) as usize;
+    *rows_left = rows_left
+        .checked_sub(rows)
+        .ok_or_else(|| invalid("too many rows"))?;
+    let n = u32::from_le_bytes(header[40..].try_into().unwrap()) as usize;
+    let (frame, raw) = body
         .split_at_checked(n)
         .ok_or_else(|| invalid("truncated index"))?;
+    let width = match &catalog.embedder {
+        Some(info) => info
+            .dims
+            .checked_mul(4)
+            .filter(|n| *n > 0 && *n <= 65536)
+            .ok_or_else(|| invalid("dimensions"))?,
+        None => 0,
+    };
+    if width.checked_mul(rows) != Some(raw.len()) {
+        return Err(invalid("wrong vector length"));
+    }
+    if zstd::zstd_safe::find_frame_compressed_size(frame) != Ok(n) {
+        return Err(invalid("expected one metadata frame"));
+    }
     let size = zstd::zstd_safe::get_frame_content_size(frame)
         .ok()
         .flatten()
         .filter(|s| *s <= MAX_INDEX as u64)
         .ok_or_else(|| invalid("oversize metadata"))?;
     let size = usize::try_from(size).map_err(|_| invalid("size"))?;
+    if !(rows * metadata::ROW_HEADER..=rows * metadata::MAX_ROW).contains(&size) {
+        return Err(invalid("metadata size inconsistent with row count"));
+    }
     *metadata_left = metadata_left
         .checked_sub(size)
         .ok_or_else(|| invalid("metadata exceeds collection limit"))?;
     let metadata = zstd::bulk::decompress(frame, size).map_err(|e| invalid(&e.to_string()))?;
-    let passages: Vec<PassageRecord> = serde_json::from_slice(&metadata)?;
-    bound(passages.len(), MAX_ROWS)?;
-    let mut end = 0;
-    let by_id: HashMap<_, _> = layer
-        .documents
-        .iter()
-        .map(|d| (d.doc_id.as_str(), d))
-        .collect();
-    for p in &passages {
-        let r = &p.evidence;
-        if r.container_id != layer.evidence.container_id
-            || r.length == 0
-            || r.length > segment::MAX_PASSAGE_BYTES as u64
-            || r.offset < end
-            || !by_id
-                .get(r.doc_id.as_str())
-                .is_some_and(|doc| doc.contains(r))
-            || p.terms.values().any(|&v| v == 0 || u64::from(v) > r.length)
-        {
-            return Err(invalid("invalid passage"));
-        }
-        end = r.end().ok_or_else(|| invalid("range overflow"))?;
-    }
+    let passages = metadata::decode(&metadata, layer, rows)?;
     let embedding = if let Some(info) = &catalog.embedder {
-        let width = info
-            .dims
-            .checked_mul(4)
-            .filter(|n| *n > 0 && *n <= 65536)
-            .ok_or_else(|| invalid("dimensions"))?;
-        if width.checked_mul(passages.len()) != Some(raw.len()) {
-            return Err(invalid("wrong vector length"));
-        }
         let vectors = raw
             .chunks_exact(width)
             .map(|row| {
@@ -380,9 +386,6 @@ fn decode(
             vectors,
         })
     } else {
-        if !raw.is_empty() {
-            return Err(invalid("unexpected vector payload"));
-        }
         None
     };
     Ok(Index {
@@ -676,7 +679,7 @@ impl Store {
         let mut index_bytes = 0;
         let at = now()?;
         let mut owners = HashMap::new();
-        let mut total_rows = 0;
+        let mut rows_left = MAX_ROWS;
         for (i, l) in catalog.layers.iter().enumerate() {
             for d in &l.documents {
                 owners.insert(&d.doc_id, i);
@@ -694,9 +697,7 @@ impl Store {
             let raw = read_file(&dir.join(payload_name(&layer.payload)), bytes_left)?;
             bytes_left -= raw.len();
             index_bytes += raw.len();
-            let part = decode(&raw, layer, &catalog, &mut metadata_left)?;
-            total_rows += part.passages.len();
-            bound(total_rows, MAX_ROWS)?;
+            let part = decode(&raw, layer, &catalog, &mut metadata_left, &mut rows_left)?;
             let active = |id: &String| {
                 owners.get(id) == Some(&i)
                     && !catalog.deleted.contains_key(id)

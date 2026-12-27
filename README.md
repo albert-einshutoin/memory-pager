@@ -111,11 +111,13 @@ For a v2 store run `memory-pager --store NEW migrate OLD --embedder none`.
 For an independently trusted QZT with a Document Index, use
 `memory-pager --store NEW import FILE --blake3 HEX --embedder none`.
 Neither operation modifies the original. Use `reindex` for a missing or
-corrupt derived index in a v3 store. For a v3 catalog with the previous
-`unicode-cjk-pairs-id-v2` tokenizer, run `memory-pager --store STORE reindex
---embedder none` for lexical use, or replace `none` with the model name to
-rebuild vectors. Reindexing changes the catalog digest and preserves the QZT
-files. See [recovery and limits](docs/DESIGN.md).
+corrupt derived index in a v3 store. **Upgrading an existing v3 store**
+requires rebuilding pre-`MPG1` indexes even if the tokenizer already matches.
+The same command upgrades the older `unicode-cjk-pairs-id-v2` tokenizer.
+Run `memory-pager --store STORE reindex --embedder none` for lexical use,
+or replace `none` with the model name to rebuild vectors. Run
+`memory-pager --store STORE verify` and refresh any pinned catalog digest.
+The QZT files stay unchanged. See [recovery and limits](docs/DESIGN.md).
 
 ## Evaluation
 

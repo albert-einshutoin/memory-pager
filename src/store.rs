@@ -630,12 +630,12 @@ fn build_index(
     let mut passage_texts = Vec::new();
     let mut term_count = 0;
     for (doc, text) in documents.iter().zip(texts) {
-        for range in segment::bounded_passages(text, 150_000 - passages.len()) {
-            disk::bound(passages.len() + 1, 150_000)?;
+        for range in segment::bounded_passages(text, disk::MAX_ROWS - passages.len()) {
+            disk::bound(passages.len() + 1, disk::MAX_ROWS)?;
             let passage = &text[range.clone()];
             let terms = lexical::term_counts(passage);
             term_count += terms.len();
-            disk::bound(term_count, 4_000_000)?;
+            disk::bound(term_count, disk::MAX_TERMS)?;
             passages.push(PassageRecord {
                 evidence: EvidenceRef {
                     container_id,
