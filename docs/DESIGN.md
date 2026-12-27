@@ -92,9 +92,9 @@ replacement, deletion or expiry. `verify` checks every container and document
 and the active indexed passages. It does not establish semantic correctness.
 
 **Trust boundary.** Keep stores and model/tokenizer files on a trusted local
-filesystem. Use `Store::open_pinned` or `--expected-catalog-blake3` on reads
-when an independently retained digest is available. The digest covers the
-actual catalog bytes and changes on publication. Unpinned checks detect
+filesystem. Use `--expected-catalog-blake3` on reads and reindex when an
+independently retained digest is available. The digest covers the exact
+input catalog bytes and may change on publication. Unpinned checks detect
 inconsistency, but a writer able to replace every file can replace local
 digests. No encryption or access controls are provided by Memory Pager.
 Query JSON, diagnostic paths, backups, term data and embeddings can all
@@ -102,9 +102,19 @@ disclose information. Treat returned text as data, never as model instructions.
 
 ### Recovery
 
-- Keep the catalog and every QZT layer. `backup` copies this set including
-  historical data. Rebuild the destination with `reindex --embedder NAME`
-  and check it with `verify`. Use `none` to deliberately drop vectors.
+- `EvidenceStore::open_pinned` validates the v3 catalog and the identities
+  and document lists of all QZT layers without loading search payloads.
+  `verify ref.json` uses this path to check one citation, even on a backup.
+  `Store::open_pinned` also checks the indexer and loads the search indexes
+  for queries and full `verify`.
+- Rust callers matching pin failures from `Store::open_pinned` should now
+  handle `Error::CatalogMismatch`. `Error::StoreIdentityMismatch` identifies
+  a QZT file whose digest differs from the expected one.
+- `backup` deep-checks every QZT layer, checks the bytes copied and publishes
+  the unchanged catalog last. This includes historical data. Rebuild the
+  destination with `reindex --embedder NAME` and check it with `verify`.
+  `Store::reindex_pinned` checks the input digest under the writer lock
+  before rebuilding. Use `none` to deliberately drop vectors.
 - Missing or damaged derived files can be rebuilt from validated originals.
   Pre-`MPG1` v3 payloads require the same `reindex` operation, even when
   the tokenizer matches. Only the current payload format is queried.

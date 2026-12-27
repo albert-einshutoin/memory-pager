@@ -189,20 +189,26 @@ pub(crate) fn ambiguous_lines(query: &str, rows: &[(Hit, String)]) -> bool {
 
 /// An opened store whose index is bound to its evidence file.
 pub struct Store {
-    dir: PathBuf,
+    evidence: EvidenceStore,
     index: Index,
     bm25: std::sync::OnceLock<Bm25<'static>>,
+    index_bytes: usize,
+}
+
+/// The committed catalog and QZT layers, independent of disposable search
+/// indexes. Use for backup and verifying a saved citation during recovery.
+pub struct EvidenceStore {
+    dir: PathBuf,
     catalog: disk::Catalog,
     catalog_bytes: Vec<u8>,
     readers: HashMap<[u8; 16], usize>,
     stores: Vec<qzt::QztReader>,
-    index_bytes: usize,
 }
 
 impl Store {
     /// Store directory.
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.evidence.dir
     }
 
     /// The derived index.
@@ -214,10 +220,11 @@ impl Store {
     /// added after the initial snapshot.
     pub fn document_ref(&self, id: &str) -> Result<EvidenceRef> {
         let i = self
+            .evidence
             .catalog
             .owner(id, disk::now()?)
             .ok_or_else(|| Error::UnknownDocument(id.into()))?;
-        let layer = &self.catalog.layers[i];
+        let layer = &self.evidence.catalog.layers[i];
         let d = layer
             .documents
             .iter()
@@ -263,7 +270,8 @@ impl Store {
         }
         let at = disk::now()?;
         let layer = |i: usize| {
-            &self.catalog.layers[self.readers[&self.index.passages[i].evidence.container_id]]
+            let id = &self.index.passages[i].evidence.container_id;
+            &self.evidence.catalog.layers[self.evidence.readers[id]]
         };
         let live = |i| layer(i).expires_at.is_none_or(|end| end > at);
         let identifier = lexical::identifier(query);
@@ -460,13 +468,15 @@ impl Store {
 
     /// Deep-check all layers, including superseded and deleted documents.
     pub fn verify_all(&self) -> Result<()> {
-        for reader in &self.stores {
+        for (reader, layer) in self
+            .evidence
+            .stores
+            .iter()
+            .zip(&self.evidence.catalog.layers)
+        {
             reader.verify(qzt::VerifyLevel::Deep)?;
-        }
-        for layer in &self.catalog.layers {
             for d in &layer.documents {
-                self.stores[self.readers[&layer.evidence.container_id]]
-                    .read_document_verified(&d.doc_id, &checksum_from(d.blake3))?;
+                reader.read_document_verified(&d.doc_id, &checksum_from(d.blake3))?;
             }
         }
         let mut verifier = self.verifier();
@@ -504,6 +514,17 @@ impl Store {
 
     /// A verifier that caches verified documents across refs.
     pub fn verifier(&self) -> Verifier<'_> {
+        self.evidence.verifier()
+    }
+
+    /// Verify one reference against the committed evidence.
+    pub fn verify(&self, evidence: &EvidenceRef) -> Result<Vec<u8>> {
+        self.evidence.verify(evidence)
+    }
+}
+
+impl EvidenceStore {
+    fn verifier(&self) -> Verifier<'_> {
         Verifier {
             store: self,
             documents: HashMap::new(),
@@ -534,7 +555,7 @@ pub(crate) struct Candidates {
 
 /// Verifies evidence refs against the container.
 pub struct Verifier<'a> {
-    store: &'a Store,
+    store: &'a EvidenceStore,
     documents: HashMap<([u8; 16], String), Vec<u8>>,
 }
 
@@ -558,7 +579,7 @@ impl Verifier<'_> {
             let i = *store.readers.get(&evidence.container_id).ok_or_else(|| {
                 Error::ContainerMismatch {
                     expected: to_hex(&evidence.container_id),
-                    actual: to_hex(&store.index.evidence.container_id),
+                    actual: to_hex(&store.catalog.layers[0].evidence.container_id),
                 }
             })?;
             let doc = store.catalog.layers[i]

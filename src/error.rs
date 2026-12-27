@@ -24,6 +24,11 @@ pub enum Error {
         expected: String,
         actual: String,
     },
+    /// The exact catalog bytes differ from the caller's trusted digest.
+    CatalogMismatch {
+        expected: String,
+        actual: String,
+    },
     /// An evidence ref names a different QZT container.
     ContainerMismatch {
         expected: String,
@@ -111,6 +116,10 @@ impl fmt::Display for Error {
             Self::StoreIdentityMismatch { expected, actual } => write!(
                 f,
                 "evidence file identity mismatch: index expects blake3 {expected}, file is {actual}"
+            ),
+            Self::CatalogMismatch { expected, actual } => write!(
+                f,
+                "catalog identity mismatch: expected blake3 {expected}, catalog is {actual}"
             ),
             Self::ContainerMismatch { expected, actual } => write!(
                 f,
