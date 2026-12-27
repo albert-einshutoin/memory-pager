@@ -58,11 +58,24 @@ garbage collection and secure erasure are outside this preview.
 | `index-<blake3>.bin` | Rebuildable per-layer passages, lexical terms and optional vectors |
 | `.write.lock` | Writer coordination, never an indicator of a committed store |
 
-Each payload starts with a 32-byte binding to the format, evidence, indexer
-and model. A little-endian u32 gives the length of a zstd frame of JSON
-passage metadata. Vectors follow in passage order as little-endian f32.
-Digest, binding, containment, dimensions, row count and finite normalized
-values are checked. Test hash vectors can be zero. The lexical postings
+The v3 catalog and the derived payload have independent versions.
+All multibyte fields in the payload are little-endian. The 44-byte header
+contains the four bytes `MPG1`, a 32-byte binding to the payload and catalog
+versions, evidence identity, indexer and model, then the passage count and
+compressed metadata length (two u32 values).
+
+One zstd frame holds the passage records. Each record stores the validated
+Document Index ordinal (u16), logical offset (u32), length (u16), 32-byte
+passage BLAKE3 and distinct term count (u16). Terms follow in strictly
+increasing order. A nonzero byte gives the UTF-8 length for a single
+occurrence. Zero introduces an explicit length and frequency (two u16
+values). The term bytes follow either header. The vector region after the
+frame contains contiguous f32 values in passage order.
+
+Open checks the digest, binding, remaining row and decoded byte budgets,
+frame boundaries and vector dimensions and length before decompression.
+It checks document containment, passage order, term sizes and counts, UTF-8
+and finite normalized vectors. Test hash vectors can be zero. The lexical postings
 are built once per open store on first lexical use. Semantic scoring
 visits every active vector except in hybrid identifier lookups, where it
 scores only the lexical candidates. A process holds the container bytes in memory.
@@ -93,6 +106,9 @@ disclose information. Treat returned text as data, never as model instructions.
   historical data. Rebuild the destination with `reindex --embedder NAME`
   and check it with `verify`. Use `none` to deliberately drop vectors.
 - Missing or damaged derived files can be rebuilt from validated originals.
+  Pre-`MPG1` v3 payloads require the same `reindex` operation, even when
+  the tokenizer matches. Only the current payload format is queried.
+  Verify the rebuilt store and update any pinned catalog digest.
   A missing catalog requires a backup. Do not infer the live set by scanning
   filenames. Recovering one trusted QZT into a fresh directory with `import`
   requires its whole-file BLAKE3 and a complete Document Index. It cannot
