@@ -169,11 +169,11 @@ struct ExpectedEmbedder {
 /// Passage ranking.
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
-    /// BM25 only.
+    /// BM25 for words and literal matching for identifier fragments.
     Lexical,
     /// Embedding cosine similarity only.
     Semantic,
-    /// Reciprocal rank fusion of BM25 and embeddings.
+    /// Fuse lexical and embedding ranks. Identifier fragments require a literal match.
     Hybrid,
 }
 

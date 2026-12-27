@@ -77,6 +77,10 @@ mismatch requires reindexing or an explicit `--mode lexical` on an intact store.
   `all` to inspect weak candidates. `query --all` also exposes weak matches.
   `--stop-on-verbatim` is for a known literal. It can stop at a different
   source sharing that wording. Raw ranking scores are not probabilities.
+- For a partial identifier like `AB-12`, keep the original case and punctuation.
+  Lexical and hybrid searches require a literal match in verified text.
+  Check `candidates_capped` even on a hit. A longer, more distinctive fragment
+  can reduce the work needed for common identifiers.
 
 ## Keep evidence recoverable
 
@@ -107,7 +111,11 @@ For a v2 store run `memory-pager --store NEW migrate OLD --embedder none`.
 For an independently trusted QZT with a Document Index, use
 `memory-pager --store NEW import FILE --blake3 HEX --embedder none`.
 Neither operation modifies the original. Use `reindex` for a missing or
-corrupt derived index in a v3 store. See [recovery and limits](docs/DESIGN.md).
+corrupt derived index in a v3 store. For a v3 catalog with the previous
+`unicode-cjk-pairs-id-v2` tokenizer, run `memory-pager --store STORE reindex
+--embedder none` for lexical use, or replace `none` with the model name to
+rebuild vectors. Reindexing changes the catalog digest and preserves the QZT
+files. See [recovery and limits](docs/DESIGN.md).
 
 ## Evaluation
 
