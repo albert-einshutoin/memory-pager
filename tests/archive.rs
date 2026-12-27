@@ -36,7 +36,7 @@ fn cross_block_utf8_overlap_and_exact_partial_bytes() {
     assert_eq!(found.status, Status::Evidence);
     assert_eq!(found.stop_reason, None);
     assert_eq!(found.hits.len(), 2);
-    assert_eq!(found.index_open_bytes, (11 + 4096) * 32);
+    assert_eq!(found.index_open_bytes, 11 * 32 + 8192 * 4 + 2304 * 34);
     assert!(found.index_query_bytes > 0);
     assert_eq!(found.hits[0].offset, BLOCK as u64 - 1);
     assert!(found.blocks_checked < 10);
@@ -67,6 +67,100 @@ fn cross_block_utf8_overlap_and_exact_partial_bytes() {
     assert!(archive.search("abc", 1).is_err());
     assert!(archive.search(&"a".repeat(4097), 1).is_err());
     assert!(archive.search("abcd", 0).is_err());
+}
+
+#[test]
+fn split_columns_prune_a_known_collision_and_reopen_v1() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let input = dir.path().join("source");
+    // Both literals address v1 column 14835. The second first appears
+    // after the training prefix and outside the previous block's lookahead.
+    let mut bytes = vec![b' '; 65 * BLOCK];
+    bytes[..4].copy_from_slice(b"aara");
+    bytes[64 * BLOCK + 4096..64 * BLOCK + 4100].copy_from_slice(b"akak");
+    fs::write(&input, &bytes).unwrap();
+    let archive = Archive::build(&input, &path).unwrap();
+    let pin = evidence::from_hex(&archive.catalog_digest()).unwrap();
+    drop(archive);
+    let current = Archive::open(&path, Some(pin)).unwrap();
+    for (word, pos) in [("aara", 0), ("akak", 64 * BLOCK + 4096)] {
+        let result = current.search(word, 10).unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].offset, pos as u64);
+        assert_eq!(result.blocks_checked, 1);
+    }
+    drop(current);
+
+    // A v1 posting page has 16 raw columns followed by a separate digest
+    // table. Construct that older layout independently of the v2 writer.
+    let mut bitmap = vec![0u8; 65536 * 9];
+    let mut table = Vec::new();
+    for (i, block) in bytes.chunks(BLOCK).enumerate() {
+        table.extend(evidence::blake3(block));
+        let end = bytes.len().min((i + 1) * BLOCK + 4095);
+        for gram in bytes[i * BLOCK..end].windows(4) {
+            let k = u32::from_le_bytes(gram.try_into().unwrap()).wrapping_mul(0x9e37_79b1);
+            bitmap[(k >> 16) as usize * 9 + i / 8] |= 1 << (i % 8);
+        }
+    }
+    for page in bitmap.as_chunks::<{ 16 * 9 }>().0 {
+        table.extend(evidence::blake3(page));
+    }
+    let catalog = path.join(INDEX_FILE);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    manifest["format"] = "memory-pager-archive-v1".into();
+    manifest["hashes"] = evidence::to_hex(&evidence::blake3(&table)).into();
+    bitmap.extend(table);
+    fs::write(path.join("blocks.bin"), bitmap).unwrap();
+    let raw = serde_json::to_vec(&manifest).unwrap();
+    fs::write(&catalog, &raw).unwrap();
+    let old = Archive::open(&path, Some(evidence::blake3(&raw))).unwrap();
+    let found = old.search("akak", 10).unwrap();
+    assert_eq!(found.blocks_checked, 2);
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].offset, (64 * BLOCK + 4096) as u64);
+    assert_eq!(found.index_query_bytes, 16 * 9);
+}
+
+#[test]
+fn malformed_v2_directory_cannot_redirect_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let input = dir.path().join("source");
+    fs::write(&input, "corpus").unwrap();
+    drop(Archive::build(&input, &path).unwrap());
+    let catalog = path.join(INDEX_FILE);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    assert_eq!(manifest["format"], "memory-pager-archive-v2");
+    for invalid in [
+        serde_json::json!({"memory-pager-archive-v2":null}),
+        serde_json::json!("memory-pager-archive-v3"),
+    ] {
+        let mut bad = manifest.clone();
+        bad["format"] = invalid;
+        fs::write(&catalog, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(Archive::open(&path, None).is_err());
+    }
+    let index = path.join("blocks.bin");
+    let raw = fs::read(&index).unwrap();
+    let entries = raw.len() - 2304 * 34;
+    let tags = entries - 8192 * 4;
+    for damage in 0..3 {
+        let mut bad = raw.clone();
+        match damage {
+            0 => bad.copy_within(tags..tags + 4, tags + 4),
+            1 => bad[entries..entries + 2].fill(0xff),
+            _ => bad[entries..entries + 2].copy_from_slice(&1u16.to_le_bytes()),
+        }
+        // Exercise structure validation even when the table hash agrees.
+        manifest["hashes"] = evidence::to_hex(&evidence::blake3(&bad[tags - 32..])).into();
+        fs::write(&catalog, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(&index, bad).unwrap();
+        assert!(matches!(Archive::open(&path, None), Err(Error::Invalid(_))));
+    }
 }
 
 #[test]

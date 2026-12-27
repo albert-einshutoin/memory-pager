@@ -39,6 +39,8 @@ printf 'cache ready\nworker finished\n' > "$archive/log.txt"
 終了コードが 0 で、最終行の `summary.hits` が受け取った件数と一致することを確認してください。
 作成時の `catalog_blake3` を別に保管し、
 検索・復元時に `--expected-catalog-blake3 HEX` で指定できます。
+新しいアーカイブは索引をページ単位で圧縮します。既存の v1 はそのまま検索・復元できます。
+新しい索引を使うには原文から別のディレクトリに再構築し、新しいカタログのハッシュを保存してください。
 [実データの測定結果と上限](docs/eval/archive.md)も参照してください。
 
 ## 言い換えで探す

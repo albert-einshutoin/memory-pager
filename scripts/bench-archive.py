@@ -95,21 +95,28 @@ def verify_stream(output, expected, query, pin, name):
     output.seek(0)
     expected.seek(0)
     total = 0
+    hit_blocks = 0
+    previous = None
     while raw := expected.read(8):
         hit = json.loads(output.readline())
         if hit["offset"] != struct.unpack("<Q", raw)[0] or hit["length"] != len(query):
             raise RuntimeError(f"{name} mismatch at hit {total}")
+        block = hit["offset"] // 65536
+        if block != previous:
+            hit_blocks += 1
+            previous = block
         total += 1
     result = json.loads(output.readline())["summary"]
     require(not output.read(1), f"trailing data for {name}")
     require(result["hits"] == total and result["stop_reason"] is None, name)
     require(result["catalog_blake3"] == pin, "wrong snapshot")
     require(result["status"] == ("evidence" if total else "unknown"), name)
+    require(hit_blocks <= result["blocks_checked"] <= (SIZE + 65535) // 65536, name)
     if name in ("identity", "adenine", "tion"):
         require(result["blocks_checked"] > 256, f"did not exceed candidate limit for {name}")
     if name == "tion":
         require(total > 1_000_000, "expected a high-volume result stream")
-    return result
+    return result, hit_blocks
 
 
 def main(binary, source, work, stack):
@@ -138,8 +145,11 @@ def main(binary, source, work, stack):
             for name, query in queries.items():
                 with tempfile.TemporaryFile(dir=work) as output:
                     measure(cmd + ["search", "--all", "--", query.decode()], streams[name], output)
-                    report = verify_stream(output, offsets[name], query, pin, name)
+                    report, matched = verify_stream(output, offsets[name], query, pin, name)
                     complete[name] = dict(hits=report["hits"], blocks=report["blocks_checked"],
+                                          empty_candidates=report["blocks_checked"] - matched,
+                                          index_open_bytes=report["index_open_bytes"],
+                                          index_query_bytes=report["index_query_bytes"],
                                           **report["work"], **summary(streams[name]))
                 if name == "tion":
                     continue  # Extra output stress case, outside the original top-three benchmark.

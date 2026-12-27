@@ -50,6 +50,9 @@ every occurrence, including overlaps, as JSON Lines in byte order. Require a
 successful exit and a final `summary.hits` equal to the number of matches
 received. Keep the build receipt's `catalog_blake3`
 separately and pass `--expected-catalog-blake3 HEX` on searches and reads.
+New archives compress the index in independently verified pages. Existing
+v1 archives remain readable. To use the new index, build from the original
+file into a fresh directory and save the new catalog digest.
 The [archive guide and measurements](docs/eval/archive.md) cover limits,
 memory and checks. Use ordinary ingest for ranked multi-document search.
 
