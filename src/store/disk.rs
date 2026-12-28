@@ -11,6 +11,7 @@ use super::{
     Result, Store, build_index, check_documents, checksum_from, collect_documents, evidence, io_at,
     segment, to_hex, validate_vectors,
 };
+use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -155,12 +156,16 @@ pub(super) fn lock(dir: &Path, new: bool) -> Result<fs::File> {
 // belong to readers, even if the directory sync subsequently fails.
 struct Publication<'a> {
     dir: &'a Path,
-    created: Vec<std::path::PathBuf>,
+    created: Vec<(std::path::PathBuf, Option<Handle>)>,
     lock_file: fs::File,
 }
 impl Drop for Publication<'_> {
     fn drop(&mut self) {
-        for path in self.created.drain(..).rev() {
+        for (path, handle) in self.created.drain(..).rev() {
+            if handle.is_some_and(|file| check_identity(&path, &file).is_err()) {
+                eprintln!("leaving changed file in place: {}", path.display());
+                continue;
+            }
             if let Err(error) = fs::remove_file(&path) {
                 eprintln!("cleanup {}: {error}", path.display());
             }
@@ -171,6 +176,17 @@ impl Drop for Publication<'_> {
             eprintln!("unlock {}: {error}", self.dir.display());
         }
     }
+}
+fn check_identity(path: &Path, original: &Handle) -> Result<()> {
+    if !fs::symlink_metadata(path).map_err(io_at(path))?.is_file()
+        || &Handle::from_path(path).map_err(io_at(path))? != original
+    {
+        return Err(Error::Invalid(format!(
+            "file replaced before publication: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 impl<'a> Publication<'a> {
     fn new(dir: &'a Path, new: bool) -> Result<Self> {
@@ -196,6 +212,16 @@ impl<'a> Publication<'a> {
     }
 
     fn publish(&mut self, name: &str, tmp: tempfile::NamedTempFile, exists: bool) -> Result<()> {
+        self.publish_checked(name, tmp, exists, || Ok(()))
+    }
+
+    fn publish_checked(
+        &mut self,
+        name: &str,
+        mut tmp: tempfile::NamedTempFile,
+        exists: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let dir = self.dir;
         let path = dir.join(name);
         tmp.as_file().sync_all().map_err(io_at(&path))?;
@@ -206,6 +232,22 @@ impl<'a> Publication<'a> {
             fs::File::open(dir)
                 .and_then(|d| d.sync_all())
                 .map_err(io_at(dir))?;
+        }
+        check()?;
+        if name == INDEX_FILE {
+            for (created, handle) in &self.created {
+                if let Some(file) = handle {
+                    check_identity(created, file)?;
+                }
+            }
+        }
+        // persist() renames a path. A replaced temporary path must neither
+        // overwrite a committed index nor be removed by the temporary guard.
+        let handle = Handle::from_file(tmp.as_file().try_clone().map_err(io_at(&path))?)
+            .map_err(io_at(&path))?;
+        if let Err(error) = check_identity(tmp.path(), &handle) {
+            tmp.disable_cleanup(true);
+            return Err(error);
         }
         if exists {
             tmp.persist(&path)
@@ -224,7 +266,10 @@ impl<'a> Publication<'a> {
                     ))
                 })?;
         } else if !exists {
-            self.created.push(path);
+            // Keep handles for the fixed archive pair through the final
+            // digest pass without pinning hundreds of document layers.
+            let handle = matches!(name, QZT_FILE | archive::INDEX).then_some(handle);
+            self.created.push((path, handle));
         }
         Ok(())
     }
@@ -715,6 +760,69 @@ impl Store {
             Some(evidence::blake3(&self.evidence.catalog_bytes)),
         )?;
         Ok(())
+    }
+
+    /// Compare caller-selected sources for the same assertion. Distinct
+    /// current bytes require human review, regardless of relative timestamps.
+    pub fn resolve(&self, documents: &[String]) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let mut seen = HashSet::new();
+        if !(1..=64).contains(&documents.len())
+            || documents
+                .iter()
+                .any(|d| d.trim().is_empty() || !seen.insert(d))
+        {
+            return Err(Error::Invalid(
+                "expected 1..64 distinct document ids".into(),
+            ));
+        }
+        let catalog = &self.evidence.catalog;
+        let at = now()?;
+        let mut sources = Vec::new();
+        let mut active = Vec::new();
+        let mut verifier = self.verifier();
+        for id in documents {
+            let mut revisions = Vec::new();
+            let deleted = catalog.deleted.get(id);
+            // Immutable layer order decides ties even on a one-second clock.
+            for (i, layer) in catalog.layers.iter().enumerate().rev() {
+                let Some(doc) = layer.documents.iter().find(|d| &d.doc_id == id) else {
+                    continue;
+                };
+                let reference = evidence::EvidenceRef {
+                    container_id: layer.evidence.container_id,
+                    doc_id: id.clone(),
+                    offset: doc.offset,
+                    length: doc.length,
+                    blake3: doc.blake3,
+                };
+                verifier.verify(&reference)?;
+                let state = if !revisions.is_empty() {
+                    "superseded"
+                } else if catalog.owner(id, at) == Some(i) {
+                    active.push(doc.blake3);
+                    "current"
+                } else if deleted.is_some() {
+                    "withdrawn"
+                } else {
+                    "expired"
+                };
+                revisions.push(json!({"state":state, "evidence":reference,
+                    "recorded_at":layer.recorded_at, "expires_at":layer.expires_at}));
+            }
+            sources.push(json!({"doc_id":id, "withdrawn_at":deleted, "revisions":revisions}));
+        }
+        let status = if active.windows(2).any(|w| w[0] != w[1]) {
+            "conflict"
+        } else if active.len() != documents.len() {
+            "unknown"
+        } else {
+            "current"
+        };
+        Ok(
+            json!({"schema":"memory-pager-resolution-v1", "catalog_blake3":self.catalog_digest(),
+            "as_of":at, "status":status, "sources":sources}),
+        )
     }
 
     fn from_evidence(evidence: EvidenceStore) -> Result<Self> {

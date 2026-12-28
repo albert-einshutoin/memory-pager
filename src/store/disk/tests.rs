@@ -2,6 +2,47 @@ use super::*;
 use crate::{HashEmbedder, lexical};
 
 #[test]
+fn replaced_temporary_index_does_not_overwrite_existing_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tx = Publication::new(dir.path(), true).unwrap();
+    let index = dir.path().join(archive::INDEX);
+    fs::write(&index, b"previous").unwrap();
+    let tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let path = tmp.path().to_owned();
+    let result = tx.publish_checked(archive::INDEX, tmp, true, || {
+        fs::rename(&path, dir.path().join("moved")).unwrap();
+        fs::write(&path, b"unrelated").unwrap();
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(index).unwrap(), b"previous");
+    assert_eq!(fs::read(path).unwrap(), b"unrelated");
+}
+
+#[test]
+fn swapped_original_after_hashing_neither_commits_nor_removes_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let qzt = dir.path().join(QZT_FILE);
+    let mut tx = Publication::new(dir.path(), true).unwrap();
+    tx.write(QZT_FILE, b"original", false).unwrap();
+    tx.write(archive::INDEX, b"index", false).unwrap();
+    let verified = fs::File::open(&qzt).unwrap();
+    fs::rename(&qzt, dir.path().join("previous")).unwrap();
+    fs::write(&qzt, b"replaced").unwrap();
+    assert_eq!(std::io::read_to_string(verified).unwrap(), "original");
+    let error = tx.write(INDEX_FILE, b"manifest", false).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("file replaced before publication")
+    );
+    drop(tx);
+    assert!(!dir.path().join(INDEX_FILE).exists());
+    assert!(!dir.path().join(archive::INDEX).exists());
+    assert_eq!(fs::read(&qzt).unwrap(), b"replaced");
+}
+
+#[test]
 fn metadata_round_trip_preserves_long_terms_counts_and_empty_rows() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("note");

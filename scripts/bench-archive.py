@@ -1,10 +1,12 @@
 """Reproduce the 1 GiB Wikipedia archive benchmark on macOS or Linux.
 
-Usage: python3 scripts/bench-archive.py MEMORY_PAGER CORPUS_TXT WORK_DIR
+Usage: python3 scripts/bench-archive.py MEMORY_PAGER CORPUS_TXT WORK_DIR [--import-qzt FILE BLAKE3]
 Only the local fixture and a fresh temporary archive are accessed. No bodies
 or sampled phrases are included in the resulting JSON report.
 """
+import argparse
 from contextlib import ExitStack
+import filecmp
 import hashlib
 import json
 import os
@@ -81,14 +83,14 @@ def measure(command, samples, output=None):
     require(child.returncode == 0, "memory-pager command failed")
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     require(0 < rss < 256 * MIB, f"invalid or excessive child RSS: {rss}")
-    samples.append((elapsed, rss))
+    samples.append((elapsed, rss, (usage.ru_utime + usage.ru_stime) * 1000))
     return data
 
 
 def summary(samples):
-    times, rss = zip(*samples)
+    times, rss, cpu = zip(*samples)
     return dict(count=len(times), min_ms=min(times), median_ms=statistics.median(times),
-                max_ms=max(times), max_rss_bytes=max(rss))
+                max_ms=max(times), max_rss_bytes=max(rss), median_cpu_ms=statistics.median(cpu))
 
 
 def verify_stream(output, expected, query, pin, name):
@@ -120,7 +122,7 @@ def verify_stream(output, expected, query, pin, name):
     return result, hit_blocks
 
 
-def main(binary, source, work, stack):
+def main(binary, source, work, stack, import_qzt=None):
     require(sys.platform in ("darwin", "linux"), "requires macOS or Linux wait4")
     queries, offsets = reference(source, stack, work)
     ranges = [(0, 512), (65535, 512), (SIZE // 2, MIB), (SIZE - 512, 512)]
@@ -131,18 +133,27 @@ def main(binary, source, work, stack):
             f.seek(pos)
             expected[pos] = f.read(length)
 
-    builds, searches, restores = [], [], []
+    builds, searches, restores, repairs = [], [], [], []
     details = {}
     streams = {k: [] for k in queries}
     complete = {}
     for trial in range(3):
         with tempfile.TemporaryDirectory(dir=work) as archive:
             cmd = [binary, "--store", archive, "archive"]
-            receipt = json.loads(measure(cmd + ["build", source], builds))
+            create = ["import", import_qzt[0], "--blake3", import_qzt[1]] if import_qzt else ["build", source]
+            receipt = json.loads(measure(cmd + create, builds))
             require(receipt["source_bytes"] == SIZE, "wrong input size")
             pin = receipt["catalog_blake3"]
             sizes = {p.name: p.stat().st_size for p in Path(archive).iterdir()}
             cmd += ["--expected-catalog-blake3", pin]
+            if import_qzt:
+                store = Path(archive)
+                index = store / "blocks.bin"
+                previous = index.rename(store / "held.bin")
+                require(json.loads(measure(cmd + ["reindex"], repairs)) == receipt, "receipt changed")
+                require(receipt["qzt_blake3"] == import_qzt[1], "wrong QZT digest")
+                require(filecmp.cmp(import_qzt[0], store / "evidence.qzt", shallow=False), "QZT changed")
+                require(filecmp.cmp(previous, index, shallow=False), "index changed")
             for name, query in queries.items():
                 with tempfile.TemporaryFile(dir=work) as output:
                     measure(cmd + ["search", "--all", "--", query.decode()], streams[name], output)
@@ -174,11 +185,18 @@ def main(binary, source, work, stack):
                 data = measure(cmd + ["read", str(pos), str(length)], restores)
                 require(data == expected[pos], f"range mismatch at {pos}")
         print(f"trial {trial + 1} complete", file=sys.stderr)
+    setup = {"import": summary(builds), "reindex": summary(repairs)} if import_qzt else {"build": summary(builds)}
     print(json.dumps(dict(source_bytes=SIZE, source_sha256=SHA256, sizes=sizes,
-                          build=summary(builds), search=summary(searches),
+                          **setup, search=summary(searches),
                           read=summary(restores), queries=details, complete=complete), indent=2))
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("binary", "source", "work"):
+        parser.add_argument(arg, type=Path)
+    parser.add_argument("--import-qzt", nargs=2, metavar=("FILE", "BLAKE3"))
+    args = parser.parse_args()
     with ExitStack() as files:
-        main(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]), stack=files)
+        main(args.binary.resolve(strict=True), args.source.resolve(strict=True),
+             args.work.resolve(strict=True), files, args.import_qzt)

@@ -2,9 +2,13 @@
 
 ローカルのログやメモから、モデルに渡す引用と出典を取り出すツールです。QZT が原本の保存と検証を担い、Memory Pager が検索と引用の選択を担います。回答の生成や事実認定は行いません。
 
+[1.18 GB の復旧試験、30m と 130m の比較、配布物の検証結果](docs/eval/acceptance.md)
+
 ## まず手元のサンプルを検索する
 
-Rust 1.94 以降が必要です。初回ビルドでは固定した依存パッケージを取得します。検索時の外部通信はありません。
+配布ファイルを使う場合、別に受け取った信頼できる SHA-256 と照合してから展開します。macOS では実際のファイル名に合わせて `shasum -a 256 -c NAME.tar.gz.sha256` と `tar -xzf NAME.tar.gz` を順に実行してください。展開先で `shasum -a 256 -c SHA256SUMS` を確認し、`mp=./memory-pager` を設定して下の `work=` から始めます。配布物は未署名です。モデルを後で取得する場合は `export MEMORY_PAGER_BIN="$PWD/memory-pager"` を設定します。
+
+ソースからのビルドには Rust 1.94 以降が必要です。初回ビルドでは固定した依存パッケージを取得します。検索時の外部通信はありません。
 
 ```sh
 cargo build --release --locked --no-default-features --bin memory-pager
@@ -40,7 +44,13 @@ printf 'cache ready\nworker finished\n' > "$archive/log.txt"
 作成時の `catalog_blake3` を別に保管し、
 検索・復元時に `--expected-catalog-blake3 HEX` で指定できます。
 新しいアーカイブは索引をページ単位で圧縮します。既存の v1 はそのまま検索・復元できます。
-新しい索引を使うには原文から別のディレクトリに再構築し、新しいカタログのハッシュを保存してください。
+作成時の `catalog_blake3` と原本全体の `qzt_blake3` を別に保管します。前者を `catalog_pin`、後者を `qzt_pin` に設定すると、次の1行目で v2 索引を復旧できます。カタログも失った場合は2行目で QZT 原本から別の保存先を作成し、新しいカタログのハッシュを保管してください。
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive reindex
+"$mp" --store "$archive/new" archive import "$archive/data/evidence.qzt" --blake3 "$qzt_pin"
+```
+
 [実データの測定結果と上限](docs/eval/archive.md)も参照してください。
 
 ## 言い換えで探す
@@ -104,6 +114,8 @@ printf '%s\n' '[{"role":"user","content":"原因は？"},{"role":"tool","key":"t
 
 ## 更新と復旧
 
+- `resolve ID [別のID ...]` で同じ事柄に関する文書の履歴と有効な原文を照合します。全文が異なる場合は `conflict` として両方の出典を保持します。保存済みの引用は `verify ref.json` の `verified` で原文との一致、`current` で現在も有効かを確認できます。
+- [JSON Lines API・エージェント・MCP の使い方](docs/agent-api.md)では、固定したカタログで検索と再検証を繰り返せます。サンプルは `python3 examples/agent.py --binary "$mp" --store "$work/notes" --pin "$pin" --query '複製遅延は何秒だった？'` で実行できます。`pin` に取り込み時のカタログのハッシュを指定してください。
 - `info` で文書 ID と履歴を確認し、`add DIR` で追加します。単一ファイルの更新は `update FILE --doc-id ID` で既存の対象を指定します。ディレクトリの更新は相対パスが ID です。
 - `delete ID` と `--expires-at UNIX秒` は検索対象から外します。**過去の原本とバックアップには残ります。** 非公開の保存先を使い、取り込み前に入力を確認してください。ドットで始まる名前などの自動除外と `--exclude 名前` だけで全ての秘密情報を検出することはできません。
 - v3 のカタログと QZT 原本が正常なら、索引が古い場合や破損・欠損している場合も `backup NEW` で全原本とカタログをコピーできます。保存済みの引用は復元先でもすぐに `verify ref.json` で照合できます。検索とストア全体の `verify` には索引の再作成が必要です。

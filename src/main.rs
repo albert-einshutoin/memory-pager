@@ -1,4 +1,5 @@
 //! `memory-pager` CLI: ingest -> query -> context.
+mod api;
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,14 @@ use memory_pager::{
 enum ArchiveAction {
     /// Create a new archive from one regular UTF-8 file (up to 2 GiB).
     Build { input: PathBuf },
+    /// Index a byte-identical copy of a separately pinned QZT in a fresh directory.
+    Import {
+        input: PathBuf,
+        #[arg(long)]
+        blake3: String,
+    },
+    /// Restore a v2 index using the trusted catalog pin and the original QZT.
+    Reindex,
     /// Find a literal substring (4..4096 bytes). Offsets are zero-based.
     Search {
         query: String,
@@ -42,14 +51,26 @@ fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResul
     use memory_pager::store::archive::Archive;
     use std::io::Write;
     let open = || Archive::open(dir, pin);
+    let receipt = |(store, qzt): (Archive, [u8; 32])| -> CliResult<()> {
+        writeln!(
+            std::io::stdout().lock(),
+            "{}",
+            serde_json::json!({
+                "catalog_blake3":store.catalog_digest(), "source_bytes":store.source_bytes(),
+                "qzt_blake3":memory_pager::evidence::to_hex(&qzt)
+            })
+        )?;
+        Ok(())
+    };
     match action {
-        ArchiveAction::Build { input } => {
-            let store = Archive::build(&input, dir)?;
-            println!(
-                "{}",
-                serde_json::json!({"catalog_blake3":store.catalog_digest(),"source_bytes":store.source_bytes()})
-            );
+        ArchiveAction::Build { input } => receipt(Archive::build_with_digest(&input, dir)?)?,
+        ArchiveAction::Import { input, blake3 } => {
+            receipt(Archive::import(&input, dir, from_hex(&blake3)?)?)?;
         }
+        ArchiveAction::Reindex => receipt(Archive::reindex(
+            dir,
+            pin.ok_or("archive reindex requires --expected-catalog-blake3")?,
+        )?)?,
         ArchiveAction::Search { query, limit, all } => {
             let store = open()?;
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
@@ -137,12 +158,17 @@ enum Command {
     Add(Change),
     /// Replace documents by relative id, retaining earlier evidence.
     Update(Change),
-    /// Hide an id from future searches. Original bytes remain verifiable.
+    /// Withdraw an id from future searches. Original bytes remain verifiable.
     Delete { doc_id: String },
     /// Copy the catalog and all evidence without using search indexes.
     Backup { destination: PathBuf },
     /// Show identities, revisions, counts and retention metadata as JSON.
     Info,
+    /// Inspect verified revisions of sources reporting the same value.
+    Resolve {
+        #[arg(required = true)]
+        documents: Vec<String>,
+    },
     /// Check the whole store, or verify one JSON reference using only original evidence.
     Verify { reference: Option<PathBuf> },
     /// Print the registered download pins for scripts/fetch-model.sh.
@@ -185,6 +211,8 @@ enum Command {
     },
     /// Read one JSON string per line, reusing one store snapshot and model.
     Batch(ContextArgs),
+    /// Serve read-only v1 JSON Lines over stdin/stdout. Requires a catalog pin.
+    Api(ContextArgs),
     /// Stream, search or partially restore a large immutable UTF-8 file.
     Archive {
         #[command(subcommand)]
@@ -387,8 +415,12 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 | Command::Query { .. }
                 | Command::Context { .. }
                 | Command::Batch(_)
+                | Command::Api(_)
+                | Command::Resolve { .. }
                 | Command::Archive {
-                    action: ArchiveAction::Search { .. } | ArchiveAction::Read { .. }
+                    action: ArchiveAction::Search { .. }
+                        | ArchiveAction::Read { .. }
+                        | ArchiveAction::Reindex
                 }
         )
     {
@@ -470,6 +502,7 @@ fn run(cli: Cli) -> CliResult<()> {
             EvidenceStore::open_pinned(dir, pin)?.backup(&destination)?;
         }
         Command::Info => println!("{}", serde_json::to_string_pretty(&open()?.describe()?)?),
+        Command::Resolve { documents } => println!("{}", open()?.resolve(&documents)?),
         Command::Verify { reference } => verify(dir, pin, reference.as_deref())?,
         Command::Query {
             query,
@@ -488,8 +521,12 @@ fn run(cli: Cli) -> CliResult<()> {
             query,
             options,
             json,
-        } => contexts(&open()?, &options, models, Some(&query), json)?,
-        Command::Batch(options) => contexts(&open()?, &options, models, None, true)?,
+        } => contexts(&open()?, &options, models, Input::Once(&query, json))?,
+        Command::Batch(options) => contexts(&open()?, &options, models, Input::Batch)?,
+        Command::Api(options) => {
+            pin.ok_or("api requires --expected-catalog-blake3")?;
+            contexts(&open()?, &options, models, Input::Api)?;
+        }
         Command::Archive { action } => archive(dir, action, pin)?,
     }
     Ok(())
@@ -596,17 +633,8 @@ fn verify(dir: &Path, pin: Option<[u8; 32]>, reference: Option<&Path>) -> CliRes
     if bytes.len() > 16384 {
         return Err("expected a reference up to 16 KiB".into());
     }
-    let evidence = serde_json::from_slice(&bytes)?;
-    let bytes = store.verify(&evidence)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "verified": true,
-            "evidence": evidence,
-            "length": bytes.len(),
-            "catalog_blake3": store.catalog_digest(),
-        })
-    );
+    let api::Object(evidence) = serde_json::from_slice(&bytes)?;
+    println!("{}", store.verify_citation(&evidence)?);
     Ok(())
 }
 
@@ -636,12 +664,18 @@ fn print_hits(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Once(&'a str, bool),
+    Batch,
+    Api,
+}
+
 fn contexts(
     store: &Store,
     args: &ContextArgs,
     models: Option<&Path>,
-    query: Option<&str>,
-    json: bool,
+    input: Input<'_>,
 ) -> CliResult<()> {
     let (mode, model) = query_embedder(store, args.mode, &args.expected, models)?;
     let rank = ranker(mode, model.as_deref());
@@ -671,15 +705,14 @@ fn contexts(
         args.token_counter.counter()
     };
     let digest = store.catalog_digest();
+    let assemble = |q: &str| assemble_selected(store, q, rank, opts, counter, selection);
+    if matches!(input, Input::Api) {
+        return api::serve(store, |q| api::context(&assemble(q)?, &digest));
+    }
     let emit = |q: &str| -> CliResult<()> {
-        let result = assemble_selected(store, q, rank, opts, counter, selection)?;
+        let result = assemble(q)?;
         let context = &result.context;
-        if json {
-            let mut value = serde_json::to_value(&result)?;
-            value["rendered"] = context.render().into();
-            value["catalog_blake3"] = digest.clone().into();
-            println!("{value}");
-        } else {
+        if matches!(input, Input::Once(_, false)) {
             if result.status == memory_pager::Status::Ambiguous {
                 eprintln!(
                     "# multiple lines match; add a timestamp, host or id to isolate an event"
@@ -706,10 +739,12 @@ fn contexts(
                 context.skipped_duplicate(),
                 result.candidates_capped
             );
+        } else {
+            println!("{}", api::context(&result, &digest)?);
         }
         Ok(())
     };
-    if let Some(q) = query {
+    if let Input::Once(q, _) = input {
         return emit(q);
     }
     let mut reader = std::io::stdin().lock();

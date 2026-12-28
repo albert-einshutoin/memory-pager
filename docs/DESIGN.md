@@ -57,10 +57,11 @@ lock and catalog-last publication as document stores. Its separate
 `memory-pager-archive-v2` catalog binds a QZT stream, its logical length and
 a BLAKE3 digest of the source block hashes, column selectors and compressed
 page directory. Existing v1 archives retain read access through the same
-search and verification code. Build
-from one stable regular UTF-8 file in a private directory. Use a new
-destination. See [archive format and limits](eval/archive.md).
-An archive has one byte coordinate space and no Document Index. Its matches
+search and verification code. Build from a stable UTF-8 file or import a
+byte-identical copy of a pinned QZT in a fresh private directory. Recover
+v2 indexes from the pinned catalog and QZT without replacing either file.
+See [archive format and limits](eval/archive.md).
+An archive uses one byte coordinate space, ignoring any document boundaries. Its matches
 are range coordinates scoped to a catalog digest. Existing v3 document
 references and their full-document verification rules stay unchanged.
 
@@ -105,6 +106,9 @@ range to the corresponding slice. The document cache key includes both
 container and document id. A historical citation remains verifiable after
 replacement, deletion or expiry. `verify` checks every container and document
 and the active indexed passages. It does not establish semantic correctness.
+For one reference, `verify ref.json` reports authenticity and current
+membership separately. Compare full revisions for selected IDs using
+`resolve`. Different current bytes require review regardless of timestamp.
 
 **Trust boundary.** Keep stores and model/tokenizer files on a trusted local
 filesystem. Use `--expected-catalog-blake3` on reads and reindex when an
@@ -318,6 +322,10 @@ each budget directly. Evaluation reports include relative document ids,
 hashes and corpus labels. Use non-sensitive inputs.
 
 ## 8. Integration status
+
+The [v1 JSON Lines API](agent-api.md) serves read-only context, verification
+and revision comparison in one pinned process. The agent example offers
+an optional stdio MCP adapter. Treat retrieved text as untrusted input.
 
 The pinned library provides streaming file readers and writers, the Document
 Index accessor, verified batch reads and shared evaluation conditions. The public QZT CLI is not needed

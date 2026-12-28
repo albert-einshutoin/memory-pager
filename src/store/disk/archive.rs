@@ -6,7 +6,10 @@ use crate::{
     Status,
     evidence::{blake3, to_hex},
 };
+mod decode;
 mod index;
+mod recovery;
+use decode::Reads;
 use index::Index;
 use qzt::{QztFileReader, QztFileWriter};
 use serde::{Deserialize, Serialize};
@@ -17,7 +20,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const INDEX: &str = "blocks.bin";
+pub(super) const INDEX: &str = "blocks.bin";
 const MAX_BYTES: u64 = 2 << 30;
 const BLOCK: usize = 64 << 10;
 const STRIPE: usize = 4096;
@@ -46,6 +49,7 @@ struct Manifest {
 /// An open snapshot. Only index and QZT metadata stay resident.
 pub struct Archive {
     source: QztFileReader<Source>,
+    worker_limit: usize,
     index: Index,
     manifest: Manifest,
     digest: [u8; 32],
@@ -88,50 +92,50 @@ struct Window {
 }
 
 impl Window {
-    fn cover(&mut self, archive: &Archive, end: usize) -> Result<()> {
+    fn cover(&mut self, reads: &mut Reads<'_>, offset: usize, end: usize) -> Result<()> {
         if self.verified >= end {
             return Ok(());
         }
-        let next = self.start + self.bytes.len();
-        if next < end {
-            // The pinned pre.9 reader caches chunks within one range call.
-            // Use its validated table to keep the rest of the final chunk
-            // across calls. QZT still performs the decoding and verification.
-            let chunks = &archive.source.skeleton_details().chunk_entries;
-            let count = chunks.partition_point(|chunk| chunk.logical_offset < end as u64);
-            let chunk_end = chunks[..count]
-                .last()
-                .and_then(|c| c.logical_offset.checked_add(c.uncompressed_size))
-                .filter(|&last| last >= end as u64 && last <= archive.source_bytes())
-                .ok_or_else(|| Error::Invalid("missing archive chunk".into()))?;
-            let report = archive
-                .source
-                .read_range_with_metrics(next as u64, chunk_end - next as u64)?;
+        // Imported QZT chunks can span many blocks. Move the remaining
+        // bytes only when extending the window, not once per candidate.
+        if self.start + self.bytes.len() < end && offset > self.start {
+            self.bytes
+                .drain(..(offset - self.start).min(self.bytes.len()));
+            self.start = offset;
+        }
+        while self.start + self.bytes.len() < end {
+            let (skip, report) = reads.next(self.start + self.bytes.len(), end)?;
             self.work.record(report.metrics);
-            self.bytes.extend_from_slice(&report.bytes);
+            if self.bytes.is_empty() && skip == 0 {
+                self.bytes = report.bytes;
+            } else {
+                self.bytes.extend_from_slice(&report.bytes[skip..]);
+            }
         }
         let from = self.verified.max(self.start);
-        archive.check_blocks(from, &self.bytes[from - self.start..end - self.start])?;
+        reads
+            .archive
+            .check_blocks(from, &self.bytes[from - self.start..end - self.start])?;
         self.verified = end;
         Ok(())
     }
 
-    fn candidate(&mut self, archive: &Archive, offset: usize, query: &[u8]) -> Result<&[u8]> {
-        let skip = (offset - self.start).min(self.bytes.len());
-        self.bytes.drain(..skip);
-        self.start = offset;
-        let size = position(archive.source_bytes())?;
+    fn candidate(&mut self, reads: &mut Reads<'_>, offset: usize, query: &[u8]) -> Result<&[u8]> {
+        let size = position(reads.archive.source_bytes())?;
         let end = (offset + BLOCK).min(size);
-        self.cover(archive, end)?;
+        self.cover(reads, offset, end)?;
+        let tail = end - self.start;
         // A crossing match must start in the final query.len() - 1 bytes.
         // Prove that it cannot start there before skipping the next block.
         if end < size
-            && memchr::memchr(query[0], &self.bytes[BLOCK + 1 - query.len()..BLOCK]).is_some()
+            && memchr::memchr(query[0], &self.bytes[tail + 1 - query.len()..tail]).is_some()
         {
-            self.cover(archive, (end + BLOCK).min(size))?;
-            return Ok(&self.bytes[..(size - offset).min(BLOCK + query.len() - 1)]);
+            self.cover(reads, offset, (end + BLOCK).min(size))?;
+            return Ok(
+                &self.bytes[offset - self.start..(end + query.len() - 1).min(size) - self.start]
+            );
         }
-        Ok(&self.bytes[..end - offset])
+        Ok(&self.bytes[offset - self.start..tail])
     }
 }
 
@@ -177,8 +181,7 @@ fn regular(path: &Path) -> Result<(File, u64)> {
     Ok((f, size))
 }
 
-fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Result<Vec<u8>> {
-    let count = blocks(size)?;
+fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Result<[u8; 32]> {
     let options = qzt::WriterOptions {
         chunker: qzt::ChunkerOptions {
             target_chunk_size: BLOCK,
@@ -187,6 +190,18 @@ fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Res
         ..Default::default()
     };
     let mut writer = QztFileWriter::new(source, options)?;
+    let digest = index_stream(input, size, index, |buf| writer.push(buf))?;
+    writer.finish()?;
+    Ok(digest)
+}
+
+fn index_stream(
+    mut input: impl Read,
+    size: u64,
+    index: &mut File,
+    mut accept: impl FnMut(&[u8]) -> qzt::Result<()>,
+) -> Result<[u8; 32]> {
+    let count = blocks(size)?;
     let mut hashes = Vec::with_capacity(count * 32);
     // Replay the training prefix from RAM so the input stays single-pass.
     let mut prefix = vec![0; position(size)?.min(4 << 20)];
@@ -209,7 +224,7 @@ fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Res
                 .read_exact(&mut buf[carried..n])
                 .map_err(io_at("archive input"))?;
             let take = n.min(BLOCK);
-            writer.push(&buf[..take])?;
+            accept(&buf[..take])?;
             hashes.extend(blake3(&buf[..take]));
             columns.insert(&mut bitmap, row, &buf[..n]);
             buf.copy_within(take..n, 0);
@@ -221,35 +236,52 @@ fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Res
     if input.read(&mut [0]).map_err(io_at("archive input"))? != 0 {
         return Err(Error::Invalid("input grew while archiving".into()));
     }
-    writer.finish()?;
     hashes.extend(pages);
     index.write_all(&hashes).map_err(io_at(INDEX))?;
-    Ok(hashes)
+    Ok(blake3(&hashes))
 }
 
 impl Archive {
     /// Stream one stable local file into a fresh directory, publishing the catalog last.
     pub fn build(input: &Path, dir: &Path) -> Result<Self> {
+        Self::build_with_digest(input, dir).map(|(archive, _)| archive)
+    }
+
+    /// Also return the whole-file QZT digest checked under the publication lock.
+    pub fn build_with_digest(input: &Path, dir: &Path) -> Result<(Self, [u8; 32])> {
         let (mut file, bytes) = regular(input)?;
         blocks(bytes)?;
         let mut tx = Publication::new(dir, true)?;
         let mut qzt = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
         let mut index = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
         let hashes = pack(&mut file, bytes, qzt.as_file_mut(), index.as_file_mut())?;
+        let expected = recovery::digest(qzt.as_file())?;
         tx.publish(QZT_FILE, qzt, false)?;
+        Self::publish(tx, index, bytes, hashes, expected)
+    }
+
+    fn publish(
+        mut tx: Publication<'_>,
+        index: NamedTempFile,
+        bytes: u64,
+        hashes: [u8; 32],
+        expected: [u8; 32],
+    ) -> Result<(Self, [u8; 32])> {
+        let dir = tx.dir;
         tx.publish(INDEX, index, false)?;
-        let source = QztFileReader::open_path(dir.join(QZT_FILE))?;
+        let source = Self::source(&dir.join(QZT_FILE))?;
         let manifest = Manifest {
             format: index::FORMAT.into(),
             bytes,
             container_id: source.info().container_id,
             footer: source.footer_checksum()?.value,
-            hashes: blake3(&hashes),
+            hashes,
         };
         let raw = serde_json::to_vec(&manifest)?;
         let archive = Self::from_manifest(dir, manifest, blake3(&raw))?;
+        recovery::check_file(&regular(&dir.join(QZT_FILE))?.0, expected)?;
         tx.write(INDEX_FILE, &raw, false)?;
-        Ok(archive)
+        Ok((archive, expected))
     }
 
     /// Validate the catalog and index digest table without reading payloads.
@@ -258,24 +290,51 @@ impl Archive {
         Self::from_manifest(dir, serde_json::from_slice(&raw)?, blake3(&raw))
     }
 
-    fn from_manifest(dir: &Path, manifest: Manifest, digest: [u8; 32]) -> Result<Self> {
-        let count = blocks(manifest.bytes)?;
-        let (file, size) = regular(&dir.join(QZT_FILE))?;
+    fn source(path: &Path) -> Result<QztFileReader<Source>> {
+        let (file, size) = regular(path)?;
+        Self::reader(file, size)
+    }
+
+    fn reader(file: File, size: u64) -> Result<QztFileReader<Source>> {
+        // QZT pre.9's standard writer can emit up to 16 MiB per chunk.
         let limits = qzt::ResourceLimits {
-            max_uncompressed_chunk_size: (BLOCK * 2) as u64,
-            max_compressed_chunk_size: (BLOCK * 3) as u64,
+            max_uncompressed_chunk_size: 16 << 20,
+            max_compressed_chunk_size: 18 << 20,
             ..Default::default()
         };
-        let source = QztFileReader::open_read_at_with_limits(Source::from(file), size, limits)?;
+        Ok(QztFileReader::open_read_at_with_limits(
+            Source::from(file),
+            size,
+            limits,
+        )?)
+    }
+
+    fn checked_source(file: File, size: u64, manifest: &Manifest) -> Result<QztFileReader<Source>> {
+        let source = Self::reader(file, size)?;
         if source.info().container_id != manifest.container_id
             || source.info().original_size != manifest.bytes
             || source.footer_checksum()?.value != manifest.footer
         {
             return Err(Error::Invalid("archive identity mismatch".into()));
         }
+        Ok(source)
+    }
+
+    fn from_manifest(dir: &Path, manifest: Manifest, digest: [u8; 32]) -> Result<Self> {
+        let count = blocks(manifest.bytes)?;
+        let (file, size) = regular(&dir.join(QZT_FILE))?;
+        let source = Self::checked_source(file, size, &manifest)?;
+        let peak = source
+            .skeleton_details()
+            .chunk_entries
+            .iter()
+            .map(|c| c.compressed_size + 2 * c.uncompressed_size)
+            .max()
+            .ok_or_else(|| Error::Invalid("missing archive chunks".into()))?;
         let index = Index::open(dir, count, &manifest.format, manifest.hashes)?;
         Ok(Self {
             source,
+            worker_limit: decode::worker_limit(position(peak)?),
             index,
             manifest,
             digest,
@@ -389,38 +448,51 @@ impl Archive {
         let digest = blake3(query.as_bytes());
         let mut probe = self.index.probe(&keys);
         let mut window = Window::default();
-        'stripes: for base in (0..count).step_by(STRIPE) {
+        for base in (0..count).step_by(STRIPE) {
             let bits = probe.candidates(base, &mut result.index_query_bytes)?;
             let rows = (count - base).min(STRIPE);
-            for row in 0..rows {
-                if bits[row / 8] & (1 << (row % 8)) == 0 {
-                    continue;
-                }
-                if Some(result.blocks_checked) == candidate_limit {
-                    result.stop_reason = Some("candidate_limit");
-                    if result.status == Status::Unknown {
-                        result.status = Status::CandidateLimit;
+            let offsets: Vec<_> = (0..rows)
+                .filter(|&row| bits[row / 8] & (1 << (row % 8)) != 0)
+                .map(|row| (base + row) * BLOCK)
+                .collect();
+            let covered = window.start + window.bytes.len();
+            Reads::stripe(
+                self,
+                &offsets,
+                covered,
+                candidate_limit.is_none(),
+                |reads| {
+                    for &offset in &offsets {
+                        if Some(result.blocks_checked) == candidate_limit {
+                            result.stop_reason = Some("candidate_limit");
+                            if result.status == Status::Unknown {
+                                result.status = Status::CandidateLimit;
+                            }
+                            return Ok(());
+                        }
+                        let text = window.candidate(reads, offset, query.as_bytes())?;
+                        result.blocks_checked += 1;
+                        let mut start = 0;
+                        while let Some(delta) = finder.find(&text[start..]) {
+                            let pos = start + delta;
+                            let hit = Match {
+                                offset: (offset + pos) as u64,
+                                length: query.len(),
+                                blake3: digest,
+                            };
+                            if !accept(&mut result.hits, hit)? {
+                                result.stop_reason = Some("hit_limit");
+                                return Ok(());
+                            }
+                            result.status = Status::Evidence;
+                            start = pos + 1;
+                        }
                     }
-                    break 'stripes;
-                }
-                let offset = (base + row) * BLOCK;
-                let text = window.candidate(self, offset, query.as_bytes())?;
-                result.blocks_checked += 1;
-                let mut start = 0;
-                while let Some(delta) = finder.find(&text[start..]) {
-                    let pos = start + delta;
-                    let hit = Match {
-                        offset: (offset + pos) as u64,
-                        length: query.len(),
-                        blake3: digest,
-                    };
-                    if !accept(&mut result.hits, hit)? {
-                        result.stop_reason = Some("hit_limit");
-                        break 'stripes;
-                    }
-                    result.status = Status::Evidence;
-                    start = pos + 1;
-                }
+                    Ok(())
+                },
+            )?;
+            if result.stop_reason.is_some() {
+                break;
             }
         }
         result.work = window.work;

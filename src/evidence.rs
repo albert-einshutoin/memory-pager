@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 /// is what [`qzt::QztFileReader::read_range_verified`] takes. `doc_id` names
 /// the QZT Document Index entry that must contain the range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceRef {
     /// Hex of the 128-bit QZT container id.
     #[serde(with = "hex16")]
