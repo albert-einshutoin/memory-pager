@@ -83,6 +83,31 @@ interleave. The final `summary.hits` here is `[1,1,0]`. Require a successful
 exit, the expected catalog digest and a matching count for every input.
 See the [batch contract](docs/eval/archive.md#search-several-literals).
 
+### Ask a question about an archive
+
+Use a model-enabled binary and the catalog pin from the example above.
+Skip the build with a local binary package. This adds a separate index
+without modifying the catalog, QZT or literal search.
+
+```sh
+cargo build --release --locked --bin memory-pager
+export MEMORY_PAGER_MODELS="$HOME/.cache/memory-pager/models"
+MEMORY_PAGER_BIN="$mp" scripts/fetch-model.sh potion-base-8M "$MEMORY_PAGER_MODELS"
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive index-semantic
+```
+
+Keep the resulting `index_blake3` outside the store as `semantic_pin`.
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive semantic --index-blake3 "$semantic_pin" 'Which task completed?'
+```
+
+The [archive semantic search guide](docs/eval/archive.md#semantic-retrieval)
+explains the optional English model, Japanese alternatives and measurements.
+The returned ranges verify the source bytes. Check whether they support
+the answer. Ranking is approximate.
+
 ## Local semantic search
 
 For Apple Silicon use `cargo build --release --locked --features accelerate --bins`.

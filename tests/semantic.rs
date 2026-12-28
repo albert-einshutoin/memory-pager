@@ -1,0 +1,323 @@
+//! The retrieval path and trust boundary are testable without network or weights.
+use memory_pager::{
+    Embedder, EmbedderInfo, HashEmbedder, Result, TextKind, evidence,
+    store::archive::{Archive, SemanticIndex},
+};
+use std::{
+    fs,
+    io::Write,
+    process::{Command, Stdio},
+};
+
+struct Synonyms(EmbedderInfo);
+
+impl Embedder for Synonyms {
+    fn info(&self) -> &EmbedderInfo {
+        &self.0
+    }
+    fn embed(&self, inputs: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
+        Ok(inputs
+            .iter()
+            .map(|s| match kind {
+                TextKind::Query if s.contains("automobile") => vec![1., 0., 0., 0.],
+                TextKind::Document if s.contains("自動車") => vec![1., 0., 0., 0.],
+                _ if s.trim().is_empty() => vec![0.; 4],
+                _ => vec![0., 1., 0., 0.],
+            })
+            .collect())
+    }
+}
+
+fn model() -> Synonyms {
+    let mut info = HashEmbedder::with_dims(4).info().clone();
+    info.name = "fixture".into();
+    Synonyms(info)
+}
+
+#[test]
+fn cross_block_paraphrase_reads_only_selected_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    // More than one index page. A split UTF-8 scalar lies at the block edge.
+    let text = format!(
+        "{}自動車は車庫にある。{}",
+        "a".repeat(65536 * 50 - 1),
+        "猫".repeat(270_000)
+    );
+    fs::write(&src, &text).unwrap();
+    let archive = Archive::build(&src, &dir).unwrap();
+    let pin = evidence::from_hex(&archive.catalog_digest()).unwrap();
+    fs::remove_file(src).unwrap();
+    let model = model();
+    let receipt = Archive::index_semantic(&dir, pin, &model).unwrap();
+    assert!(receipt.rows > 8192);
+    assert_eq!(receipt.work.decoded_bytes, text.len() as u64);
+    let digest = evidence::from_hex(&receipt.index_blake3).unwrap();
+    let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    let q = "Where is the automobile?";
+    let report = index.search(q, 5).unwrap();
+    assert!(report.approximate);
+    assert!(report.work.decoded_bytes < text.len() as u64);
+    let hit = &report.hits[0];
+    assert!(hit.text.contains("自動車は車庫にある。"));
+    assert_eq!(hit.bm25.to_bits(), 0f64.to_bits());
+    let bytes = archive.read(hit.offset, hit.length).unwrap().0;
+    assert_eq!(hit.text.as_bytes(), bytes);
+    assert_eq!(hit.blake3, evidence::blake3(&bytes));
+    let scored = archive
+        .read(hit.passage_offset, hit.passage_length)
+        .unwrap()
+        .0;
+    assert!(String::from_utf8(scored).unwrap().contains("自動車"));
+    for (question, k) in [("", 1), ("  !", 1), (&"a".repeat(4097), 1), (q, 0), (q, 21)] {
+        assert!(index.search(question, k).is_err());
+    }
+}
+
+#[test]
+fn model_catalog_and_full_index_must_match_before_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let src = tmp.path().join("source");
+    fs::write(&src, "自動車".repeat(200)).unwrap();
+    let archive = Archive::build(&src, &dir).unwrap();
+    let pin = evidence::from_hex(&archive.catalog_digest()).unwrap();
+    let model = model();
+    let built = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&built.index_blake3).unwrap();
+    let path = dir.join(format!("semantic-{}.bin", built.index_blake3));
+    let q = "automobile";
+    assert!(SemanticIndex::open(&dir, [0; 32], digest, &model).is_err());
+    let mut other = self::model();
+    other.0.revision.push('2');
+    assert!(
+        SemanticIndex::open(&dir, pin, digest, &other)
+            .unwrap()
+            .search(q, 1)
+            .is_err()
+    );
+    let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    assert_eq!(index.search(q, 1).unwrap().hits.len(), 1);
+    let mut raw = fs::read(&path).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&path, &raw).unwrap();
+    assert!(index.search(q, 1).is_err());
+    assert!(Archive::index_semantic(&dir, pin, &model).is_err());
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+    assert!(index.search(q, 1).is_err());
+    assert_eq!(
+        Archive::open(&dir, Some(pin))
+            .unwrap()
+            .search_all("自動車", |_| Ok(()))
+            .unwrap()
+            .hits,
+        200
+    );
+}
+
+#[test]
+fn cli_pinned_json_lines_and_empty_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let src = tmp.path().join("source");
+    fs::write(&src, "検索テスト").unwrap();
+    let pin = Archive::build(&src, &dir).unwrap().catalog_digest();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_memory-pager"));
+        cmd.arg("--store").arg(&dir).arg("archive");
+        cmd
+    };
+    let index_command = || {
+        let mut cmd = command();
+        cmd.args(["index-semantic", "--embedder", HashEmbedder::NAME]);
+        cmd
+    };
+    assert!(!index_command().output().unwrap().status.success());
+    let built = index_command()
+        .args(["--expected-catalog-blake3", &pin])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    let mut child = command()
+        .args([
+            "semantic",
+            "--expected-catalog-blake3",
+            &pin,
+            "--index-blake3",
+            receipt["index_blake3"].as_str().unwrap(),
+            "--embedder",
+            HashEmbedder::NAME,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("\"検索テスト\"\n\"検索\"\n".as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let raw = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(raw.lines().count(), 2);
+    for line in raw.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["hits"][0]["text"], "検索テスト");
+        assert_eq!(row["catalog_blake3"], pin);
+        assert_eq!(row["index_blake3"], receipt["index_blake3"]);
+    }
+    fs::write(&src, "   ").unwrap();
+    let dir = tmp.path().join("empty");
+    let model = model();
+    let archive = Archive::build(&src, &dir).unwrap();
+    let pin = evidence::from_hex(&archive.catalog_digest()).unwrap();
+    let built = Archive::index_semantic(&dir, pin, &model).unwrap();
+    assert_eq!(built.empty_rows, 1);
+    let digest = evidence::from_hex(&built.index_blake3).unwrap();
+    let report = SemanticIndex::open(&dir, pin, digest, &model)
+        .unwrap()
+        .search("automobile", 1)
+        .unwrap();
+    assert_eq!(report.hits.len(), 0);
+    assert_eq!(report.work.decoded_chunks, 0);
+}
+
+#[cfg(feature = "candle")]
+#[test]
+#[ignore = "needs potion-base-8M in MEMORY_PAGER_MODELS"]
+fn static_encoder_prefers_paraphrase_and_rejects_truncation() {
+    use memory_pager::embed::{cosine, load, registry};
+    let dir = std::env::var_os("MEMORY_PAGER_MODELS").unwrap();
+    let model = load(registry::POTION, Some(std::path::Path::new(&dir))).unwrap();
+    let query = model.embed(&["automobile"], TextKind::Query).unwrap();
+    let docs = model.embed(&["car", "piano"], TextKind::Document).unwrap();
+    assert!(cosine(&query[0], &docs[0]) > cosine(&query[0], &docs[1]));
+    assert!(
+        model
+            .embed(&[&"road ".repeat(513)], TextKind::Query)
+            .is_err()
+    );
+}
+
+#[test]
+fn rechecks_publication_for_new_and_reused_indexes() {
+    struct Swap(Synonyms, std::path::PathBuf, bool);
+    impl Embedder for Swap {
+        fn info(&self) -> &EmbedderInfo {
+            self.0.info()
+        }
+        fn embed(&self, inputs: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
+            if self.2 {
+                fs::write(&self.1, b"").unwrap();
+            } else {
+                let old = self.1.with_extension("old");
+                fs::rename(&self.1, &old).unwrap();
+                fs::copy(old, &self.1).unwrap();
+            }
+            self.0.embed(inputs, kind)
+        }
+    }
+    for (reuse, overwrite) in [(false, false), (true, false), (false, true), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("archive");
+        let src = tmp.path().join("input");
+        fs::write(&src, "自動車").unwrap();
+        let pin =
+            evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+        if reuse {
+            Archive::index_semantic(&dir, pin, &model()).unwrap();
+        }
+        let swap = Swap(model(), dir.join(memory_pager::store::QZT_FILE), overwrite);
+        assert!(Archive::index_semantic(&dir, pin, &swap).is_err());
+        assert_eq!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("semantic-"))
+                .count(),
+            usize::from(reuse)
+        );
+    }
+}
+
+#[test]
+fn contexts_cross_left_block_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let src = tmp.path().join("source");
+    let mut raw = vec![b' '; 4 * 65536];
+    let start = 3 * 65536;
+    raw[start - 25..start - 21].copy_from_slice(b"TEST");
+    raw[start + 200..start + 209].copy_from_slice("自動車".as_bytes());
+    fs::write(&src, raw).unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let embedding = model();
+    let built = Archive::index_semantic(&dir, pin, &embedding).unwrap();
+    let digest = evidence::from_hex(&built.index_blake3).unwrap();
+    let index = SemanticIndex::open(&dir, pin, digest, &embedding).unwrap();
+    let report = index.search("automobile", 1).unwrap();
+    assert!(report.hits[0].text.contains("TEST"));
+}
+
+#[test]
+fn rejects_unsupported_dimensions_before_embedding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    fs::write(&src, "short").unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let large = HashEmbedder::with_dims(usize::MAX);
+    assert!(SemanticIndex::open(&dir, pin, [0; 32], &large).is_err());
+}
+
+#[cfg(feature = "candle")]
+#[test]
+fn oversized_config_is_refused_before_hashing() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = memory_pager::embed::registry::POTION;
+    let model = dir.path().join(name);
+    fs::create_dir(&model).unwrap();
+    fs::File::create(model.join("config.json"))
+        .unwrap()
+        .set_len(1_048_577)
+        .unwrap();
+    assert!(matches!(
+        memory_pager::embed::load(name, Some(dir.path())),
+        Err(memory_pager::Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn rare_name_recovers_a_block_beyond_dense_ties() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    // This fixture encoder gives every passage the same vector. Dense
+    // ordering alone would only consider the first 64 rows.
+    let text = format!(
+        "{} Project zephyrmarker closed in July.",
+        "x".repeat(65536 * 12)
+    );
+    fs::write(&src, &text).unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let model = model();
+    let receipt = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&receipt.index_blake3).unwrap();
+    let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    let report = index.search("When did zephyrmarker close?", 1).unwrap();
+    assert!(report.hits[0].text.contains("zephyrmarker closed in July"));
+    assert!(report.hits[0].bm25 > 0.);
+}

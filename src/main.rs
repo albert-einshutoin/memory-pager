@@ -26,6 +26,21 @@ enum ArchiveAction {
     },
     /// Restore a v2 index using the trusted catalog pin and the original QZT.
     Reindex,
+    /// Build a derived semantic index from a pinned archive.
+    IndexSemantic {
+        #[arg(long, default_value = embed::registry::POTION)]
+        embedder: String,
+    },
+    /// Rank verified passages. Omit QUERY to stream one JSON string per line.
+    Semantic {
+        query: Option<String>,
+        #[arg(long)]
+        index_blake3: String,
+        #[arg(long, default_value = embed::registry::POTION)]
+        embedder: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
     /// Find a literal substring (4..4096 bytes). Offsets are zero-based.
     Search {
         query: String,
@@ -49,7 +64,18 @@ fn write_stdout(bytes: &[u8]) -> std::io::Result<()> {
     out.flush()
 }
 
-fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResult<()> {
+fn write_json(value: &impl serde::Serialize) -> CliResult<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    Ok(write_stdout(&line)?)
+}
+
+fn archive(
+    dir: &Path,
+    action: ArchiveAction,
+    pin: Option<[u8; 32]>,
+    models: Option<&Path>,
+) -> CliResult<()> {
     use memory_pager::store::archive::Archive;
     use std::io::Write;
     let open = || Archive::open(dir, pin);
@@ -73,6 +99,30 @@ fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResul
             dir,
             pin.ok_or("archive reindex requires --expected-catalog-blake3")?,
         )?)?,
+        ArchiveAction::IndexSemantic { embedder } => {
+            let pin = pin.ok_or("archive index-semantic requires --expected-catalog-blake3")?;
+            let model = embed::load(&embedder, models)?;
+            let index = Archive::index_semantic(dir, pin, &*model)?;
+            write_json(&index)?;
+        }
+        ArchiveAction::Semantic {
+            query,
+            index_blake3,
+            embedder,
+            limit,
+        } => {
+            let pin = pin.ok_or("archive semantic requires --expected-catalog-blake3")?;
+            let digest = from_hex(&index_blake3)?;
+            let model = embed::load(&embedder, models)?;
+            let index =
+                memory_pager::store::archive::SemanticIndex::open(dir, pin, digest, &*model)?;
+            let emit = |q: &str| write_json(&index.search(q, limit)?);
+            if let Some(query) = query {
+                emit(&query)?;
+            } else {
+                batch_queries(emit)?;
+            }
+        }
         ArchiveAction::Search { query, limit, all } => {
             let store = open()?;
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
@@ -449,6 +499,8 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 | Command::Resolve { .. }
                 | Command::Archive {
                     action: ArchiveAction::Search { .. }
+                        | ArchiveAction::IndexSemantic { .. }
+                        | ArchiveAction::Semantic { .. }
                         | ArchiveAction::Batch
                         | ArchiveAction::Read { .. }
                         | ArchiveAction::Reindex
@@ -558,7 +610,7 @@ fn run(cli: Cli) -> CliResult<()> {
             pin.ok_or("api requires --expected-catalog-blake3")?;
             contexts(&open()?, &options, models, Input::Api)?;
         }
-        Command::Archive { action } => archive(dir, action, pin)?,
+        Command::Archive { action } => archive(dir, action, pin, models)?,
     }
     Ok(())
 }
@@ -778,6 +830,10 @@ fn contexts(
     if let Input::Once(q, _) = input {
         return emit(q);
     }
+    batch_queries(emit)
+}
+
+fn batch_queries(emit: impl Fn(&str) -> CliResult<()>) -> CliResult<()> {
     let mut reader = std::io::stdin().lock();
     loop {
         let mut line = String::new();

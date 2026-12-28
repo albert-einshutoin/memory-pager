@@ -65,6 +65,32 @@ printf '%s\n' '["worker","cache","missing"]' | "$mp" --store "$archive/data" arc
 検索語ごとに原文の順序を保ち、重複した検索語も区別します。この例の最終行の `summary.hits` は `[1,1,0]` です。
 終了コード、カタログのハッシュ、検索語ごとの件数を確認し、途中で失敗した出力は破棄してください。
 
+### 大きなアーカイブに自然言語で質問する
+
+前の例で保管した `catalog_pin` とモデル対応バイナリを使います。
+配布用バイナリを使う場合はビルドを省略できます。意味検索用の索引を追加し、
+QZT原本、カタログ、完全一致検索用の索引はそのまま保ちます。
+
+```sh
+cargo build --release --locked --bin memory-pager
+export MEMORY_PAGER_MODELS="$HOME/.cache/memory-pager/models"
+MEMORY_PAGER_BIN="$mp" scripts/fetch-model.sh potion-base-8M "$MEMORY_PAGER_MODELS"
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive index-semantic
+```
+
+出力の `index_blake3` をストアの外で保管し、`semantic_pin` に設定します。
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive semantic --index-blake3 "$semantic_pin" 'Which task completed?'
+```
+
+英語では既定の `potion-base-8M` を使います。日本語の文書では取得するモデルを
+`ruri-v3-30m` に変更し、索引作成と検索の両方に `--embedder ruri-v3-30m` を指定します。
+質問を省くと標準入力から1行につき1つのJSON文字列を受け付けます。
+引用した原文のバイト列は検証済みです。順位は近似なので、質問の根拠になるかは原文を確認してください。
+[計測結果と検索の制約](docs/eval/archive.md#semantic-retrieval)も参照してください。
+
 ## 言い換えで探す
 
 Apple Silicon では `cargo build --release --locked --features accelerate --bins`、その他の環境では `cargo build --release --locked --bins` を先に実行します。
