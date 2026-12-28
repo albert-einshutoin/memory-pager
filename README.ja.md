@@ -2,9 +2,13 @@
 
 ローカルのログやメモから、モデルに渡す引用と出典を取り出すツールです。QZT が原本の保存と検証を担い、Memory Pager が検索と引用の選択を担います。回答の生成や事実認定は行いません。
 
+[1.18 GB の復旧試験、30m と 130m の比較、配布物の検証結果](docs/eval/acceptance.md)
+
 ## まず手元のサンプルを検索する
 
-Rust 1.94 以降が必要です。初回ビルドでは固定した依存パッケージを取得します。検索時の外部通信はありません。
+配布ファイルを使う場合、別に受け取った信頼できる SHA-256 と照合してから展開します。macOS では実際のファイル名に合わせて `shasum -a 256 -c NAME.tar.gz.sha256` と `tar -xzf NAME.tar.gz` を順に実行してください。展開先で `shasum -a 256 -c SHA256SUMS` を確認し、`mp=./memory-pager` を設定して下の `work=` から始めます。配布物は未署名です。モデルを後で取得する場合は `export MEMORY_PAGER_BIN="$PWD/memory-pager"` を設定します。
+
+ソースからのビルドには Rust 1.94 以降が必要です。初回ビルドでは固定した依存パッケージを取得します。検索時の外部通信はありません。
 
 ```sh
 cargo build --release --locked --no-default-features --bin memory-pager
@@ -40,8 +44,26 @@ printf 'cache ready\nworker finished\n' > "$archive/log.txt"
 作成時の `catalog_blake3` を別に保管し、
 検索・復元時に `--expected-catalog-blake3 HEX` で指定できます。
 新しいアーカイブは索引をページ単位で圧縮します。既存の v1 はそのまま検索・復元できます。
-新しい索引を使うには原文から別のディレクトリに再構築し、新しいカタログのハッシュを保存してください。
+作成時の `catalog_blake3` と原本全体の `qzt_blake3` を別に保管します。前者を `catalog_pin`、後者を `qzt_pin` に設定すると、次の1行目で v2 索引を復旧できます。カタログも失った場合は2行目で QZT 原本から別の保存先を作成し、新しいカタログのハッシュを保管してください。
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive reindex
+"$mp" --store "$archive/new" archive import "$archive/data/evidence.qzt" --blake3 "$qzt_pin"
+```
+
 [実データの測定結果と上限](docs/eval/archive.md)も参照してください。
+
+### 複数の検索語で全件取得する
+
+```sh
+printf '%s\n' '["worker","cache","missing"]' | "$mp" --store "$archive/data" archive batch
+```
+
+標準入力に1〜64個の検索語をJSON配列で渡します。各検索語は4〜4,096バイト、入力全体は2 MiBまでです。
+候補ブロックをまとめて読み、同じQZTチャンクの展開結果を共有します。
+各行の `query_index` は0始まりの入力位置、`hit` は検証済みの一致箇所です。
+検索語ごとに原文の順序を保ち、重複した検索語も区別します。この例の最終行の `summary.hits` は `[1,1,0]` です。
+終了コード、カタログのハッシュ、検索語ごとの件数を確認し、途中で失敗した出力は破棄してください。
 
 ## 言い換えで探す
 
@@ -79,12 +101,37 @@ printf '%s\n' '"ストレージの空きがなくなった"' '"契約更新の�
 
 既定の `focused` は最大3件です。複数資料の調査は `--selection diverse`、予算を増やしても先頭の選択を維持する場合は `prefix`、弱い候補も含めて確認する場合は `all` を指定します。`--stop-on-verbatim` は本文に検索語全体が含まれた時点で止まるため、同じ語を含む別の資料で止まることがあります。
 
+## ツール出力を保存して送信量を抑える
+
+先ほどの `mp` を使います。実行履歴ごとに専用の保存先を用意します。
+
+```sh
+log=$(mktemp -d)
+printf '%s\n' '{"call":{"key":"test-1","command":"cargo test","exit":1},"output":"テスト失敗"}' |
+  "$mp" --store "$log" record
+printf '%s\n' '[{"role":"user","content":"原因は？"},{"role":"tool","key":"test-1","content":"テスト失敗"}]' |
+  "$mp" --store "$log" compact --budget-chars 200
+"$mp" --store "$log" history --contains '失敗'
+"$mp" --store "$log" recall test-1 --chunk 0
+```
+
+`record` はコマンドを実行せず、渡された内容を保存します。同じキーでの再試行は
+呼び出し情報と出力が一致した場合だけ成功します。`compact` は保存済みの出力を
+`[exit=1 recall test-1]` に置換し、最終 JSON 全体が上限を超えた場合は出力しません。
+短い出力では置換後の方が長くなる場合があります。実際のモデルのトークン上限は
+ホスト側で確認してください。`history` で一覧を確認でき、`recall` は 0 番から
+最大 1,024 文字ずつ返します。秘密情報は保存前に除いてください。
+
+[履歴の上限と復旧](docs/DESIGN.md#tool-history) · [OneComp との測定条件と結果](docs/eval/compaction.md)
+
 ## 更新と復旧
 
+- `resolve ID [別のID ...]` で同じ事柄に関する文書の履歴と有効な原文を照合します。全文が異なる場合は `conflict` として両方の出典を保持します。保存済みの引用は `verify ref.json` の `verified` で原文との一致、`current` で現在も有効かを確認できます。
+- [JSON Lines API・エージェント・MCP の使い方](docs/agent-api.md)では、固定したカタログで検索と再検証を繰り返せます。サンプルは `python3 examples/agent.py --binary "$mp" --store "$work/notes" --pin "$pin" --query '複製遅延は何秒だった？'` で実行できます。`pin` に取り込み時のカタログのハッシュを指定してください。
 - `info` で文書 ID と履歴を確認し、`add DIR` で追加します。単一ファイルの更新は `update FILE --doc-id ID` で既存の対象を指定します。ディレクトリの更新は相対パスが ID です。
 - `delete ID` と `--expires-at UNIX秒` は検索対象から外します。**過去の原本とバックアップには残ります。** 非公開の保存先を使い、取り込み前に入力を確認してください。ドットで始まる名前などの自動除外と `--exclude 名前` だけで全ての秘密情報を検出することはできません。
 - v3 のカタログと QZT 原本が正常なら、索引が古い場合や破損・欠損している場合も `backup NEW` で全原本とカタログをコピーできます。保存済みの引用は復元先でもすぐに `verify ref.json` で照合できます。検索とストア全体の `verify` には索引の再作成が必要です。
-- 最新の信頼できる `catalog_blake3` を別に保管し、読み取り時と再索引時に `--expected-catalog-blake3 HEX` で入力カタログを照合できます。たとえば `memory-pager --store NEW --expected-catalog-blake3 HEX reindex --embedder none` の後に `memory-pager --store NEW verify` で全体を検証し、新しいハッシュを保管します。ベクトルも復元する場合は `none` をモデル名に置き換えます。
+- 最新の信頼できる `catalog_blake3` を別に保管し、読み取り時、履歴への追記時、再索引時に `--expected-catalog-blake3 HEX` で入力カタログを照合できます。たとえば `memory-pager --store NEW --expected-catalog-blake3 HEX reindex --embedder none` の後に `memory-pager --store NEW verify` で全体を検証し、新しいハッシュを保管します。ベクトルも復元する場合は `none` をモデル名に置き換えます。
 - **v3 ストアの更新**では、トークナイザーが同じでも `MPG1` 導入前の索引は再作成が必要です。旧トークナイザー `unicode-cjk-pairs-id-v2` も同じ手順で更新できます。`memory-pager --store STORE reindex --embedder none` を実行し、ベクトルも必要なら `none` をモデル名に置き換えてください。QZT 原本は変わりません。`memory-pager --store STORE verify` で検証し、別途保管しているカタログのハッシュを更新します。
 - v2 は `memory-pager --store NEW migrate OLD --embedder none` で別の保存先へ移行します。Document Index 付きの既存 QZT には `memory-pager --store NEW import FILE --blake3 HEX --embedder none` を使います。検証値は信頼できる経路から取得します。
 

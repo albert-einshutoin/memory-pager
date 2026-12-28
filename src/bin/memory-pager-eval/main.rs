@@ -11,6 +11,7 @@
 //! and `report.md` to `--output-dir`. See `docs/eval/onecomp-formal-v1.md`.
 
 use qzt_onecomp_conditions::{corpus, sha256};
+mod compact;
 mod measure;
 mod queries;
 mod report;
@@ -51,12 +52,13 @@ enum Command {
     /// Run DESIGN §7: needle recall and latency under a char budget, on the
     /// observations `OneComp` formal-v1 uses.
     Onecomp(OnecompArgs),
+    /// Record and compact one tool transcript, then check replay after reopening.
+    Compact(Inputs),
 }
 
 #[derive(Args)]
-#[allow(clippy::struct_field_names)]
-struct OnecompArgs {
-    /// Directory for result.json and report.md; must be new or empty.
+struct Inputs {
+    /// Directory for evaluation results; must be new or empty.
     #[arg(long)]
     output_dir: PathBuf,
     /// Directory of real observations (one file each, in path order).
@@ -74,6 +76,18 @@ struct OnecompArgs {
     /// Context budget in chars (the `chars` counter).
     #[arg(long, default_value_t = DEFAULT_CONTEXT_CHARS)]
     context_chars: usize,
+    /// Before each timed phase, wait while this file exists (another timing
+    /// job runs). Repeatable. Only a missing file counts as absent; a path
+    /// that cannot be checked (e.g. under a regular file) stops the run.
+    #[arg(long = "wait-while-exists")]
+    guards: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+#[allow(clippy::struct_field_names)]
+struct OnecompArgs {
+    #[command(flatten)]
+    inputs: Inputs,
     /// Embedder for a semantic + hybrid path, besides the lexical one.
     /// Repeatable, e.g. `ruri-v3-130m` or the model-free `hash-ngram-v1`.
     #[arg(long = "embedder")]
@@ -98,33 +112,46 @@ struct OnecompArgs {
     /// Recorded warm passes over each query set.
     #[arg(long, default_value_t = 5)]
     warm_rounds: usize,
-    /// Before each timed phase, wait while this file exists (another timing
-    /// job runs). Repeatable. Only a missing file counts as absent; a path
-    /// that cannot be checked (e.g. under a regular file) stops the run.
-    #[arg(long = "wait-while-exists")]
-    guards: Vec<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let Command::Onecomp(args) = Cli::parse().command;
-    if args.corpus.is_none() && (args.observations == 0 || args.body_chars == 0) {
-        return Err("--observations and --body-chars must be positive".into());
+    let cli = Cli::parse();
+    let inputs = match &cli.command {
+        Command::Onecomp(args) => &args.inputs,
+        Command::Compact(inputs) => inputs,
+    };
+    if inputs.corpus.is_none()
+        && (inputs.observations == 0
+            || inputs.body_chars == 0
+            || inputs.observations > 4096
+            || inputs.observations.saturating_mul(inputs.body_chars) > 64 << 20)
+    {
+        return Err(
+            "expected 1..4096 observations and positive body length within the store limit".into(),
+        );
     }
-    if args.context_chars == 0 || args.max_candidates == 0 {
-        return Err("--context-chars and --max-candidates must be positive".into());
+    if inputs.context_chars == 0 {
+        return Err("--context-chars must be positive".into());
     }
-    prepare_output_dir(&args.output_dir)?;
-    run(&args)
+    prepare_output_dir(&inputs.output_dir)?;
+    match cli.command {
+        Command::Onecomp(args) => run(&args),
+        Command::Compact(inputs) => compact::run(&inputs),
+    }
 }
 
 fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
-    let (items, mode, label) = load(args)?;
+    if args.max_candidates == 0 {
+        return Err("--max-candidates must be positive".into());
+    }
+    let inputs = &args.inputs;
+    let (items, mode, label) = load(inputs)?;
     let mut sets = vec![queries::exact(&items), queries::partial(&items)];
     if let Some(path) = &args.paraphrases {
         sets.push(queries::paraphrases(path, &items)?);
     }
     let settings = Settings {
-        context_chars: args.context_chars,
+        context_chars: inputs.context_chars,
         max_candidates: args.max_candidates,
         selection: if args.stop_on_verbatim {
             memory_pager::Selection::Verbatim
@@ -134,10 +161,10 @@ fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
         ingest_repeats: args.ingest_repeats,
         warm_rounds: args.warm_rounds,
     };
-    let work = args.output_dir.join("work");
-    let corpus_dir = work.join("corpus");
+    let work = tempfile::tempdir_in(&inputs.output_dir)?;
+    let corpus_dir = work.path().join("corpus");
     write_corpus(&items, &corpus_dir)?;
-    let guard = || wait_for_guards(&args.guards);
+    let guard = || wait_for_guards(&inputs.guards);
     guard()?;
     let load_before = load_average();
     eprintln!("measuring {} observations ({mode})", items.len());
@@ -145,7 +172,7 @@ fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
     let mut paths = vec![measure::run_path(
         &items,
         &corpus_dir,
-        &work,
+        work.path(),
         &PathSpec::Lexical,
         &sets,
         settings,
@@ -163,7 +190,7 @@ fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
         paths.push(measure::run_path(
             &items,
             &corpus_dir,
-            &work,
+            work.path(),
             &spec,
             &sets,
             settings,
@@ -177,28 +204,29 @@ fn run(args: &OnecompArgs) -> Result<(), Box<dyn Error>> {
             "project": "FujitsuResearch/OneCompression benchmark/compaction (formal-v1)",
             "relation": "same observation rules, seed and needles (via qzt PR #353); reference code not vendored",
         },
-        "corpus": corpus_json(&items, mode, &label, args),
+        "corpus": corpus_json(&items, mode, &label, inputs),
         "query_sets": sets.iter().map(set_json).collect::<Vec<_>>(),
         "settings": settings.to_json(),
         "paths": paths,
-        "environment": environment(&load_before, !args.guards.is_empty()),
+        "environment": environment(&load_before, (!inputs.guards.is_empty()).then_some(GUARD_CHECKED)),
     });
     fs::write(
-        args.output_dir.join("result.json"),
+        inputs.output_dir.join("result.json"),
         serde_json::to_string_pretty(&result)? + "\n",
     )?;
-    fs::write(args.output_dir.join("report.md"), report::render(&result))?;
+    fs::write(inputs.output_dir.join("report.md"), report::render(&result))?;
     // Stores and the corpus copy are reproducible; keep only the reports.
-    fs::remove_dir_all(&work)?;
+    work.close()?;
     println!("{}", report::render(&result));
     Ok(())
 }
 
-fn load(args: &OnecompArgs) -> Result<(Vec<Observation>, &'static str, String), Box<dyn Error>> {
+fn load(args: &Inputs) -> Result<(Vec<Observation>, &'static str, String), Box<dyn Error>> {
     let Some(path) = &args.corpus else {
         let items = corpus::generated(args.observations, args.body_chars, args.seed);
         return Ok((items, "generated", "generated".to_owned()));
     };
+    check_corpus(path)?;
     let items = corpus::from_path(path, args.seed)?;
     // memory-pager stores UTF-8 text only; a lossy decode would be measured
     // against bodies that are not the source bytes.
@@ -212,6 +240,33 @@ fn load(args: &OnecompArgs) -> Result<(Vec<Observation>, &'static str, String), 
         .file_name()
         .map_or_else(|| "corpus".into(), |n| n.to_string_lossy().into_owned());
     Ok((items, "corpus", label))
+}
+
+// The shared sampler follows file symlinks and reads every body into memory.
+// Admit only a stable, bounded fixture tree before asking it to sample.
+fn check_corpus(root: &Path) -> Result<(), Box<dyn Error>> {
+    let mut pending = vec![root.to_owned()];
+    let mut remaining = 64_u64 << 20;
+    let mut entries = 0;
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_file() {
+            remaining = remaining
+                .checked_sub(meta.len())
+                .ok_or("corpus exceeds 64 MiB")?;
+        } else if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                entries += 1;
+                if entries > 8192 {
+                    return Err("too many corpus entries".into());
+                }
+                pending.push(entry?.path());
+            }
+        } else {
+            return Err("corpus requires regular files and directories".into());
+        }
+    }
+    Ok(())
 }
 
 /// Writes each body to `dir/<id>` so the store's doc id is the observation id.
@@ -241,7 +296,7 @@ fn set_json(set: &QuerySet) -> Value {
     })
 }
 
-fn corpus_json(items: &[Observation], mode: &str, label: &str, args: &OnecompArgs) -> Value {
+fn corpus_json(items: &[Observation], mode: &str, label: &str, args: &Inputs) -> Value {
     let files: Vec<Value> = items
         .iter()
         .map(|item| {
@@ -320,7 +375,7 @@ const GUARD_CHECKED: &str = "guard files checked and absent at the start of each
      warm), model load, restore pass and query set";
 
 /// Machine facts without host names, user names or paths.
-fn environment(load_before: &str, guarded: bool) -> Value {
+fn environment(load_before: &str, guard: Option<&str>) -> Value {
     let mut features = Vec::new();
     if cfg!(feature = "candle") {
         features.push("candle");
@@ -342,7 +397,7 @@ fn environment(load_before: &str, guarded: bool) -> Value {
         "rayon_num_threads": std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
         "load_average_before": load_before,
         "load_average_after": load_average(),
-        "timing_guard": if guarded { GUARD_CHECKED } else { "none" },
+        "timing_guard": guard.unwrap_or("none"),
     })
 }
 

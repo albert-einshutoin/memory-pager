@@ -42,7 +42,8 @@ maximum chunks. Passage boundaries are independent of physical chunks.
 Writers acquire a per-store exclusive file lock. They write and sync
 temporary files in the destination, publish evidence and derived files,
 reopen and validate the proposed collection, then publish the catalog last.
-Directory entries are synced on Unix. Before the catalog rename an ordinary
+On Unix one directory sync covers all prerequisites before the catalog
+rename and a second one covers the rename. Before the rename an ordinary
 error removes files newly created by that transaction. A post-rename sync
 error reports uncertain durability. Inspect the catalog before retrying.
 Process termination or power loss can leave unreferenced files. Preserve
@@ -56,10 +57,11 @@ lock and catalog-last publication as document stores. Its separate
 `memory-pager-archive-v2` catalog binds a QZT stream, its logical length and
 a BLAKE3 digest of the source block hashes, column selectors and compressed
 page directory. Existing v1 archives retain read access through the same
-search and verification code. Build
-from one stable regular UTF-8 file in a private directory. Use a new
-destination. See [archive format and limits](eval/archive.md).
-An archive has one byte coordinate space and no Document Index. Its matches
+search and verification code. Build from a stable UTF-8 file or import a
+byte-identical copy of a pinned QZT in a fresh private directory. Recover
+v2 indexes from the pinned catalog and QZT without replacing either file.
+See [archive format and limits](eval/archive.md).
+An archive uses one byte coordinate space, ignoring any document boundaries. Its matches
 are range coordinates scoped to a catalog digest. Existing v3 document
 references and their full-document verification rules stay unchanged.
 
@@ -104,6 +106,9 @@ range to the corresponding slice. The document cache key includes both
 container and document id. A historical citation remains verifiable after
 replacement, deletion or expiry. `verify` checks every container and document
 and the active indexed passages. It does not establish semantic correctness.
+For one reference, `verify ref.json` reports authenticity and current
+membership separately. Compare full revisions for selected IDs using
+`resolve`. Different current bytes require review regardless of timestamp.
 
 **Trust boundary.** Keep stores and model/tokenizer files on a trusted local
 filesystem. Use `--expected-catalog-blake3` on reads and reindex when an
@@ -156,6 +161,58 @@ for large histories. Expiry is a Unix timestamp in seconds. A layer without
 expiry must record an explicit null. Missing expiry or model fields invalidate
 the catalog, including during reindexing. The last version
 shadows every earlier one even after it expires.
+
+### Tool history
+
+`History` stores one host's tool executions under the distinct v3 catalog
+format `memory-pager-history`. Ordinary document catalogs keep their existing
+format. Use one private directory per tenant and transcript. Each immutable
+layer pairs the JSON call `mp-call-v1/KEY` with the exact UTF-8 document
+`mp-output-v1/KEY`. Keys are unique, start with an ASCII alphanumeric and
+contain up to 128 ASCII letters, digits, dots, underscores or hyphens.
+Commands are nonblank strings. The exit status is a signed 32-bit integer.
+Tags default to an empty list and allow up to 64 strings. The serialized
+call is at most 16 KiB. Empty tool output is valid.
+
+`History::create` commits the first event. `History::record` checks the
+current catalog under the writer lock before publishing or acknowledging
+a retry. Reuse a key only for the same command, exit status, ordered tags
+and output. Reopen after a concurrent append. CLI `record` accepts a trusted
+input pin for appends. Save the returned digest independently for the next
+operation. `add`, `update`, `delete`, expiry and vector reindexing are disabled
+for histories. Back up and recover with the ordinary v3 commands and
+`reindex --embedder none`. Earlier binaries reject this catalog format.
+Rotate before 256 events or 64 MiB including metadata, subject to the other
+store limits. Keep old directories if their references are still needed.
+
+`History::open` checks each pair and builds an in-memory byte-trigram filter
+from verified bodies. `history --contains` and `History::lookup` accept
+3–16,384 UTF-8 bytes and search newest first, case sensitively. Only an
+exact match in a verified output yields a range reference. A ninth candidate
+after eight misses yields `candidate_limit`. Filters can admit extra
+candidates. A miss returns `unknown`. Ordinary ranked document search uses
+the lexical index separately. `replay` verifies and decodes the complete
+output once per handle, then serves borrowed 1,024-scalar chunks. An empty
+output has one empty chunk. Reuse the handle for sequential access. Each CLI
+invocation pays the open cost.
+
+`History::dispatch` accepts 1–4,096 messages and at most 64 MiB of content.
+The host authenticates roles, assigns keys and associates commands with
+their results. Each tool key must occur once in the request and match
+the committed body. The SDK keeps system, user and assistant content intact
+and substitutes a recall pointer for each tool output. It checks the final
+cost, rechecks the referenced QZT files and current catalog, then invokes
+the send callback once. An error before dispatch prevents that callback.
+The host must count the same provider envelope it sends, reserve completion
+space, supply the recall tool, and budget subsequent recalls. A failed
+network send has no automatic retry. Store inputs must remain private and
+stable through the operation. There is no cross-process transaction with
+an external provider.
+
+CLI `record` and `compact` consume up to 64 MiB of UTF-8 JSON from stdin.
+`compact` counts every Unicode scalar of its serialized JSON, including
+escaping and the messages envelope. It emits no trailing newline. No CLI
+command contacts an LLM. See the [example](../README.md#archive-tool-output-and-limit-a-request).
 
 ## 5. Retrieval
 
@@ -254,8 +311,9 @@ separately. A model that answers from the evidence is outside this library.
 
 ## 7. Evaluation
 
-See [reproducible product checks](eval/product.md) and the [historical
-OneComp comparison](eval/onecomp-formal-v1.md). The evaluator defaults to
+Use `memory-pager-eval compact` for the [single-request compaction
+comparison](eval/compaction.md). For retrieval see [product checks](eval/product.md)
+and the [historical study](eval/onecomp-formal-v1.md). The `onecomp` subcommand defaults to
 `all` for earlier experiments. Pass `--selection focused` for the CLI policy.
 OneComp observations, seeds and sampler are shared with QZT. The primary
 metric requires the target passage from its own observation. Partial and
@@ -264,6 +322,10 @@ each budget directly. Evaluation reports include relative document ids,
 hashes and corpus labels. Use non-sensitive inputs.
 
 ## 8. Integration status
+
+The [v1 JSON Lines API](agent-api.md) serves read-only context, verification
+and revision comparison in one pinned process. The agent example offers
+an optional stdio MCP adapter. Treat retrieved text as untrusted input.
 
 The pinned library provides streaming file readers and writers, the Document
 Index accessor, verified batch reads and shared evaluation conditions. The public QZT CLI is not needed

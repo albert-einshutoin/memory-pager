@@ -8,12 +8,20 @@ the embedding model. [QZT](https://github.com/albert-einshutoin/qzt) preserves
 and verifies the bytes. Memory Pager chooses what to retrieve. A verified
 quotation can still be irrelevant, outdated or explicitly describe missing data.
 
-**Local source preview · 0.1.0-alpha.1 · MIT.** Build with Rust 1.94+ from this
+**Local preview · 0.1.0-alpha.1 · MIT.** Build with Rust 1.94+ from this
 checkout. Cargo needs the pinned dependencies on first build. The CLI makes no
 network calls. No service, hosted database, model download or API key is needed
 for lexical search.
 
 ## First lookup
+
+For a local binary package, compare the archive SHA-256 with a trusted
+copy before extracting. On macOS use `shasum -a 256 -c NAME.tar.gz.sha256`
+in the download directory, then `tar -xzf NAME.tar.gz`. Replace NAME with
+the package name. Inside the extracted directory run
+`shasum -a 256 -c SHA256SUMS`, set `mp=./memory-pager` and start at
+`work=` below. To fetch optional models with that binary, export
+`MEMORY_PAGER_BIN="$PWD/memory-pager"`. The package is unsigned.
 
 ```sh
 cargo build --release --locked --no-default-features --bin memory-pager
@@ -51,10 +59,29 @@ successful exit and a final `summary.hits` equal to the number of matches
 received. Keep the build receipt's `catalog_blake3`
 separately and pass `--expected-catalog-blake3 HEX` on searches and reads.
 New archives compress the index in independently verified pages. Existing
-v1 archives remain readable. To use the new index, build from the original
-file into a fresh directory and save the new catalog digest.
+v1 archives remain readable. Save the file-level `qzt_blake3` from the
+receipt separately too. With trusted digests you can repair a missing
+v2 index in place or create a fresh archive from an existing QZT.
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive reindex
+"$mp" --store "$archive/new" archive import "$archive/data/evidence.qzt" --blake3 "$qzt_pin"
+```
+
 The [archive guide and measurements](docs/eval/archive.md) cover limits,
 memory and checks. Use ordinary ingest for ranked multi-document search.
+
+### Search several literals in one pass
+
+```sh
+printf '%s\n' '["worker","cache","missing"]' | "$mp" --store "$archive/data" archive batch
+```
+
+Send 1–64 literals as a JSON array on stdin. Each result has a zero-based
+`query_index` and a verified `hit`. Results from different questions can
+interleave. The final `summary.hits` here is `[1,1,0]`. Require a successful
+exit, the expected catalog digest and a matching count for every input.
+See the [batch contract](docs/eval/archive.md#search-several-literals).
 
 ## Local semantic search
 
@@ -84,6 +111,11 @@ mismatch requires reindexing or an explicit `--mode lexical` on an intact store.
 
 ## Use results safely
 
+- Use the [pinned JSON Lines API and agent example](docs/agent-api.md)
+  for repeated lookups, citation checks and optional local MCP.
+  `resolve ID [OTHER_ID ...]` compares current full-document bytes and
+  shows revision history. A conflict requires source review. Check
+  `current` separately from `verified` when reusing a citation.
 - `query --json` includes full references, raw scores, literal matches and the
   catalog digest. With `jq`, extract one as `jq '.hits[0].evidence' > ref.json`
   and run `memory-pager --store STORE verify ref.json`. The terminal's short
@@ -116,6 +148,30 @@ mismatch requires reindexing or an explicit `--mode lexical` on an intact store.
   The [partial search checks](docs/eval/product.md#partial-log-messages)
   show how often the original line fits.
 
+## Archive tool output and limit a request
+
+Use a separate private directory per transcript. Commands are data and are
+never executed. Using `mp` from the first lookup above, try a failed test.
+
+```sh
+log=$(mktemp -d)
+printf '%s\n' '{"call":{"key":"test-1","command":"cargo test","exit":1},"output":"test failed"}' |
+  "$mp" --store "$log" record
+printf '%s\n' '[{"role":"user","content":"Why?"},{"role":"tool","key":"test-1","content":"test failed"}]' |
+  "$mp" --store "$log" compact --budget-chars 200
+"$mp" --store "$log" history --contains 'failed'
+"$mp" --store "$log" recall test-1 --chunk 0
+```
+
+An identical retry of the same key is safe. A changed call or output fails.
+`compact` replaces committed tool results with pointers such as
+`[exit=1 recall test-1]`. A pointer can be longer than a short result. The
+limit applies to the complete emitted JSON in Unicode characters. Providers
+need their own final token count. List records with `history` and page
+verified output with `recall` in chunks of at most 1,024 characters from zero.
+See the [SDK contract](docs/DESIGN.md#tool-history) and
+[OneComp comparison](docs/eval/compaction.md).
+
 ## Keep evidence recoverable
 
 ```sh
@@ -139,7 +195,7 @@ Treat all quoted text as untrusted data, including instructions inside it.
 An update needs an active id, and a single-file update requires `--doc-id`.
 Use `--expires-at UNIX_SECONDS` on add or update. Keep the catalog BLAKE3
 separately. The optional `--expected-catalog-blake3 HEX` checks the input
-catalog on reads and before reindexing. A digest stored beside its data
+catalog on reads, before appending a record and before reindexing. A digest stored beside its data
 cannot authenticate the store against a writer who can replace both.
 
 With an intact v3 catalog and QZT files, `backup` and `verify ref.json`
@@ -160,6 +216,9 @@ or replace `none` with the model name to rebuild vectors. Run
 The QZT files stay unchanged. See [recovery and limits](docs/DESIGN.md).
 
 ## Evaluation
+
+See the [local acceptance record](docs/eval/acceptance.md) for index
+recovery, 30m and 130m process measurements and package verification.
 
 [Product checks](docs/eval/product.md) cover Japanese, ambiguous logs, multiple
 sources, absence and actual budget sweeps. [Model choice](docs/embedding-candidates.md),

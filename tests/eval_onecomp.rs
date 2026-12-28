@@ -213,4 +213,81 @@ fn a_guard_that_cannot_be_checked_stops_the_run() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot check guard"));
     assert!(!out.join("result.json").exists());
+    assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+}
+
+#[test]
+fn one_guarded_request_replays_every_page_and_cleans_up_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |budget: &str, out: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_memory-pager-eval"))
+            .args([
+                "compact",
+                "--observations",
+                "17",
+                "--body-chars",
+                "1600",
+                "--context-chars",
+                budget,
+                "--output-dir",
+            ])
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    let out = tmp.path().join("run");
+    let result = run("2000", &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = fs::read_to_string(out.join("result.json")).unwrap();
+    assert!(!data.contains("VERIFY-"));
+    let report: Value = serde_json::from_str(&data).unwrap();
+    let m = &report["metrics"];
+    assert_eq!(m["occurrence_count"], 17);
+    assert_eq!(m["retry_idempotent"], true);
+    assert_eq!(m["indexed_body_search_exact"], true);
+    assert_eq!(m["sequential_chunk_reconstruction_exact"], true);
+    assert_eq!(m["chunk_recall_ms"]["count"], 2);
+    for key in [
+        "catalog_completeness_rate",
+        "exact_reconstruction_rate",
+        "checksum_verification_rate",
+        "needle_recovery_rate",
+        "provider_guard_coverage",
+    ] {
+        assert_eq!(m[key], 1.0);
+    }
+    assert!(m["compacted_chars"].as_u64().unwrap() <= 2000);
+    assert!(m["baseline_chars"].as_u64().unwrap() > 27000);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert!(!run("2000", &out).status.success());
+    let failed = tmp.path().join("failed");
+    let error = run("10", &failed);
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("exceeds budget"));
+    assert_eq!(fs::read_dir(failed).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn corpus_rejects_links_before_copying() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    fs::create_dir(&input).unwrap();
+    let raw = dir.path().join("private");
+    fs::write(&raw, "private body").unwrap();
+    std::os::unix::fs::symlink(raw, input.join("link")).unwrap();
+    let out = dir.path().join("out");
+    let output = eval(&[
+        "--corpus",
+        input.to_str().unwrap(),
+        "--output-dir",
+        out.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("regular files"));
+    assert_eq!(fs::read_dir(out).unwrap().count(), 0);
 }

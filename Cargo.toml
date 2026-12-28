@@ -15,6 +15,8 @@ default-run = "memory-pager"
 qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "632826411bc00aeccdbb906cd6221c874a27ebaf" }
 qzt-onecomp-conditions = { git = "https://github.com/albert-einshutoin/qzt", rev = "632826411bc00aeccdbb906cd6221c874a27ebaf" }
 memchr = "2"
+blake3 = "1"
+same-file = "1"
 tempfile = "3"
 zstd = "0.13"
 clap = { version = "4", features = ["derive", "env"] }

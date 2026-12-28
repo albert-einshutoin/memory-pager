@@ -1,5 +1,8 @@
 # memory-pager under OneComp formal-v1 conditions
 
+For a single compacted transcript and a local rerun of the reference
+implementation, see the [v3 compaction comparison](compaction.md).
+
 **Historical v2 measurements.** This experiment predates catalog v3,
 CJK lexical pairs, focused selection and QZT pre.8. Preserve these figures
 as a baseline. Use [current results and commands](product.md) to evaluate

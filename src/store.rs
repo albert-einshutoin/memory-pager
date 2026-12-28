@@ -1,5 +1,6 @@
 //! Immutable evidence layers, a durable catalog and disposable indexes.
 mod disk;
+pub use disk::{Call, History, Lookup, Message, Record, Replay};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -305,10 +306,14 @@ impl Store {
         ranker: Ranker<'_>,
         message: Option<&str>,
     ) -> Result<(Vec<Hit>, bool)> {
-        if query.trim().is_empty() || query.len() > 16384 || !(1..=4096).contains(&limit) {
-            return Err(Error::Invalid(
-                "expected nonblank query up to 16384 bytes and 1..4096 candidates".into(),
-            ));
+        if query.len() > 16384 {
+            return Err(Error::Invalid("query exceeds 16384 UTF-8 bytes".into()));
+        }
+        if query.trim().is_empty() {
+            return Err(Error::Invalid("query is blank".into()));
+        }
+        if !(1..=4096).contains(&limit) {
+            return Err(Error::Invalid("expected 1..4096 candidates".into()));
         }
         let at = disk::now()?;
         let layer = |i: usize| {
@@ -575,8 +580,11 @@ impl Store {
             .zip(&self.evidence.catalog.layers)
         {
             reader.verify(qzt::VerifyLevel::Deep)?;
-            for d in &layer.documents {
-                reader.read_document_verified(&d.doc_id, &checksum_from(d.blake3))?;
+            for (i, d) in layer.documents.iter().enumerate() {
+                let bytes = reader.read_document_verified(&d.doc_id, &checksum_from(d.blake3))?;
+                if i == 0 {
+                    self.evidence.catalog.history_call(layer, &bytes)?;
+                }
             }
         }
         let mut verifier = self.verifier();
@@ -621,6 +629,11 @@ impl Store {
     pub fn verify(&self, evidence: &EvidenceRef) -> Result<Vec<u8>> {
         self.evidence.verify(evidence)
     }
+
+    /// Verify the bytes and report whether this revision is still current.
+    pub fn verify_citation(&self, evidence: &EvidenceRef) -> Result<serde_json::Value> {
+        self.evidence.verify_citation(evidence)
+    }
 }
 
 impl EvidenceStore {
@@ -634,6 +647,19 @@ impl EvidenceStore {
     /// Verifies one ref; see [`Verifier::verify`].
     pub fn verify(&self, evidence: &EvidenceRef) -> Result<Vec<u8>> {
         self.verifier().verify(evidence)
+    }
+
+    /// A historical citation can still be authentic after withdrawal or expiry.
+    pub fn verify_citation(&self, evidence: &EvidenceRef) -> Result<serde_json::Value> {
+        let length = self.verify(evidence)?.len();
+        let current = self
+            .catalog
+            .owner(&evidence.doc_id, disk::now()?)
+            .is_some_and(|i| self.catalog.layers[i].evidence.container_id == evidence.container_id);
+        Ok(
+            serde_json::json!({"verified":true, "current":current, "length":length,
+            "evidence":evidence, "catalog_blake3":self.catalog_digest()}),
+        )
     }
 }
 

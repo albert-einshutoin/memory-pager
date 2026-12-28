@@ -947,6 +947,7 @@ dependencies = [
 name = "memory-pager"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "blake3",
  "candle-core",
  "candle-nn",
  "candle-transformers",
@@ -954,6 +955,7 @@ dependencies = [
  "memchr",
  "qzt",
  "qzt-onecomp-conditions",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

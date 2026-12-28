@@ -26,8 +26,38 @@ uses a small file. Keep the whole archive directory together.
   An ordinary miss yields `unknown`. A cap never triggers a whole-file scan.
 - Archive queries do not provide document identities, update, deletion,
   backup or migration through the ordinary v3 commands. Keep a separate
-  backup of the source. Rebuild in a new directory on damage. Never mix
+  backup of the source and both trusted digests. Never mix
   this catalog with the ranked document store.
+
+## Recover from a trusted QZT
+
+Save the receipt's `qzt_blake3` (whole QZT file) and `catalog_blake3`
+(exact catalog bytes) outside the store. Use a private, stable directory.
+The writer lock coordinates Memory Pager writers. It cannot exclude a
+different application modifying a file in place. Restrict filesystem
+permissions and stop external writers during backup or recovery.
+
+- For a missing or damaged v2 `blocks.bin`, run
+  `memory-pager --store DIR --expected-catalog-blake3 HEX archive reindex`.
+  This requires the original catalog and QZT. Deep verification and a
+  separate streaming pass must reproduce the pinned hash table. The
+  writer checks the catalog and QZT again before replacing only the index.
+  Keep the previous pin. A mismatched table or version stops recovery.
+- With only an independently authenticated QZT, run
+  `memory-pager --store NEW archive import FILE.qzt --blake3 HEX`.
+  Supply the whole-file digest here. The fresh archive holds a byte-exact
+  copy and a new v2 index. Retain its new receipt. Do not derive a trust
+  anchor from a potentially damaged copy. QZT metadata, where present,
+  stays in the copy. Searches span the entire logical byte stream.
+- Verify a known search and byte range with the saved catalog digest
+  before switching readers. Keep the backup until those checks pass.
+
+The logical limit remains 1 byte to 2 GiB. Import limits the physical file
+to 4 GiB and QZT chunks to 16 MiB decoded and 18 MiB compressed, subject
+to the reader's remaining resource limits. Import and reindex require
+temporary disk space for the new index. Import also needs a QZT copy.
+Choose UTF-8 text for searching. The index handles bytes without transcoding
+or validating the encoding of the entire stream.
 
 ## Stream every occurrence
 
@@ -43,24 +73,83 @@ the count before accepting the stream as complete. A read, integrity or
 output error can leave a prefix. Discard incomplete output. Use a fresh
 destination with enough space as frequent matches can produce more output
 than the input. In Rust, `Archive::search_all` passes each match to a
-fallible callback and returns `SearchReport<usize>` on success. A callback error
-stops the search immediately.
+fallible callback and returns `SearchReport<usize>` on success. A callback
+error stops delivery immediately. In-flight decodes finish before return.
 
-Both modes visit candidate blocks in byte order. A match belongs to the
+## Search several literals
+
+`archive batch` reads one UTF-8 JSON array from stdin through EOF. Supply
+1–64 strings of 4–4,096 bytes each within 2 MiB including JSON syntax.
+All inputs are checked before delivery. Each output line before the final
+summary has a zero-based `query_index` and a `hit` in the same format as
+`archive search --all`. For example, to search a pinned snapshot:
+
+```sh
+printf '%s\n' '["entropy","Turing","entropy"]' |
+  memory-pager --store "$STORE" --expected-catalog-blake3 "$PIN" archive batch
+```
+
+This is exhaustive literal search. Each slot preserves byte order and
+overlaps. Slots can interleave. Repeated strings produce separate streams
+for their input positions. Require a successful exit, final `summary`,
+matching catalog digest, null `stop_reason` and a `hits` array equal to
+the per-slot counts. A zero entry indicates no match. The aggregate
+status is `unknown` only if every slot missed. Discard partial results
+on any failure. `Archive::search_batch` takes a slice of strings and a
+fallible callback receiving the input index and verified match.
+
+Each input intersects its own index columns. A 64-bit mask per block of
+the current stripe records which inputs survived. The reader visits the
+union once and checks each selected literal against the same verified
+window. Per-query probes keep independent page ordering and scratch
+space. `blocks_checked` counts distinct candidates and `work` counts
+actual shared QZT decodes. No results accumulate in the search process.
+
+## Verified search window
+
+All modes visit candidate blocks in byte order. A match belongs to the
 block containing its first byte. Only if the first query byte occurs in
 the final `query.len() - 1` bytes can a match extend into the next block.
 The search then verifies that block and includes just enough lookahead
 to cover all such starts, including overlapping matches.
 
 The search window retains the current 64 KiB block, at most one block of
-lookahead and the decoded tail of the last QZT chunk (at most 128 KiB).
-This bounds the retained source bytes at 256 KiB per search. QZT verifies
+lookahead and the decoded tail of the last QZT chunk (at most 128 KiB for
+native builds). This bounds the logical window at 256 KiB for those builds.
+Wider imported chunks allow up to 16 MiB plus 128 KiB of logical window
+data. An empty window takes ownership of a complete returned buffer
+when no leading bytes need to be skipped. QZT verifies
 chunks on decode. Each block must also pass its catalog hash check before
 matching, including when its bytes came from a retained tail. The window
 moves forward across stripe boundaries so even a dense search that selects
 every block decodes each chunk at most once. The implementation depends on
 the chunk table exposed by the pinned QZT pre.9 reader's
 `skeleton_details()`. Recheck this unstable interface when upgrading QZT.
+
+For exhaustive searches with at least 32 candidate blocks in a stripe,
+the reader plans disjoint ranges for the chunks intersecting those blocks.
+At open it estimates the largest per-worker payload across the validated
+chunk table. The estimate for a chunk is its compressed size plus twice
+its decoded size (QZT cache and output), plus two 64 KiB blocks for
+earlier output and a previous cache entry in a multi-chunk read. The
+reader divides a 48 MiB parallel payload budget by this estimate, rounds
+down and caps the result at four workers and the available CPU count.
+This budget applies to each search. It excludes the caller's window,
+index metadata, allocator overhead, thread stacks and decoder scratch.
+Measure peak process RSS separately.
+
+With fewer than two available workers or ranges, the caller decodes
+directly. Bounded searches, smaller candidate sets and hosts with an
+unknown CPU count also use the caller. Thread creation errors fail the
+search. No stored format, index or command-line changes are required.
+
+Each worker hands off one range at a time with no queue of decoded results.
+A range covers at most a 64 KiB block plus the final QZT chunk. The plan
+contains at most two ranges per candidate in the current stripe.
+The caller consumes ranges in order, verifies blocks and invokes the callback.
+The caller also decodes any gaps needed for lookahead, stopping at planned
+chunks so it cannot decode them twice. The archive layout and the output
+format are unchanged.
 
 ## Why this index
 
@@ -110,7 +199,7 @@ an empty intersection in the current stripe.
 The catalog selects the layout explicitly. Existing
 `memory-pager-archive-v1` files use their original 16-column raw pages
 and block/page hashes. Unknown versions and malformed pages fail closed.
-For v2, rebuild from the original file in a new directory, compare results
+For v2, import the pinned QZT or rebuild from the original file in a new directory, compare results
 and retain the new pin. The v1 reader serves previously built snapshots,
 including the pinned Wikipedia archive. Review its use by 2027-06-30.
 Retire it only after supported v1 snapshots have been rebuilt and checked.
@@ -164,16 +253,167 @@ Measurements use a fresh CLI process per operation on macOS 27.0 arm64,
 Rust 1.96.0 release, no embeddings. Wall times include process startup,
 archive opening and capturing stdout. Page caches were left intact and
 the source was read by the oracle first. Maximum resident memory comes
-from the child's `wait4` record. The runner rejects any measured process
+from the child's `wait4` record. CPU time sums user and system time across
+all threads in the child. The runner rejects any measured process
 at or above 256 MiB RSS. This is an acceptance check for this workload,
 not a universal allocation bound. The oracle is outside timed operations.
+
+## Shared batch decoding on 1.18 GB
+
+We used the same 13 exhaustive searches described above, including the
+absent term, cross-stripe samples and the frequent substring `tion`.
+For each archive we compared 13 sequential `archive search --all`
+processes with one `archive batch` process using the same release binary.
+The four rounds alternated which mode ran first. Times include opening
+the store and writing all JSON Lines to a temporary file. The cache
+was left intact. Index construction and the independent byte oracle
+were outside the timer. No embedding model was involved.
+
+| Layout and mode | Median elapsed (range), s | Chunks decoded | Bytes decoded | Peak process RSS, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Imported, separate | 7.901 (5.347–9.094) | 1,623 | 6,797,639,953 | 71.44 |
+| Imported, batch | 2.647 (2.013–3.286) | 282 | 1,181,167,547 | 61.58 |
+| Native, separate | 3.111 (2.966–5.425) | 41,564 | 2,698,497,068 | 13.30 |
+| Native, batch | 1.919 (1.872–1.936) | 18,196 | 1,181,167,547 | 14.88 |
+
+Every mode returned the same 3,332,822 matches per round. In the first
+round each input slot was compared in order with its raw reference offsets
+and lengths. Batch hit digests were checked against single-query results.
+The next three rounds required identical SHA-256 digests for each complete
+output stream within its mode. Source, catalog and index files were
+unchanged. The dense batch touched every chunk once. A full traversal
+does not require retaining the entire decoded stream.
+
+The ratios of median wall times were 2.98× for imported and 1.62× for
+native. These include saved process starts. Shared work depends on
+candidate overlap. Disjoint queries can save little, and each duplicate
+input still incurs output costs. Peak RSS for the native batch rose
+by 1.58 MiB.
+
+To repeat with Python 3.11+ on macOS or Linux, build the model-free
+release above. Run the following for each trusted archive using the
+catalog digest from its creation receipt. The batch check opens the
+existing archive read-only.
+
+```sh
+python3 scripts/bench-archive.py target/release/memory-pager "$CORPUS" target \
+  --batch "$STORE" "$PIN"
+```
+
+## Parallel search on imported QZT
+
+We compared the previous 128 KiB parallelism cutoff with the payload
+budget described above. Both builds used Rust 1.96.0 and
+`cargo build --release --locked --no-default-features --bin memory-pager`
+on the same macOS arm64 host with ten available CPUs. The previous build
+was the working tree from the [local acceptance run](acceptance.md),
+including the ordered reader and QZT import. This experiment measures
+literal search only.
+
+For a standalone correctness run on the existing 1,181,167,547-byte
+Wikipedia stream, use the same local material and trusted QZT digest.
+
+```sh
+python3 scripts/bench-archive.py target/release/memory-pager "$CORPUS" target \
+  --import-qzt "$WHOLE" 22ca3e0f1096c89693300dd8be9c3a7653331ee859a445d7b000fc70b6dadbf1
+```
+
+For timing, we imported once and pinned the same catalog for both builds.
+We repeated the 13 exhaustive queries, 12 bounded queries and eight reads
+four times per build, reversing which binary ran first in successive rounds.
+The raw byte oracle ran first. Caches were left intact. Each measurement
+includes a fresh CLI process and its output. The 282 chunks in this QZT
+reach 4 MiB decoded, allowing four workers for busy stripes.
+
+| Imported QZT | Previous | Payload budget |
+| --- | ---: | ---: |
+| Sum of 13 per-query median wall times | 12.424 s | 4.442 s |
+| Min–max sum per round | 12.092–12.941 s | 4.111–4.735 s |
+| Sum of 13 per-query median CPU times | 12.240 s | 14.355 s |
+| Maximum exhaustive search RSS | 35.81 MiB | 73.22 MiB |
+| Median bounded query | 14.94 ms | 14.88 ms |
+| Median range read | 11.03 ms | 11.31 ms |
+
+The exhaustive wall-time sum fell 64.2% at the cost of 17.3% more CPU
+time and higher peak RSS. Each build returned all 3,332,822 ordered
+matches per round. The first run was checked against raw offsets, lengths
+and stop conditions. SHA-256 of each complete JSON Lines stream matched
+across all runs, including the summary and the 1,623 total chunk decodes
+per round. Bounded responses matched byte for byte. Every read matched
+the source. The QZT, index and catalog retained their original hashes.
+
+On a separate native archive of the same text, both builds already
+used parallel decoding. The same checks passed. Round totals varied
+from 3.10 to 7.48 s before and 3.07 to 5.34 s after, too much variation
+to infer a native speedup. The imported-file measurements do not predict
+multi-client throughput or semantic search performance.
+
+Separate 64 MiB fixtures with 4, 8 and 16 MiB chunk targets exercised
+four, two and one available decoding lanes respectively. All 1,023
+UTF-8 boundary hits per fixture matched the expected offsets. Corrupting
+the final chunk stopped each stream with an error and no success summary.
+
+## Ordered parallel decoding
+
+Use the script above with both the release binary built at
+[54c24fa](https://github.com/albert-einshutoin/memory-pager/tree/54c24fa)
+and the current binary. The OS reported ten available CPUs. We ran the
+serial baseline first, then the new reader with up to four decoder threads.
+Each version matched 9,998,466 ordered offsets in 39 exhaustive searches,
+36 bounded responses and 24 partial reads. The new reader also passed all
+13 exhaustive queries and seven 4 KiB reads on a pinned v1 archive.
+
+The sum of the 13 per-query median wall times fell from 4,998.33 ms to
+2,376.47 ms (52.45% shorter). The corresponding sum of median CPU times
+rose from 4,963.25 ms to 6,256.90 ms (26.06% higher). Peak RSS across
+the exhaustive runs rose from 11.14 to 12.88 MiB. These figures measure
+latency for a single client. Concurrent clients share the CPU budget.
+
+| Query | Wall before (ms) | Wall after (ms) | Wall min–max after (ms) | CPU before (ms) | CPU after (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Rutherford` | 119.83 | 44.43 | 43.99–52.85 | 118.41 | 149.79 |
+| `entropy` | 253.08 | 112.83 | 110.11–126.40 | 252.01 | 317.67 |
+| `adenine` | 167.22 | 70.50 | 69.35–88.82 | 166.20 | 209.77 |
+| `Turing` | 617.11 | 206.36 | 205.17–254.13 | 615.88 | 770.43 |
+| `identity` | 1,195.39 | 483.88 | 456.38–511.79 | 1,194.15 | 1,539.80 |
+| `tion` | 2,597.15 | 1,406.21 | 1,390.20–1,406.90 | 2,575.61 | 3,226.11 |
+| `absent` | 5.96 | 6.39 | 6.22–6.94 | 4.81 | 5.10 |
+| Byte 0 | 6.06 | 6.80 | 6.06–6.93 | 5.00 | 5.50 |
+| Byte 268435328 | 8.47 | 8.95 | 8.62–8.96 | 7.37 | 7.69 |
+| Byte 536870784 | 6.24 | 6.92 | 6.60–7.45 | 5.17 | 5.59 |
+| Byte 805306240 | 7.09 | 7.54 | 7.28–7.56 | 5.95 | 6.27 |
+| Byte 1073741696 | 8.04 | 8.53 | 8.33–8.54 | 6.96 | 7.27 |
+| Byte 1181167291 | 6.70 | 7.12 | 6.96–7.14 | 5.73 | 5.93 |
+
+The miss and unique samples stayed serial. Bounded searches also stayed
+serial and their median rose from 6.83 to 7.49 ms in the separate runs.
+To check this difference, we repeated the twelve bounded queries twelve
+times each on one pinned v2 archive, alternating which binary ran first
+for each pair. All 144 response pairs were byte-identical. The medians
+were 7.08 and 7.01 ms, with a median paired difference of +0.07 ms.
+These runs do not establish a bounded-search speedup.
+
+In a separate local concurrency check, four CLI processes each searched
+one term (`Rutherford`, `entropy`, `Turing`, `identity`) exhaustively on
+the same pinned v2 archive. We alternated binary order over four rounds.
+Median time from launching the first process to all four completing was
+1,366.55 ms before (1,345.28–2,555.84) and 543.37 ms after (536.98–546.71).
+The JSON Lines outputs matched byte for byte. This mix includes one much
+longer search and does not establish throughput under sustained load.
+
+Candidate counts, index reads and QZT work matched the baseline for
+every query. In separate untimed runs, we compared chunk IDs from each
+range against a single-thread build of the same reader. Both used the
+same chunks with zero repeats per query, totaling 41,564 decodes across
+the 13 exhaustive queries and 175 across the 12 bounded queries.
 
 ## Search performance with the v2 index
 
 Run the commands above at [7b2c39a](https://github.com/albert-einshutoin/memory-pager/tree/7b2c39a)
-and at this revision, using each revision's own script. The new script
-also rejects any exhaustive query whose cumulative QZT decoding exceeds
-the input size. The baseline ran first. Each version built its own v2
+and at [54c24fa](https://github.com/albert-einshutoin/memory-pager/tree/54c24fa),
+using each revision's own script. These results predate parallel decoding.
+The script at `54c24fa` also rejects any exhaustive query whose cumulative
+QZT decoding exceeds the input size. The baseline ran first. Each version built its own v2
 archives with identical file sizes. No rebuild is needed to use the new
 reader on existing v1 or v2 archives.
 
