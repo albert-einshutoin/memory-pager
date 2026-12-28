@@ -26,7 +26,7 @@ mkdir -p "$dest"
 part=
 trap 'if [[ -n "$part" ]]; then rm -f -- "$part"; fi' EXIT
 while read -r repo rev file sha; do
-  [[ "$repo" == cl-nagoya/"$name" && "$rev" =~ ^[0-9a-f]{40}$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  [[ ( "$repo" == cl-nagoya/"$name" || ( "$repo" == minishlab/potion-base-8M && "$name" == potion-base-8M ) ) && "$rev" =~ ^[0-9a-f]{40}$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
   case "$file" in config.json|tokenizer.json|model.safetensors) ;; *) exit 1 ;; esac
   path="$dest/$file"
   [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || { echo "invalid destination: $path" >&2; exit 1; }

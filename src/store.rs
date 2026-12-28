@@ -347,7 +347,7 @@ impl Store {
         // A single common CJK pair used to put even a poor semantic
         // match above every paraphrase with no shared terms. For natural
         // CJK queries prefer model rank. Keep lexical rank as a tie break.
-        let natural = matches!(ranker,Ranker::Hybrid(e) if embed::registry::find(&e.info().name).is_some())
+        let natural = matches!(ranker,Ranker::Hybrid(e) if embed::registry::is_ruri(&e.info().name))
             && query.chars().any(lexical::cjk);
         let mut order = match ranker {
             Ranker::Lexical => lexical,
@@ -506,7 +506,7 @@ impl Store {
         let identifier = lexical::identifier(query) && !matches!(ranker, Ranker::Semantic(_));
         let ruri = self
             .embedder_info()
-            .is_some_and(|e| embed::registry::find(&e.name).is_some());
+            .is_some_and(|e| embed::registry::is_ruri(&e.name));
         let strongest = hits
             .iter()
             .filter_map(|h| h.semantic_score)
