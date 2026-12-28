@@ -183,6 +183,34 @@ impl<'a> Bm25<'a> {
         }
     }
 
+    // One question over a bounded, transient neighborhood. Preserve full
+    // document lengths for BM25 without indexing unrelated vocabulary.
+    pub(crate) fn neighborhood(query: &str, passages: &[&str]) -> Vec<(usize, f64)> {
+        let mut postings: HashMap<_, Vec<(usize, u32)>> = tokenize(query)
+            .map(|word| (Cow::Owned(word), Vec::new()))
+            .collect();
+        let mut lengths = vec![0.; passages.len()];
+        for (i, text) in passages.iter().enumerate() {
+            for term in tokenize(text) {
+                lengths[i] += 1.;
+                if let Some(list) = postings.get_mut(term.as_str()) {
+                    if let Some((_, n)) = list.last_mut().filter(|(row, _)| *row == i) {
+                        *n += 1;
+                    } else {
+                        list.push((i, 1));
+                    }
+                }
+            }
+        }
+        let avg_len = lengths.iter().sum::<f64>() / lengths.len().max(1) as f64;
+        Self {
+            postings,
+            lengths,
+            avg_len,
+        }
+        .words(query)
+    }
+
     /// Scores matching passages, best first, ties broken by passage index.
     /// Identifier results are bounded, unverified candidates. Use
     /// [`crate::Store::query`] for verified hits and cap diagnostics.

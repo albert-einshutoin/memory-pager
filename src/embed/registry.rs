@@ -8,7 +8,7 @@
 //! line in that script); why the default is the default is recorded in
 //! `docs/embedding-candidates.md`.
 
-/// A pinned `ModernBERT` sentence-embedding model (the ruri-v3 family).
+/// A pinned local sentence-embedding model.
 #[derive(Debug)]
 pub struct ModelSpec {
     /// Registry name and directory name under the models dir.
@@ -37,6 +37,9 @@ pub const WEIGHTS_FILE: &str = "model.safetensors";
 
 /// ruri-v3 uses the same `SentencePiece` tokenizer file in every size.
 const RURI_V3_TOKENIZER: &str = "0a94ac9a0a02c067bdef25b72ae9f4ee33f48f552e55988d444f6d25eeb1d062";
+
+/// Static English encoder for high-throughput archive indexing.
+pub const POTION: &str = "potion-base-8M";
 
 /// All registered models; the first is the default.
 pub const MODELS: &[ModelSpec] = &[
@@ -80,11 +83,40 @@ pub const MODELS: &[ModelSpec] = &[
         document_prefix: "検索文書: ",
         max_tokens: 512,
     },
+    ModelSpec {
+        name: POTION,
+        repo: "minishlab/potion-base-8M",
+        revision: "bf8b056651a2c21b8d2565580b8569da283cab23",
+        license: "MIT",
+        files: &[
+            (
+                CONFIG_FILE,
+                "2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553",
+            ),
+            (
+                TOKENIZER_FILE,
+                "e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50",
+            ),
+            (
+                WEIGHTS_FILE,
+                "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2",
+            ),
+        ],
+        query_prefix: "",
+        document_prefix: "",
+        max_tokens: 512,
+    },
 ];
 
 /// The spec registered as `name`.
 pub fn find(name: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().find(|spec| spec.name == name)
+}
+
+// The ordinary store's CJK ranking and support cutoffs were measured
+// only for these two encoders.
+pub(crate) fn is_ruri(name: &str) -> bool {
+    matches!(name, "ruri-v3-30m" | "ruri-v3-130m")
 }
 
 /// Every selectable embedder name, including the test-only hash embedder.

@@ -65,6 +65,13 @@ An archive uses one byte coordinate space, ignoring any document boundaries. Its
 are range coordinates scoped to a catalog digest. Existing v3 document
 references and their full-document verification rules stay unchanged.
 
+For [semantic retrieval](eval/archive.md#semantic-retrieval),
+`Archive::index_semantic` builds an optional, content-addressed index
+from verified blocks. `SemanticIndex::open` needs the original catalog pin,
+the trusted index digest and the same encoder. Each search authenticates
+the vector rows and verifies returned QZT ranges. Only the ordinary
+document store uses the ruri-specific CJK and evidence thresholds.
+
 ## 4. Store and evidence
 
 | v3 file | Role |
@@ -338,5 +345,5 @@ The [embedding decision record](embedding-candidates.md) explains the choice
 of local ruri-v3-130m and the smaller 30m option. The registry pins each
 revision and each file's SHA-256. Mismatched identities require reindexing.
 No automatic downgrade to a different model occurs. Native image/audio
-retrieval, ANN indexing, hosted access, physical purge and background refresh
+retrieval, graph-based ANN indexing, hosted access, physical purge and background refresh
 are outside this local UTF-8 preview.

@@ -1,4 +1,4 @@
-//! Immutable, file-backed literal search over one large UTF-8 stream.
+//! Immutable, file-backed literal and semantic search over one large UTF-8 stream.
 //! Offsets are relative to that stream. A streaming QZT has no Document
 //! Index, so these offsets are never presented as document `EvidenceRef` values.
 use super::{Error, INDEX_FILE, Publication, QZT_FILE, Result, check_hash, io_at, read_catalog};
@@ -9,9 +9,11 @@ use crate::{
 mod decode;
 mod index;
 mod recovery;
+mod semantic;
 use decode::Reads;
 use index::Index;
 use qzt::{QztFileReader, QztFileWriter};
+pub use semantic::{SemanticHit, SemanticIndex, SemanticReceipt, SemanticSearch};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},

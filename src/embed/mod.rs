@@ -117,6 +117,9 @@ pub fn load(name: &str, models_dir: Option<&Path>) -> Result<Box<dyn Embedder>> 
 
 #[cfg(feature = "candle")]
 fn load_spec(spec: &'static registry::ModelSpec, dir: &Path) -> Result<Box<dyn Embedder>> {
+    if spec.name == registry::POTION {
+        return Ok(Box::new(candle::Potion::load(spec, dir)?));
+    }
     Ok(Box::new(CandleEmbedder::load(spec, dir)?))
 }
 

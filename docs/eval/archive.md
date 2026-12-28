@@ -29,6 +29,58 @@ uses a small file. Keep the whole archive directory together.
   backup of the source and both trusted digests. Never mix
   this catalog with the ranked document store.
 
+## Semantic retrieval
+
+Start with the [archive question walkthrough](../../README.md#ask-a-question-about-an-archive).
+Use a default-feature build. The optional English encoder uses the pinned
+[static WordPiece weights](https://huggingface.co/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23)
+and tokenizer from Potion Base 8M. The CLI runs locally. The fetch script is
+the only download step. Vectors are normalized sums without special tokens
+or unknown pieces. Use the same `--embedder ruri-v3-30m` or
+`--embedder ruri-v3-130m` on both commands for Japanese workloads.
+Transformer indexing can take much longer. The ordinary document store
+still defaults to ruri-v3-130m.
+
+- `archive index-semantic` requires the independent catalog pin. It reads
+  verified QZT blocks once in order, also streaming the compressed file
+  digest before and after construction. It embeds up to 512 windows at a
+  time. The width is 480 bytes, the stride 384 bytes, and each edge is
+  trimmed to a UTF-8 boundary. The receipt counts zero vectors as
+  `empty_rows`. These windows cannot contribute dense matches.
+- Keep the returned `index_blake3` separately. Treat derived vectors like
+  sensitive source data. The sidecar `semantic-<index_blake3>.bin` starts
+  with `MPSEM001`, the 32-byte catalog digest and the 32-byte BLAKE3 of the
+  JSON encoder identity. Each following row uses two bits per dimension
+  with implicit byte coordinates. An all-zero row is reserved. A new
+  encoder or format needs its own index. To rebuild a lost sidecar repeat
+  the build with trusted inputs. A mismatched existing file at the target
+  name stops publication. Preserve it separately before repairing.
+- `archive semantic --index-blake3 HEX [--limit K] [QUESTION]` requires
+  the trusted catalog pin too. Omit QUESTION to send one JSON string per
+  line to a single process. Each question needs an alphanumeric character,
+  at most 4,096 UTF-8 bytes and at most the model's 512 tokens including
+  prefixes. Each input line is limited to 64 KiB. The result limit is
+  1–20, default 5. A failed request ends the session.
+- The search streams and authenticates every quantized row, retaining
+  the best 64 by approximate dot product. Up to 16 of the longest
+  distinct alphanumeric runs of at least four bytes supply up to eight more
+  blocks through verified case-sensitive bitmap intersections. Terms
+  reaching more than one eighth of the blocks (rounded up) are excluded.
+  These hints never qualify as evidence.
+- In a single forward decode window, the search checks selected 64 KiB
+  blocks and the edges needed for context. Local BM25 adds at most 64
+  passages to the dense shortlist. Re-embed the union at full precision,
+  keep positive cosines, order by cosine plus 0.02 times neighborhood
+  BM25, then skip passages already covered by a higher-ranked citation.
+  This is a heuristic ranking. A high score cannot certify an answer.
+- `passage_offset` and `passage_length` identify the scored text.
+  `offset`, `length`, `blake3` and `text` describe the larger verified
+  citation with up to 768 bytes on each side. Re-read that range with
+  pinned `archive read`. A citation may contain unrelated neighbors,
+  markup or instructions. Treat it as untrusted text. The result is
+  approximate even when every vector is checked. For complete literal
+  matches use `archive search --all` or `archive batch`.
+
 ## Recover from a trusted QZT
 
 Save the receipt's `qzt_blake3` (whole QZT file) and `catalog_blake3`
@@ -257,6 +309,82 @@ from the child's `wait4` record. CPU time sums user and system time across
 all threads in the child. The runner rejects any measured process
 at or above 256 MiB RSS. This is an acceptance check for this workload,
 not a universal allocation bound. The oracle is outside timed operations.
+
+## Questions over 1.18 GB
+
+This local Apple Silicon run used the imported QZT and the exact corpus
+identified above, a release binary with Accelerate, Potion Base 8M and
+six Rayon threads. The semantic index has 3,075,957 rows. It adds
+196,861,320 bytes (187.74 MiB, 16.67% of the source). The original QZT,
+literal index, catalog and semantic index together occupy 60.04% of
+the raw size, excluding the model. The build reported 264 zero-vector
+rows. It decoded all 282 QZT chunks once. Separate streaming checks of
+the compressed file protect publication against an in-place overwrite.
+
+The test uses hand-written English questions about this particular
+Wikipedia snapshot. Each label is one zero-based offset and byte length
+fixed before running that question set. The harness checks each returned
+citation against the raw source. Credit requires a single hit containing
+the **entire** labeled span. A different passage might support an answer
+and still score zero. Some questions have named entities or other words
+in common with the target. Scores combine dense and lexical retrieval.
+
+| Set | Cited @1 | Cited @5 | Scored span @5 | Citation MRR@5 |
+| --- | ---: | ---: | ---: | ---: |
+| Development, 23 leads | 12/23 | 18/23 | 13/23 | 0.632 |
+| Validation, 12 other passages | 6/12 | 8/12 | 4/12 | 0.549 |
+| Final test, 12 further passages | 8/12 | 8/12 | 8/12 | 0.667 |
+
+The 23 leads informed local BM25 expansion. The validation set
+(`heldout.tsv`) motivated the additional block probes for rare terms.
+The final test set was reserved until after that change. Before these
+probes, the same 35 development and validation questions had citation
+hits in the top five for 17/23 and 7/12 respectively. The scored-span
+column uses only the central 480 bytes or less. Citation ranks include
+the surrounding text. These small, in-house sets measure retrieval
+of particular evidence. They cannot establish general question-answering
+accuracy, rejection of unsupported claims, Japanese recall or competitor
+performance.
+
+The fresh index build took 85.18 seconds with 147.56 MiB peak process RSS.
+Rebuilding from the same pinned source produced a byte-identical index.
+For latency, the harness runs three new processes on the same first
+question. It then warms a single process and runs all 47 questions
+three times in forward, reverse and forward order. It requires identical
+output for each repeat. The per-question timer includes the JSON Lines
+exchange, index authentication and QZT reads. Raw comparison runs outside
+the timer. The largest read by decoded volume used 239,033,622 bytes
+of QZT output, streamed through a moving window.
+
+| Run | Samples | Median (ms) | P95 (ms) | Range (ms) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fresh process, same question | 3 | 611.3 | — | 604.4–624.6 | 142.95 |
+| Reused process, mixed questions | 141 | 455.1 | 597.4 | 304.5–715.7 | 201.66 |
+
+Repeated requests with parallel decoders exceeded the 256 MiB test limit
+on wide QZT chunks. The semantic reader uses one ordered decode window.
+The model, query mix and layout all affect memory and timing.
+
+To reproduce from the checkout, use the same trusted imported archive
+and model files. Save the catalog digest during import. The corpus stays
+outside the store and is used only by the independent benchmark harness.
+Use Python 3.11+ on macOS or Linux. The benchmark keeps filesystem caches
+intact and rejects a search process reaching 256 MiB RSS on this fixture.
+
+```sh
+export RAYON_NUM_THREADS=6
+cargo build --release --locked --features accelerate --bin memory-pager  # Apple Silicon
+mp=target/release/memory-pager
+export MEMORY_PAGER_MODELS="$HOME/.cache/memory-pager/models"
+MEMORY_PAGER_BIN="$mp" scripts/fetch-model.sh potion-base-8M "$MEMORY_PAGER_MODELS"
+"$mp" --store "$STORE" --expected-catalog-blake3 "$PIN" archive index-semantic
+# Set SEMANTIC_PIN to index_blake3 from this trusted build.
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$SEMANTIC_PIN"
+```
+
+On other CPUs omit `--features accelerate`. The TSV files under
+`eval/archive/` contain the start, length and question. Each rank of
+zero in the report means that none of the five citations covered the label.
 
 ## Shared batch decoding on 1.18 GB
 

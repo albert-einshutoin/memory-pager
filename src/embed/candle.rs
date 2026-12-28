@@ -1,10 +1,11 @@
-//! Local CPU inference for registered `ModernBERT` models with candle (pure
+//! Local CPU inference for pinned transformer and static models with candle (pure
 //! Rust): the official safetensors weights and `tokenizer.json` are read from
 //! disk, checked against the registry's SHA-256 pins, and run without Python
 //! or a network.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use candle_core::{DType, Device, Tensor};
@@ -36,39 +37,108 @@ pub struct CandleEmbedder {
     device: Device,
 }
 
+struct Pinned {
+    info: EmbedderInfo,
+    config: Vec<u8>,
+    tokenizer: Tokenizer,
+    weights: Vec<u8>,
+}
+
+fn pinned_files(spec: &ModelSpec, dir: &Path) -> Result<Pinned> {
+    let mut files = BTreeMap::new();
+    let mut read_pinned = |name: &str| -> Result<Vec<u8>> {
+        let path = dir.join(name);
+        let missing = |source| Error::ModelFileMissing {
+            path: path.clone(),
+            name: spec.name.to_owned(),
+            source,
+        };
+        // Bound allocations before digest verification, including growth
+        // between stat and read. The largest registered weights are 504 MiB.
+        let limit = match name {
+            CONFIG_FILE => 1 << 20,
+            TOKENIZER_FILE => 8 << 20,
+            WEIGHTS_FILE if spec.name == super::registry::POTION => 32 << 20,
+            WEIGHTS_FILE => 512 << 20,
+            _ => return Err(Error::Invalid("unexpected model file".into())),
+        };
+        let meta = fs::metadata(&path).map_err(missing)?;
+        if !meta.is_file() || meta.len() > limit {
+            return Err(Error::Invalid(format!(
+                "invalid or oversized model file: {}",
+                path.display()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).map_err(model_error)? + 1);
+        fs::File::open(&path)
+            .map_err(missing)?
+            .take(meta.len() + 1)
+            .read_to_end(&mut bytes)
+            .map_err(missing)?;
+        if bytes.len() as u64 != meta.len() {
+            return Err(Error::Invalid(
+                "model file size changed while reading".into(),
+            ));
+        }
+        let expected = spec
+            .files
+            .iter()
+            .find(|(file, _)| *file == name)
+            .map(|(_, digest)| *digest)
+            .ok_or_else(|| Error::Embedding(format!("{}: {name} is not pinned", spec.name)))?;
+        let actual = to_hex(&Sha256::digest(&bytes));
+        if actual != expected {
+            return Err(Error::ModelFileMismatch {
+                path,
+                expected: expected.to_owned(),
+                actual,
+            });
+        }
+        files.insert(name.to_owned(), actual);
+        Ok(bytes)
+    };
+    let config = read_pinned(CONFIG_FILE)?;
+    let tokenizer = read_pinned(TOKENIZER_FILE)?;
+    let weights = read_pinned(WEIGHTS_FILE)?;
+
+    let mut tokenizer = Tokenizer::from_bytes(&tokenizer).map_err(model_error)?;
+    tokenizer
+        .with_truncation(
+            (spec.name != super::registry::POTION).then_some(TruncationParams {
+                max_length: spec.max_tokens,
+                ..TruncationParams::default()
+            }),
+        )
+        .map_err(model_error)?;
+    tokenizer.with_padding(None);
+    Ok(Pinned {
+        info: EmbedderInfo {
+            name: spec.name.to_owned(),
+            model: spec.repo.to_owned(),
+            revision: spec.revision.to_owned(),
+            files,
+            dims: 0,
+            max_tokens: spec.max_tokens,
+            query_prefix: spec.query_prefix.to_owned(),
+            document_prefix: spec.document_prefix.to_owned(),
+            pooling: "mean+l2".to_owned(),
+        },
+        tokenizer,
+        config,
+        weights,
+    })
+}
+
 impl CandleEmbedder {
     /// Loads `spec` from `dir`, refusing any file whose SHA-256 differs from
     /// the pin.
     pub fn load(spec: &ModelSpec, dir: &Path) -> Result<Self> {
-        let mut files = BTreeMap::new();
-        let mut read_pinned = |name: &str| -> Result<Vec<u8>> {
-            let path = dir.join(name);
-            let bytes = fs::read(&path).map_err(|source| Error::ModelFileMissing {
-                path: path.clone(),
-                name: spec.name.to_owned(),
-                source,
-            })?;
-            let expected = spec
-                .files
-                .iter()
-                .find(|(file, _)| *file == name)
-                .map(|(_, digest)| *digest)
-                .ok_or_else(|| Error::Embedding(format!("{}: {name} is not pinned", spec.name)))?;
-            let actual = to_hex(&Sha256::digest(&bytes));
-            if actual != expected {
-                return Err(Error::ModelFileMismatch {
-                    path,
-                    expected: expected.to_owned(),
-                    actual,
-                });
-            }
-            files.insert(name.to_owned(), actual);
-            Ok(bytes)
-        };
-        let config = read_pinned(CONFIG_FILE)?;
-        let tokenizer = read_pinned(TOKENIZER_FILE)?;
-        let weights = read_pinned(WEIGHTS_FILE)?;
-
+        let Pinned {
+            info,
+            config,
+            tokenizer,
+            weights,
+        } = pinned_files(spec, dir)?;
         let device = Device::Cpu;
         let vb = VarBuilder::from_buffered_safetensors(weights, DType::F32, &device)
             .map_err(model_error)?;
@@ -78,26 +148,10 @@ impl CandleEmbedder {
         let vb = vb.rename_f(|name| name.strip_prefix("model.").unwrap_or(name).to_owned());
         let network = ModernBert::load(vb, &config).map_err(model_error)?;
 
-        let mut tokenizer = Tokenizer::from_bytes(&tokenizer).map_err(model_error)?;
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: spec.max_tokens,
-                ..TruncationParams::default()
-            }))
-            .map_err(model_error)?;
-        tokenizer.with_padding(None);
-
         Ok(Self {
             info: EmbedderInfo {
-                name: spec.name.to_owned(),
-                model: spec.repo.to_owned(),
-                revision: spec.revision.to_owned(),
-                files,
                 dims: config.hidden_size,
-                max_tokens: spec.max_tokens,
-                query_prefix: spec.query_prefix.to_owned(),
-                document_prefix: spec.document_prefix.to_owned(),
-                pooling: "mean+l2".to_owned(),
+                ..info
             },
             tokenizer,
             network,
@@ -218,4 +272,72 @@ impl CandleEmbedder {
 
 fn model_error(error: impl std::fmt::Display) -> Error {
     Error::Embedding(error.to_string())
+}
+
+// Potion stores one learned vector per WordPiece. Normalizing the sum
+// gives the normalized mean without an intermediate division.
+pub(super) struct Potion {
+    info: EmbedderInfo,
+    tokenizer: Tokenizer,
+    table: Vec<Vec<f32>>,
+}
+
+impl Potion {
+    pub(super) fn load(spec: &ModelSpec, dir: &Path) -> Result<Self> {
+        let Pinned {
+            mut info,
+            tokenizer,
+            weights,
+            ..
+        } = pinned_files(spec, dir)?;
+        let tensor = candle_core::safetensors::load_buffer(&weights, &Device::Cpu)
+            .map_err(model_error)?
+            .remove("embeddings")
+            .ok_or_else(|| Error::Embedding("missing static embeddings".into()))?;
+        if tensor.dims() != [tokenizer.get_vocab_size(true), 256] {
+            return Err(Error::Embedding("unexpected static embedding shape".into()));
+        }
+        info.dims = 256;
+        info.pooling = "wordpiece-mean-no-unk+l2".into();
+        Ok(Self {
+            info,
+            tokenizer,
+            table: tensor.to_vec2().map_err(model_error)?,
+        })
+    }
+}
+
+impl Embedder for Potion {
+    fn info(&self) -> &EmbedderInfo {
+        &self.info
+    }
+    fn embed(&self, texts: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
+        let rows = self
+            .tokenizer
+            .encode_batch_fast(texts.to_vec(), false)
+            .map_err(model_error)?;
+        rows.into_iter()
+            .map(|row| {
+                // With no special tokens the post-processor can discard
+                // overflow metadata. Count all tokens before pooling.
+                if row.len() > self.info.max_tokens {
+                    return Err(Error::Embedding(format!(
+                        "{kind:?} exceeds {} tokens",
+                        self.info.max_tokens
+                    )));
+                }
+                let mut vector = vec![0.; self.info.dims];
+                for &id in row.get_ids() {
+                    // The pinned vocabulary reserves 1 for [UNK].
+                    if id != 1 {
+                        for (out, value) in vector.iter_mut().zip(&self.table[id as usize]) {
+                            *out += value;
+                        }
+                    }
+                }
+                normalize(&mut vector);
+                Ok(vector)
+            })
+            .collect()
+    }
 }

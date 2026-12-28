@@ -1,0 +1,498 @@
+//! Optional, content-addressed vector sidecar. Rows have implicit source
+//! offsets. Trust the caller's digest, never a digest read from the store.
+use super::{
+    Archive, BLOCK, Error, NamedTempFile, Path, Publication, Reads, Result, Window, Work, blake3,
+    io_at, position, read_catalog, regular, to_hex,
+};
+use crate::lexical::Bm25;
+use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
+use serde::Serialize;
+use std::io::{BufWriter, Read, Write};
+use std::{cmp::Reverse, collections::BinaryHeap, path::PathBuf};
+
+const STEP: usize = 384;
+const BATCH: usize = 512;
+const PAGE: usize = 8192;
+const WIDTH: usize = MAX_PASSAGE_BYTES;
+
+#[derive(Debug, Serialize)]
+pub struct SemanticReceipt {
+    pub catalog_blake3: String,
+    pub index_blake3: String,
+    pub embedder: String,
+    pub rows: usize,
+    pub empty_rows: usize,
+    pub work: Work,
+}
+
+fn name(digest: &[u8; 32]) -> String {
+    format!("semantic-{}.bin", to_hex(digest))
+}
+
+fn header(archive: &Archive, model: &dyn Embedder) -> Result<Vec<u8>> {
+    let info = model.info();
+    if !(4..=1024).contains(&info.dims) || !info.dims.is_multiple_of(4) {
+        return Err(Error::Invalid(
+            "expected 4..1024 dimensions in groups of four".into(),
+        ));
+    }
+    let mut bytes = b"MPSEM001".to_vec();
+    bytes.extend(archive.digest);
+    bytes.extend(blake3(&serde_json::to_vec(info)?));
+    Ok(bytes)
+}
+
+fn rows(size: usize) -> usize {
+    1 + size.saturating_sub(WIDTH).div_ceil(STEP)
+}
+
+// A passage can split a scalar at either edge. Internal errors are fatal.
+fn text(bytes: &[u8]) -> Result<(usize, &str)> {
+    let skip = bytes
+        .iter()
+        .take(3)
+        .take_while(|b| **b & 0xc0 == 0x80)
+        .count();
+    let bytes = &bytes[skip..];
+    let s = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid prefix")
+        }
+        Err(_) => return Err(Error::Invalid("invalid archive text".into())),
+    };
+    Ok((skip, s))
+}
+
+fn documents(model: &dyn Embedder, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    let vectors = model.embed(texts, TextKind::Document)?;
+    if vectors.len() != texts.len() {
+        return Err(Error::Embedding("wrong semantic row count".into()));
+    }
+    for vector in &vectors {
+        // An all-unknown static passage has no direction and cannot be ranked.
+        if vector.len() == model.info().dims && vector.iter().all(|v| *v == 0.) {
+            continue;
+        }
+        crate::store::validate_vectors(std::slice::from_ref(vector), model.info(), 1)?;
+    }
+    Ok(vectors)
+}
+
+// Two bits per component, in units of the RMS of a unit vector.
+// An all-zero code is reserved for passages without a representation.
+fn quantize(vector: &[f32], bytes: &mut Vec<u8>) -> bool {
+    let scale = (vector.len() as f32).sqrt();
+    if vector.iter().all(|v| *v == 0.) {
+        bytes.resize(bytes.len() + vector.len() / 4, 0);
+        return false;
+    }
+    let first = bytes.len();
+    for group in vector.as_chunks::<4>().0 {
+        let mut byte = 0;
+        for (i, &v) in group.iter().enumerate() {
+            let code = if v * scale < -1. {
+                0
+            } else if v < 0. {
+                1
+            } else if v * scale < 1. {
+                2
+            } else {
+                3
+            };
+            byte |= code << (2 * i);
+        }
+        bytes.push(byte);
+    }
+    // Checked vectors can be slightly over unit norm, including the
+    // all-negative corner at the first quantization boundary.
+    if bytes[first..].iter().all(|&b| b == 0) {
+        bytes[first] = 1;
+    }
+    true
+}
+
+impl Window {
+    fn span<'a>(&'a mut self, reads: &mut Reads<'_>, start: usize, end: usize) -> Result<&'a [u8]> {
+        let size = position(reads.archive.source_bytes())?;
+        self.cover(
+            reads,
+            start / BLOCK * BLOCK,
+            end.next_multiple_of(BLOCK).min(size),
+        )?;
+        Ok(&self.bytes[start - self.start..end - self.start])
+    }
+}
+
+impl Archive {
+    /// Build a vector index from verified blocks, leaving the catalog and original unchanged.
+    pub fn index_semantic(
+        dir: &Path,
+        pin: [u8; 32],
+        model: &dyn Embedder,
+    ) -> Result<SemanticReceipt> {
+        let mut tx = Publication::new(dir, false)?;
+        let qzt = dir.join(super::QZT_FILE);
+        let (source, _) = regular(&qzt)?;
+        let expected = super::recovery::digest(&source)?;
+        let original = same_file::Handle::from_file(source).map_err(io_at(&qzt))?;
+        let archive = Self::open(dir, Some(pin))?;
+        let current = || {
+            super::recovery::check_file(&regular(&qzt)?.0, expected)?;
+            read_catalog(dir, Some(pin))?;
+            super::super::check_identity(&qzt, &original)
+        };
+        let size = position(archive.source_bytes())?;
+        let count = rows(size);
+        let mut tmp = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
+        let mut out = BufWriter::new(tmp.as_file_mut());
+        let mut digest = blake3::Hasher::new();
+        let mut write = |data: &[u8]| -> Result<()> {
+            digest.update(data);
+            out.write_all(data).map_err(io_at(dir))
+        };
+        write(&header(&archive, model)?)?;
+        let mut window = Window::default();
+        let mut empty_rows = 0;
+        Reads::stripe(&archive, &[], 0, false, |reads| {
+            for first in (0..count).step_by(BATCH) {
+                let stop = count.min(first + BATCH);
+                let start = first * STEP;
+                let end = size.min((stop - 1) * STEP + WIDTH);
+                let bytes = window.span(reads, start, end)?;
+                let mut texts = Vec::with_capacity(stop - first);
+                for offset in (0..(stop - first) * STEP).step_by(STEP) {
+                    texts.push(text(&bytes[offset..bytes.len().min(offset + WIDTH)])?.1);
+                }
+                let mut packed = Vec::with_capacity(texts.len() * model.info().dims / 4);
+                for vector in documents(model, &texts)? {
+                    empty_rows += usize::from(!quantize(&vector, &mut packed));
+                }
+                write(&packed)?;
+            }
+            Ok(())
+        })?;
+        out.flush().map_err(io_at(dir))?;
+        drop(out);
+        let digest = *digest.finalize().as_bytes();
+        let file = name(&digest);
+        let path = dir.join(&file);
+        super::recovery::check_file(tmp.as_file(), digest)?;
+        if path.try_exists().map_err(io_at(&path))? {
+            super::recovery::check_file(&regular(&path)?.0, digest)?;
+            current()?;
+        } else {
+            tx.publish_checked(&file, tmp, false, current)?;
+            tx.created.clear();
+            #[cfg(unix)]
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(io_at(dir))?;
+        }
+        Ok(SemanticReceipt {
+            catalog_blake3: to_hex(&pin),
+            index_blake3: to_hex(&digest),
+            embedder: model.info().name.clone(),
+            rows: count,
+            empty_rows,
+            work: window.work,
+        })
+    }
+}
+
+const CANDIDATES: usize = 64;
+// Two adjacent steps each way give the caller the surrounding reasoning.
+// The shorter scored span is reported separately from its citation.
+const CONTEXT: usize = 2 * STEP;
+
+/// A ranked candidate. Only the source bytes and range are verified.
+#[derive(Debug, Serialize)]
+pub struct SemanticHit {
+    pub offset: u64,
+    pub length: usize,
+    #[serde(with = "crate::evidence::hex32")]
+    pub blake3: [u8; 32],
+    pub text: String,
+    pub passage_offset: u64,
+    pub passage_length: usize,
+    pub cosine: f32,
+    pub bm25: f64,
+    pub score: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SemanticSearch {
+    pub catalog_blake3: String,
+    pub index_blake3: String,
+    pub embedder: String,
+    pub approximate: bool,
+    pub rows: usize,
+    pub candidates: usize,
+    pub hits: Vec<SemanticHit>,
+    pub work: Work,
+}
+
+/// A reusable archive snapshot and its independently pinned vector index.
+pub struct SemanticIndex<'a> {
+    archive: Archive,
+    model: &'a dyn Embedder,
+    path: PathBuf,
+    digest: [u8; 32],
+    header: Vec<u8>,
+}
+
+// Precompute four dot-product contributions per byte. Even for 1024
+// dimensions the sum fits i32 for a checked unit query.
+#[allow(clippy::cast_possible_truncation)]
+fn scores(query: &[f32]) -> Vec<[i32; 256]> {
+    query
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|group| {
+            std::array::from_fn(|byte| {
+                let mut sum = 0.;
+                for (i, v) in group.iter().enumerate() {
+                    sum += v * [-3., -1., 1., 3.][(byte >> (i * 2)) & 3];
+                }
+                (sum * 4096.).round() as i32
+            })
+        })
+        .collect()
+}
+
+impl<'a> SemanticIndex<'a> {
+    /// Open the pinned archive. Authenticate the sidecar as each query consumes it.
+    pub fn open(
+        dir: &Path,
+        catalog: [u8; 32],
+        digest: [u8; 32],
+        model: &'a dyn Embedder,
+    ) -> Result<Self> {
+        let archive = Archive::open(dir, Some(catalog))?;
+        Ok(Self {
+            header: header(&archive, model)?,
+            archive,
+            model,
+            path: dir.join(name(&digest)),
+            digest,
+        })
+    }
+
+    fn shortlist(&self, query: &[f32], count: usize) -> Result<Vec<usize>> {
+        let expected = &self.header;
+        let (mut file, size) = regular(&self.path)?;
+        let table = scores(query);
+        let width = table.len();
+        if size != (expected.len() + count * width) as u64 {
+            return Err(Error::Invalid("semantic index size mismatch".into()));
+        }
+        let mut data = vec![0; expected.len()];
+        file.read_exact(&mut data).map_err(io_at(&self.path))?;
+        if &data != expected {
+            return Err(Error::Invalid(
+                "semantic index format, archive or embedder mismatch".into(),
+            ));
+        }
+        let mut digest = blake3::Hasher::new();
+        digest.update(&data);
+        let mut best = BinaryHeap::with_capacity(CANDIDATES + 1);
+        data.resize(PAGE * width, 0);
+        for first in (0..count).step_by(PAGE) {
+            let page = &mut data[..(count - first).min(PAGE) * width];
+            file.read_exact(page).map_err(io_at(&self.path))?;
+            digest.update(page);
+            for (i, row) in page.chunks_exact(width).enumerate() {
+                if row.iter().all(|b| *b == 0) {
+                    continue;
+                }
+                let score: i32 = row.iter().zip(&table).map(|(&b, t)| t[b as usize]).sum();
+                let key = (Reverse(score), first + i);
+                if best.len() < CANDIDATES {
+                    best.push(key);
+                } else if key < best.peek().copied().expect("full heap") {
+                    *best.peek_mut().expect("full heap") = key;
+                }
+            }
+        }
+        if digest.finalize().as_bytes() != &self.digest {
+            return Err(Error::Invalid("semantic index checksum mismatch".into()));
+        }
+        let mut offsets = best
+            .into_iter()
+            .map(|(_, row)| row * STEP)
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        Ok(offsets)
+    }
+
+    // A rare name may occur only once in a weakly related passage. Give
+    // such blocks a route into local BM25 without requiring any literal
+    // overlap of the dense candidates. Bitmap matches are only hints.
+    fn lexical_blocks(&self, query: &str) -> Result<Vec<usize>> {
+        let count = super::blocks(self.archive.source_bytes())?;
+        let mut votes = vec![0.; count];
+        let mut terms: Vec<_> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|term| term.len() >= 4)
+            .collect();
+        terms.sort_unstable();
+        terms.dedup();
+        terms.sort_by_key(|t| Reverse(t.len()));
+        let index = &self.archive.index;
+        let mut read = 0;
+        for term in terms.into_iter().take(16) {
+            let needle = super::Needle::new(index, term)?;
+            let mut probe = index.probe(&needle.keys);
+            let mut matching = Vec::new();
+            for base in (0..count).step_by(super::STRIPE) {
+                let bits = probe.candidates(base, &mut read)?;
+                for i in 0..(count - base).min(super::STRIPE) {
+                    if bits[i / 8] & (1 << (i % 8)) != 0 {
+                        matching.push(base + i);
+                    }
+                }
+            }
+            if matching.is_empty() || matching.len() > count.div_ceil(8) {
+                continue;
+            }
+            let weight = ((count + 1) as f64 / matching.len() as f64).ln();
+            for row in matching {
+                votes[row] += weight;
+            }
+        }
+        let mut order: Vec<_> = (0..count).filter(|&i| votes[i] > 0.).collect();
+        order.sort_by(|&a, &b| votes[b].total_cmp(&votes[a]).then(a.cmp(&b)));
+        Ok(order.into_iter().take(8).map(|i| i * BLOCK).collect())
+    }
+
+    /// Retrieve an approximate top-k. Rerank only against verified QZT bytes.
+    pub fn search(&self, query: &str, limit: usize) -> Result<SemanticSearch> {
+        if !(1..=20).contains(&limit)
+            || query.len() > super::MAX_QUERY
+            || !query.chars().any(char::is_alphanumeric)
+        {
+            return Err(Error::Invalid(
+                "expected a nonempty question of up to 4096 bytes and limit 1..20".into(),
+            ));
+        }
+        let q = crate::store::embed_checked(self.model, &[query], TextKind::Query)?;
+        if q[0].iter().all(|v| *v == 0.) {
+            return Err(Error::Embedding("question has no usable vector".into()));
+        }
+        let size = position(self.archive.source_bytes())?;
+        let count = rows(size);
+        let offsets = self.shortlist(&q[0], count)?;
+        let mut window = Window::default();
+        let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
+        blocks.extend(self.lexical_blocks(query)?);
+        blocks.sort_unstable();
+        blocks.dedup();
+        let mut pages = Vec::new();
+        // Keep only one decode window across the ordered neighborhoods.
+        // Per-request parallel workers retain too much decoder scratch in
+        // long-lived processes with a resident model and wide QZT chunks.
+        Reads::stripe(&self.archive, &[], 0, false, |reads| {
+            for &block in &blocks {
+                let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
+                pages.push(
+                    window
+                        .span(reads, block.saturating_sub(CONTEXT), end)?
+                        .to_vec(),
+                );
+            }
+            Ok(())
+        })?;
+        let Window { work, .. } = window;
+        drop(window.bytes);
+        let (hits, candidates) = self.rerank(&blocks, &pages, &offsets, &q[0], query, limit)?;
+        Ok(SemanticSearch {
+            catalog_blake3: self.archive.catalog_digest(),
+            index_blake3: to_hex(&self.digest),
+            embedder: self.model.info().name.clone(),
+            approximate: true,
+            rows: count,
+            candidates,
+            hits,
+            work,
+        })
+    }
+
+    // Retrieve neighboring passages even if the strongest semantic signal
+    // occurs later in the same discussion. Keep every dense candidate so
+    // a paraphrase with no shared terms can still win.
+    fn rerank(
+        &self,
+        blocks: &[usize],
+        pages: &[Vec<u8>],
+        dense: &[usize],
+        q: &[f32],
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<SemanticHit>, usize)> {
+        let mut texts = Vec::new();
+        let mut ranges = Vec::new();
+        let count = rows(position(self.archive.source_bytes())?);
+        let mut shortlist = Vec::new();
+        for (&block, bytes) in blocks.iter().zip(pages) {
+            for offset in
+                (block.next_multiple_of(STEP)..(block + BLOCK).min(count * STEP)).step_by(STEP)
+            {
+                let base = block.saturating_sub(CONTEXT);
+                let at = offset - base;
+                let (trim, passage) = text(&bytes[at..(at + WIDTH).min(bytes.len())])?;
+                let start = at.saturating_sub(CONTEXT);
+                let (skip, body) = text(&bytes[start..(at + WIDTH + CONTEXT).min(bytes.len())])?;
+                if dense.binary_search(&offset).is_ok() {
+                    shortlist.push(texts.len());
+                }
+                texts.push(passage);
+                ranges.push((base + start + skip, body, offset + trim));
+            }
+        }
+        let mut lexical = vec![0.; texts.len()];
+        for (rank, (i, score)) in Bm25::neighborhood(query, &texts).into_iter().enumerate() {
+            lexical[i] = score;
+            if rank < CANDIDATES {
+                shortlist.push(i);
+            }
+        }
+        shortlist.sort_unstable();
+        shortlist.dedup();
+        let selected: Vec<_> = shortlist.iter().map(|&i| texts[i]).collect();
+        let mut ranked = Vec::new();
+        for (i, vector) in shortlist.into_iter().zip(documents(self.model, &selected)?) {
+            let cosine = embed::cosine(q, &vector);
+            if cosine > 0. {
+                let score = f64::from(cosine) + 0.02 * lexical[i];
+                ranked.push((i, score, cosine));
+            }
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut hits = Vec::<SemanticHit>::new();
+        for (i, score, cosine) in ranked {
+            let (offset, body, passage) = ranges[i];
+            if hits.iter().any(|h| {
+                h.offset <= passage as u64
+                    && h.offset + h.length as u64 >= (passage + texts[i].len()) as u64
+            }) {
+                continue;
+            }
+            hits.push(SemanticHit {
+                offset: offset as u64,
+                length: body.len(),
+                blake3: blake3(body.as_bytes()),
+                text: body.to_owned(),
+                passage_offset: passage as u64,
+                passage_length: texts[i].len(),
+                cosine,
+                bm25: lexical[i],
+                score,
+            });
+            if hits.len() == limit {
+                break;
+            }
+        }
+        Ok((hits, selected.len()))
+    }
+}
