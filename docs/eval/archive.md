@@ -76,7 +76,38 @@ than the input. In Rust, `Archive::search_all` passes each match to a
 fallible callback and returns `SearchReport<usize>` on success. A callback
 error stops delivery immediately. In-flight decodes finish before return.
 
-Both modes visit candidate blocks in byte order. A match belongs to the
+## Search several literals
+
+`archive batch` reads one UTF-8 JSON array from stdin through EOF. Supply
+1–64 strings of 4–4,096 bytes each within 2 MiB including JSON syntax.
+All inputs are checked before delivery. Each output line before the final
+summary has a zero-based `query_index` and a `hit` in the same format as
+`archive search --all`. For example, to search a pinned snapshot:
+
+```sh
+printf '%s\n' '["entropy","Turing","entropy"]' |
+  memory-pager --store "$STORE" --expected-catalog-blake3 "$PIN" archive batch
+```
+
+This is exhaustive literal search. Each slot preserves byte order and
+overlaps. Slots can interleave. Repeated strings produce separate streams
+for their input positions. Require a successful exit, final `summary`,
+matching catalog digest, null `stop_reason` and a `hits` array equal to
+the per-slot counts. A zero entry indicates no match. The aggregate
+status is `unknown` only if every slot missed. Discard partial results
+on any failure. `Archive::search_batch` takes a slice of strings and a
+fallible callback receiving the input index and verified match.
+
+Each input intersects its own index columns. A 64-bit mask per block of
+the current stripe records which inputs survived. The reader visits the
+union once and checks each selected literal against the same verified
+window. Per-query probes keep independent page ordering and scratch
+space. `blocks_checked` counts distinct candidates and `work` counts
+actual shared QZT decodes. No results accumulate in the search process.
+
+## Verified search window
+
+All modes visit candidate blocks in byte order. A match belongs to the
 block containing its first byte. Only if the first query byte occurs in
 the final `query.len() - 1` bytes can a match extend into the next block.
 The search then verifies that block and includes just enough lookahead
@@ -226,6 +257,48 @@ from the child's `wait4` record. CPU time sums user and system time across
 all threads in the child. The runner rejects any measured process
 at or above 256 MiB RSS. This is an acceptance check for this workload,
 not a universal allocation bound. The oracle is outside timed operations.
+
+## Shared batch decoding on 1.18 GB
+
+We used the same 13 exhaustive searches described above, including the
+absent term, cross-stripe samples and the frequent substring `tion`.
+For each archive we compared 13 sequential `archive search --all`
+processes with one `archive batch` process using the same release binary.
+The four rounds alternated which mode ran first. Times include opening
+the store and writing all JSON Lines to a temporary file. The cache
+was left intact. Index construction and the independent byte oracle
+were outside the timer. No embedding model was involved.
+
+| Layout and mode | Median elapsed (range), s | Chunks decoded | Bytes decoded | Peak process RSS, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Imported, separate | 7.901 (5.347–9.094) | 1,623 | 6,797,639,953 | 71.44 |
+| Imported, batch | 2.647 (2.013–3.286) | 282 | 1,181,167,547 | 61.58 |
+| Native, separate | 3.111 (2.966–5.425) | 41,564 | 2,698,497,068 | 13.30 |
+| Native, batch | 1.919 (1.872–1.936) | 18,196 | 1,181,167,547 | 14.88 |
+
+Every mode returned the same 3,332,822 matches per round. In the first
+round each input slot was compared in order with its raw reference offsets
+and lengths. Batch hit digests were checked against single-query results.
+The next three rounds required identical SHA-256 digests for each complete
+output stream within its mode. Source, catalog and index files were
+unchanged. The dense batch touched every chunk once. A full traversal
+does not require retaining the entire decoded stream.
+
+The ratios of median wall times were 2.98× for imported and 1.62× for
+native. These include saved process starts. Shared work depends on
+candidate overlap. Disjoint queries can save little, and each duplicate
+input still incurs output costs. Peak RSS for the native batch rose
+by 1.58 MiB.
+
+To repeat with Python 3.11+ on macOS or Linux, build the model-free
+release above. Run the following for each trusted archive using the
+catalog digest from its creation receipt. The batch check opens the
+existing archive read-only.
+
+```sh
+python3 scripts/bench-archive.py target/release/memory-pager "$CORPUS" target \
+  --batch "$STORE" "$PIN"
+```
 
 ## Parallel search on imported QZT
 

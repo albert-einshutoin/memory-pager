@@ -53,6 +53,18 @@ printf 'cache ready\nworker finished\n' > "$archive/log.txt"
 
 [実データの測定結果と上限](docs/eval/archive.md)も参照してください。
 
+### 複数の検索語で全件取得する
+
+```sh
+printf '%s\n' '["worker","cache","missing"]' | "$mp" --store "$archive/data" archive batch
+```
+
+標準入力に1〜64個の検索語をJSON配列で渡します。各検索語は4〜4,096バイト、入力全体は2 MiBまでです。
+候補ブロックをまとめて読み、同じQZTチャンクの展開結果を共有します。
+各行の `query_index` は0始まりの入力位置、`hit` は検証済みの一致箇所です。
+検索語ごとに原文の順序を保ち、重複した検索語も区別します。この例の最終行の `summary.hits` は `[1,1,0]` です。
+終了コード、カタログのハッシュ、検索語ごとの件数を確認し、途中で失敗した出力は破棄してください。
+
 ## 言い換えで探す
 
 Apple Silicon では `cargo build --release --locked --features accelerate --bins`、その他の環境では `cargo build --release --locked --bins` を先に実行します。

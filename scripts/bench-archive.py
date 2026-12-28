@@ -1,6 +1,7 @@
 """Reproduce the 1 GiB Wikipedia archive benchmark on macOS or Linux.
 
 Usage: python3 scripts/bench-archive.py MEMORY_PAGER CORPUS_TXT WORK_DIR [--import-qzt FILE BLAKE3]
+Use --batch ARCHIVE CATALOG_BLAKE3 to compare exhaustive lookups on one pinned store.
 Only the local fixture and a fresh temporary archive are accessed. No bodies
 or sampled phrases are included in the resulting JSON report.
 """
@@ -73,9 +74,9 @@ def reference(source, stack, work):
     return queries, offsets
 
 
-def measure(command, samples, output=None):
+def measure(command, samples, output=None, stdin=None):
     start = time.perf_counter_ns()
-    with subprocess.Popen(command, stdout=output or subprocess.PIPE) as child:
+    with subprocess.Popen(command, stdin=stdin, stdout=output or subprocess.PIPE) as child:
         data = child.stdout.read() if output is None else None
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
@@ -122,9 +123,74 @@ def verify_stream(output, expected, query, pin, name):
     return result, hit_blocks
 
 
-def main(binary, source, work, stack, import_qzt=None):
+def verify_batch(output, queries, offsets, pin, digests):
+    counts = [0] * len(queries)
+    for expected in offsets:
+        expected.seek(0)
+    for line in output:
+        row = json.loads(line)
+        if "summary" in row:
+            result = row["summary"]
+            require(not output.read(1) and result["hits"] == counts, "wrong batch totals")
+            require(result["catalog_blake3"] == pin and result["stop_reason"] is None
+                    and result["status"] == "evidence", "wrong batch summary")
+            require(all(not f.read(1) for f in offsets), "missing batch hits")
+            require(result["work"]["decoded_bytes"] <= SIZE, "repeated batch decoding")
+            return result
+        i, hit = row["query_index"], row["hit"]
+        require(type(i) is int and 0 <= i < len(queries), "invalid input slot")
+        require(offsets[i].read(8) == struct.pack("<Q", hit["offset"])
+                and hit["length"] == len(queries[i]) and hit["blake3"] == digests[i],
+                f"wrong batch hit for slot {i} at position {counts[i]}")
+        counts[i] += 1
+    raise RuntimeError("missing batch completion")
+
+
+def compare_batch(binary, work, queries, offsets, archive, pin):
+    cmd = [binary, "--store", archive, "--expected-catalog-blake3", pin, "archive"]
+    times = {"separate": [], "batch": []}
+    hashes, reports, digests = {}, [], []
+    for trial in range(4):
+        for mode in (times if trial % 2 == 0 else reversed(times)):
+            samples = []
+            with tempfile.TemporaryFile(dir=work) as request:
+                request.write(json.dumps([q.decode() for q in queries.values()]).encode())
+                request.seek(0)
+                cases = queries.items() if mode == "separate" else [("batch", None)]
+                for name, query in cases:
+                    args = ["batch"] if query is None else ["search", "--all", "--", query.decode()]
+                    with tempfile.TemporaryFile(dir=work) as output:
+                        measure(cmd + args, samples, output, request if query is None else None)
+                        output.seek(0)
+                        digest = hashlib.file_digest(output, "sha256").hexdigest()
+                        require(hashes.setdefault(name, digest) == digest, "changed result stream")
+                        if trial:
+                            continue
+                        output.seek(0)
+                        if query is None:
+                            batch = verify_batch(output, list(queries.values()), list(offsets.values()), pin, digests)
+                        else:
+                            report, _ = verify_stream(output, offsets[name], query, pin, name)
+                            reports.append(report)
+                            output.seek(0)
+                            digests.append(json.loads(output.readline())["blake3"] if report["hits"] else None)
+            wall, rss, cpu = zip(*samples)
+            times[mode].append((sum(wall), max(rss), sum(cpu)))
+        print(f"batch trial {trial + 1} complete", file=sys.stderr)
+    totals = {key: sum(report["work"][key] for report in reports) for key in batch["work"]}
+    require(batch["hits"] == [report["hits"] for report in reports], "different batch counts")
+    require(batch["work"]["decoded_chunks"] < totals["decoded_chunks"], "no shared decoding")
+    print(json.dumps(dict(source_sha256=SHA256, catalog_blake3=pin, hits=batch["hits"],
+                          separate={**summary(times["separate"]), **totals},
+                          batch={**summary(times["batch"]), **batch["work"]}), indent=2))
+
+
+def main(binary, source, work, stack, import_qzt=None, batch=None):
     require(sys.platform in ("darwin", "linux"), "requires macOS or Linux wait4")
     queries, offsets = reference(source, stack, work)
+    if batch:
+        compare_batch(binary, work, queries, offsets, *batch)
+        return
     ranges = [(0, 512), (65535, 512), (SIZE // 2, MIB), (SIZE - 512, 512)]
     ranges.extend((n - 128, 512) for n in BOUNDARIES)
     with source.open("rb") as f:
@@ -195,8 +261,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "source", "work"):
         parser.add_argument(arg, type=Path)
-    parser.add_argument("--import-qzt", nargs=2, metavar=("FILE", "BLAKE3"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--import-qzt", nargs=2, metavar=("FILE", "BLAKE3"))
+    mode.add_argument("--batch", nargs=2, metavar=("ARCHIVE", "CATALOG_BLAKE3"))
     args = parser.parse_args()
     with ExitStack() as files:
         main(args.binary.resolve(strict=True), args.source.resolve(strict=True),
-             args.work.resolve(strict=True), files, args.import_qzt)
+             args.work.resolve(strict=True), files, args.import_qzt, args.batch)

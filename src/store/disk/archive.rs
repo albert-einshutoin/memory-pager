@@ -25,6 +25,7 @@ const MAX_BYTES: u64 = 2 << 30;
 const BLOCK: usize = 64 << 10;
 const STRIPE: usize = 4096;
 const MAX_QUERY: usize = 4096;
+const MAX_BATCH: usize = u64::BITS as usize;
 const MAX_CANDIDATES: usize = 256;
 const MAX_RANGE: usize = 1 << 20;
 
@@ -77,6 +78,35 @@ impl Work {
         self.decoded_bytes += metrics.decoded_bytes;
         self.compressed_bytes += metrics.compressed_bytes;
         self.decoded_chunks += metrics.decoded_chunks;
+    }
+}
+
+// The index and the exact matcher always refer to the same input slot.
+struct Needle<'a> {
+    keys: Vec<usize>,
+    finder: memchr::memmem::Finder<'a>,
+    digest: [u8; 32],
+}
+
+impl<'a> Needle<'a> {
+    fn new(index: &Index, query: &'a str) -> Result<Self> {
+        if !(4..=MAX_QUERY).contains(&query.len()) {
+            return Err(Error::Invalid("expected 4..4096 query bytes".into()));
+        }
+        // A subset of necessary keys is sufficient to reject a block.
+        let mut keys: Vec<_> = query
+            .as_bytes()
+            .windows(4)
+            .step_by((query.len() - 3).div_ceil(32))
+            .map(|gram| index.columns.slot(gram))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(Self {
+            keys,
+            finder: memchr::memmem::Finder::new(query.as_bytes()),
+            digest: blake3(query.as_bytes()),
+        })
     }
 }
 
@@ -390,13 +420,18 @@ impl Archive {
         if !(1..=1024).contains(&limit) {
             return Err(Error::Invalid("expected 1..1024 hits".into()));
         }
-        self.scan(query, Some(MAX_CANDIDATES), Vec::new(), |hits, hit| {
-            if hits.len() == limit {
-                return Ok(false);
-            }
-            hits.push(hit);
-            Ok(true)
-        })
+        self.scan(
+            &[query],
+            Some(MAX_CANDIDATES),
+            Vec::new(),
+            |hits, _, hit| {
+                if hits.len() == limit {
+                    return Ok(false);
+                }
+                hits.push(hit);
+                Ok(true)
+            },
+        )
     }
 
     /// Deliver every verified match, including overlaps, in increasing byte order.
@@ -407,23 +442,44 @@ impl Archive {
         query: &str,
         mut emit: impl FnMut(Match) -> std::io::Result<()>,
     ) -> Result<SearchReport<usize>> {
-        self.scan(query, None, 0, |total, hit| {
+        self.scan(&[query], None, 0, |total, _, hit| {
             emit(hit).map_err(io_at("archive match output"))?;
             *total += 1;
             Ok(true)
         })
     }
 
+    /// Search 1..=64 literals exhaustively in one forward pass. The callback
+    /// receives the zero-based input slot, including for repeated queries.
+    /// Matches are ordered per slot. Only successful completion certifies
+    /// the returned per-slot counts. Block and decode metrics are shared.
+    pub fn search_batch(
+        &self,
+        queries: &[&str],
+        mut emit: impl FnMut(usize, Match) -> std::io::Result<()>,
+    ) -> Result<SearchReport<Vec<usize>>> {
+        if !(1..=MAX_BATCH).contains(&queries.len()) {
+            return Err(Error::Invalid(format!("expected 1..{MAX_BATCH} queries")));
+        }
+        self.scan(queries, None, vec![0; queries.len()], |counts, i, hit| {
+            emit(i, hit).map_err(io_at("archive match output"))?;
+            counts[i] += 1;
+            Ok(true)
+        })
+    }
+
     fn scan<H>(
         &self,
-        query: &str,
+        queries: &[&str],
         candidate_limit: Option<usize>,
         hits: H,
-        mut accept: impl FnMut(&mut H, Match) -> Result<bool>,
+        mut accept: impl FnMut(&mut H, usize, Match) -> Result<bool>,
     ) -> Result<SearchReport<H>> {
-        if !(4..=MAX_QUERY).contains(&query.len()) {
-            return Err(Error::Invalid("expected 4..4096 query bytes".into()));
-        }
+        let needles = queries
+            .iter()
+            .map(|q| Needle::new(&self.index, q))
+            .collect::<Result<Vec<_>>>()?;
+        let mut probes: Vec<_> = needles.iter().map(|n| self.index.probe(&n.keys)).collect();
         let count = blocks(self.manifest.bytes)?;
         let mut result = SearchReport {
             catalog_blake3: self.catalog_digest(),
@@ -435,25 +491,24 @@ impl Archive {
             index_query_bytes: 0,
             work: Work::default(),
         };
-        // A subset of necessary keys is sufficient to reject a block.
-        let mut keys: Vec<_> = query
-            .as_bytes()
-            .windows(4)
-            .step_by((query.len() - 3).div_ceil(32))
-            .map(|gram| self.index.columns.slot(gram))
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let finder = memchr::memmem::Finder::new(query.as_bytes());
-        let digest = blake3(query.as_bytes());
-        let mut probe = self.index.probe(&keys);
         let mut window = Window::default();
         for base in (0..count).step_by(STRIPE) {
-            let bits = probe.candidates(base, &mut result.index_query_bytes)?;
-            let rows = (count - base).min(STRIPE);
-            let offsets: Vec<_> = (0..rows)
-                .filter(|&row| bits[row / 8] & (1 << (row % 8)) != 0)
-                .map(|row| (base + row) * BLOCK)
+            // One bit per input. Visit the union once, retaining which
+            // literals actually need verification in each candidate block.
+            let mut masks = vec![0u64; (count - base).min(STRIPE)];
+            for (i, probe) in probes.iter_mut().enumerate() {
+                let bits = probe.candidates(base, &mut result.index_query_bytes)?;
+                for (row, mask) in masks.iter_mut().enumerate() {
+                    if bits[row / 8] & (1 << (row % 8)) != 0 {
+                        *mask |= 1u64 << i;
+                    }
+                }
+            }
+            let offsets: Vec<_> = masks
+                .iter()
+                .enumerate()
+                .filter(|&(_, &mask)| mask != 0)
+                .map(|(row, _)| (base + row) * BLOCK)
                 .collect();
             let covered = window.start + window.bytes.len();
             Reads::stripe(
@@ -470,22 +525,29 @@ impl Archive {
                             }
                             return Ok(());
                         }
-                        let text = window.candidate(reads, offset, query.as_bytes())?;
                         result.blocks_checked += 1;
-                        let mut start = 0;
-                        while let Some(delta) = finder.find(&text[start..]) {
-                            let pos = start + delta;
-                            let hit = Match {
-                                offset: (offset + pos) as u64,
-                                length: query.len(),
-                                blake3: digest,
-                            };
-                            if !accept(&mut result.hits, hit)? {
-                                result.stop_reason = Some("hit_limit");
-                                return Ok(());
+                        let mut mask = masks[offset / BLOCK - base];
+                        while mask != 0 {
+                            let i = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let needle = &needles[i];
+                            let query = needle.finder.needle();
+                            let text = window.candidate(reads, offset, query)?;
+                            let mut start = 0;
+                            while let Some(delta) = needle.finder.find(&text[start..]) {
+                                let pos = start + delta;
+                                let hit = Match {
+                                    offset: (offset + pos) as u64,
+                                    length: query.len(),
+                                    blake3: needle.digest,
+                                };
+                                if !accept(&mut result.hits, i, hit)? {
+                                    result.stop_reason = Some("hit_limit");
+                                    return Ok(());
+                                }
+                                result.status = Status::Evidence;
+                                start = pos + 1;
                             }
-                            result.status = Status::Evidence;
-                            start = pos + 1;
                         }
                     }
                     Ok(())

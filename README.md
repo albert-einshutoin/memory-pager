@@ -71,6 +71,18 @@ v2 index in place or create a fresh archive from an existing QZT.
 The [archive guide and measurements](docs/eval/archive.md) cover limits,
 memory and checks. Use ordinary ingest for ranked multi-document search.
 
+### Search several literals in one pass
+
+```sh
+printf '%s\n' '["worker","cache","missing"]' | "$mp" --store "$archive/data" archive batch
+```
+
+Send 1–64 literals as a JSON array on stdin. Each result has a zero-based
+`query_index` and a verified `hit`. Results from different questions can
+interleave. The final `summary.hits` here is `[1,1,0]`. Require a successful
+exit, the expected catalog digest and a matching count for every input.
+See the [batch contract](docs/eval/archive.md#search-several-literals).
+
 ## Local semantic search
 
 For Apple Silicon use `cargo build --release --locked --features accelerate --bins`.

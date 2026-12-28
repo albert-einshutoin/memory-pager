@@ -425,6 +425,112 @@ fn exhaustive_and_bounded_reads_agree_across_sparse_boundary_hits() {
 }
 
 #[test]
+fn batch_shares_decodes_and_keeps_every_query_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input");
+    let mut bytes = vec![b' '; BLOCK * 300 + 4];
+    for row in 0..300 {
+        let pos = (row + 1) * BLOCK;
+        bytes[pos - 2..pos + 4].copy_from_slice(b"aaaaaa");
+        if row % 3 == 0 {
+            bytes[pos - 15..pos - 6].copy_from_slice("照合語".as_bytes());
+        }
+    }
+    fs::write(&source, &bytes).unwrap();
+    let archive = Archive::build(&source, &dir.path().join("store")).unwrap();
+    let mut queries = ["none"; 64];
+    queries[0] = "aaaa";
+    queries[1] = "照合語";
+    queries[63] = "aaaa";
+    let mut offsets = vec![Vec::new(); queries.len()];
+    let report = archive
+        .search_batch(&queries, |i, hit| {
+            let query = queries[i].as_bytes();
+            assert_eq!(hit.length, query.len());
+            assert_eq!(hit.blake3, evidence::blake3(query));
+            offsets[i].push(hit.offset);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(report.hits[0], 900);
+    assert_eq!(report.hits[1], 100);
+    assert_eq!(report.hits[63], 900);
+    assert_eq!(report.stop_reason, None);
+    assert!(report.blocks_checked > 256);
+    let single = archive.search_all("aaaa", |_| Ok(())).unwrap();
+    assert_eq!(report.work.decoded_chunks, single.work.decoded_chunks);
+    assert_eq!(report.work.decoded_bytes, bytes.len() as u64);
+    for (i, q) in queries.iter().enumerate() {
+        assert_eq!(report.hits[i], offsets[i].len());
+        if i > 1 && i < 63 {
+            assert_eq!(offsets[i], [] as [u64; 0]);
+        } else {
+            let mut expected = Vec::new();
+            archive
+                .search_all(q, |hit| {
+                    expected.push(hit.offset);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(offsets[i], expected);
+        }
+    }
+    for invalid in [&[][..], &["aaaa", "a"], &["aaaa"; 65]] {
+        assert!(
+            archive
+                .search_batch(invalid, |_, _| panic!("partial output"))
+                .is_err()
+        );
+    }
+    let failed = archive.search_batch(&queries, |_, _| Err(std::io::ErrorKind::BrokenPipe.into()));
+    assert!(
+        matches!(failed, Err(Error::Io {source, ..}) if source.kind()==std::io::ErrorKind::BrokenPipe)
+    );
+}
+
+#[test]
+fn batch_cli_uses_input_positions_and_requires_valid_input_before_output() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input");
+    let path = dir.path().join("store");
+    fs::write(&source, b"aaaaa test").unwrap();
+    let pin = Archive::build(&source, &path).unwrap().catalog_digest();
+    let run = |data: &[u8], digest: &str| {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+            .arg("--store")
+            .arg(&path)
+            .args(["--expected-catalog-blake3", digest, "archive", "batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        p.stdin.take().unwrap().write_all(data).unwrap();
+        p.wait_with_output().unwrap()
+    };
+    let out = run(br#"["aaaa","absent","test"]"#, &pin);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["query_index"], 0);
+    assert_eq!(rows[1]["hit"]["offset"], 1);
+    assert_eq!(rows[2]["query_index"], 2);
+    assert_eq!(rows[2]["hit"]["offset"], 6);
+    assert_eq!(rows[3]["summary"]["hits"], serde_json::json!([2, 0, 1]));
+    assert_eq!(rows[3]["summary"]["catalog_blake3"], pin);
+    for input in ["[]", r#"["aaaa","abc"]"#, r#"["aaaa"] []"#, "null"] {
+        let rejected = run(input.as_bytes(), &pin);
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    }
+    let rejected = run(br#"["aaaa"]"#, &"0".repeat(64));
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+}
+
+#[test]
 fn imported_wide_chunks_preserve_sparse_hits_order_and_exact_decode_work() {
     let dir = tempfile::tempdir().unwrap();
     // The first match crosses a logical block and the next QZT chunk.

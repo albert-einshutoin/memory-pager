@@ -35,6 +35,8 @@ enum ArchiveAction {
         #[arg(long, conflicts_with = "limit")]
         all: bool,
     },
+    /// Stream every match for a JSON array of 1..64 literals on stdin.
+    Batch,
     /// Write exactly LENGTH verified bytes starting at OFFSET to stdout.
     Read { offset: u64, length: usize },
 }
@@ -83,6 +85,34 @@ fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResul
             } else {
                 serde_json::to_writer(&mut out, &store.search(&query, limit)?)?;
             }
+            writeln!(out)?;
+            out.flush()?;
+        }
+        ArchiveAction::Batch => {
+            use std::io::Read;
+            #[derive(serde::Serialize)]
+            struct BatchHit {
+                query_index: usize,
+                hit: memory_pager::store::archive::Match,
+            }
+            // Enough for 64 fully JSON-escaped 4096-byte queries.
+            const LIMIT: usize = 2 << 20;
+            let mut data = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(LIMIT as u64 + 1)
+                .read_to_end(&mut data)?;
+            if data.len() > LIMIT {
+                return Err("archive batch input exceeds 2 MiB".into());
+            }
+            let queries: Vec<String> = serde_json::from_slice(&data)?;
+            let queries: Vec<_> = queries.iter().map(String::as_str).collect();
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            let summary = open()?.search_batch(&queries, |query_index, hit| {
+                serde_json::to_writer(&mut out, &BatchHit { query_index, hit })?;
+                writeln!(out)
+            })?;
+            serde_json::to_writer(&mut out, &serde_json::json!({"summary":summary}))?;
             writeln!(out)?;
             out.flush()?;
         }
@@ -419,6 +449,7 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 | Command::Resolve { .. }
                 | Command::Archive {
                     action: ArchiveAction::Search { .. }
+                        | ArchiveAction::Batch
                         | ArchiveAction::Read { .. }
                         | ArchiveAction::Reindex
                 }
