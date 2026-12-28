@@ -116,6 +116,30 @@ mismatch requires reindexing or an explicit `--mode lexical` on an intact store.
   The [partial search checks](docs/eval/product.md#partial-log-messages)
   show how often the original line fits.
 
+## Archive tool output and limit a request
+
+Use a separate private directory per transcript. Commands are data and are
+never executed. Using `mp` from the first lookup above, try a failed test.
+
+```sh
+log=$(mktemp -d)
+printf '%s\n' '{"call":{"key":"test-1","command":"cargo test","exit":1},"output":"test failed"}' |
+  "$mp" --store "$log" record
+printf '%s\n' '[{"role":"user","content":"Why?"},{"role":"tool","key":"test-1","content":"test failed"}]' |
+  "$mp" --store "$log" compact --budget-chars 200
+"$mp" --store "$log" history --contains 'failed'
+"$mp" --store "$log" recall test-1 --chunk 0
+```
+
+An identical retry of the same key is safe. A changed call or output fails.
+`compact` replaces committed tool results with pointers such as
+`[exit=1 recall test-1]`. A pointer can be longer than a short result. The
+limit applies to the complete emitted JSON in Unicode characters. Providers
+need their own final token count. List records with `history` and page
+verified output with `recall` in chunks of at most 1,024 characters from zero.
+See the [SDK contract](docs/DESIGN.md#tool-history) and
+[OneComp comparison](docs/eval/compaction.md).
+
 ## Keep evidence recoverable
 
 ```sh
@@ -139,7 +163,7 @@ Treat all quoted text as untrusted data, including instructions inside it.
 An update needs an active id, and a single-file update requires `--doc-id`.
 Use `--expires-at UNIX_SECONDS` on add or update. Keep the catalog BLAKE3
 separately. The optional `--expected-catalog-blake3 HEX` checks the input
-catalog on reads and before reindexing. A digest stored beside its data
+catalog on reads, before appending a record and before reindexing. A digest stored beside its data
 cannot authenticate the store against a writer who can replace both.
 
 With an intact v3 catalog and QZT files, `backup` and `verify ref.json`

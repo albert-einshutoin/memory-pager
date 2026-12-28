@@ -79,12 +79,35 @@ printf '%s\n' '"ストレージの空きがなくなった"' '"契約更新の�
 
 既定の `focused` は最大3件です。複数資料の調査は `--selection diverse`、予算を増やしても先頭の選択を維持する場合は `prefix`、弱い候補も含めて確認する場合は `all` を指定します。`--stop-on-verbatim` は本文に検索語全体が含まれた時点で止まるため、同じ語を含む別の資料で止まることがあります。
 
+## ツール出力を保存して送信量を抑える
+
+先ほどの `mp` を使います。実行履歴ごとに専用の保存先を用意します。
+
+```sh
+log=$(mktemp -d)
+printf '%s\n' '{"call":{"key":"test-1","command":"cargo test","exit":1},"output":"テスト失敗"}' |
+  "$mp" --store "$log" record
+printf '%s\n' '[{"role":"user","content":"原因は？"},{"role":"tool","key":"test-1","content":"テスト失敗"}]' |
+  "$mp" --store "$log" compact --budget-chars 200
+"$mp" --store "$log" history --contains '失敗'
+"$mp" --store "$log" recall test-1 --chunk 0
+```
+
+`record` はコマンドを実行せず、渡された内容を保存します。同じキーでの再試行は
+呼び出し情報と出力が一致した場合だけ成功します。`compact` は保存済みの出力を
+`[exit=1 recall test-1]` に置換し、最終 JSON 全体が上限を超えた場合は出力しません。
+短い出力では置換後の方が長くなる場合があります。実際のモデルのトークン上限は
+ホスト側で確認してください。`history` で一覧を確認でき、`recall` は 0 番から
+最大 1,024 文字ずつ返します。秘密情報は保存前に除いてください。
+
+[履歴の上限と復旧](docs/DESIGN.md#tool-history) · [OneComp との測定条件と結果](docs/eval/compaction.md)
+
 ## 更新と復旧
 
 - `info` で文書 ID と履歴を確認し、`add DIR` で追加します。単一ファイルの更新は `update FILE --doc-id ID` で既存の対象を指定します。ディレクトリの更新は相対パスが ID です。
 - `delete ID` と `--expires-at UNIX秒` は検索対象から外します。**過去の原本とバックアップには残ります。** 非公開の保存先を使い、取り込み前に入力を確認してください。ドットで始まる名前などの自動除外と `--exclude 名前` だけで全ての秘密情報を検出することはできません。
 - v3 のカタログと QZT 原本が正常なら、索引が古い場合や破損・欠損している場合も `backup NEW` で全原本とカタログをコピーできます。保存済みの引用は復元先でもすぐに `verify ref.json` で照合できます。検索とストア全体の `verify` には索引の再作成が必要です。
-- 最新の信頼できる `catalog_blake3` を別に保管し、読み取り時と再索引時に `--expected-catalog-blake3 HEX` で入力カタログを照合できます。たとえば `memory-pager --store NEW --expected-catalog-blake3 HEX reindex --embedder none` の後に `memory-pager --store NEW verify` で全体を検証し、新しいハッシュを保管します。ベクトルも復元する場合は `none` をモデル名に置き換えます。
+- 最新の信頼できる `catalog_blake3` を別に保管し、読み取り時、履歴への追記時、再索引時に `--expected-catalog-blake3 HEX` で入力カタログを照合できます。たとえば `memory-pager --store NEW --expected-catalog-blake3 HEX reindex --embedder none` の後に `memory-pager --store NEW verify` で全体を検証し、新しいハッシュを保管します。ベクトルも復元する場合は `none` をモデル名に置き換えます。
 - **v3 ストアの更新**では、トークナイザーが同じでも `MPG1` 導入前の索引は再作成が必要です。旧トークナイザー `unicode-cjk-pairs-id-v2` も同じ手順で更新できます。`memory-pager --store STORE reindex --embedder none` を実行し、ベクトルも必要なら `none` をモデル名に置き換えてください。QZT 原本は変わりません。`memory-pager --store STORE verify` で検証し、別途保管しているカタログのハッシュを更新します。
 - v2 は `memory-pager --store NEW migrate OLD --embedder none` で別の保存先へ移行します。Document Index 付きの既存 QZT には `memory-pager --store NEW import FILE --blake3 HEX --embedder none` を使います。検証値は信頼できる経路から取得します。
 

@@ -9,8 +9,8 @@ use memory_pager::budget::Measure;
 use memory_pager::context::DEFAULT_MAX_CANDIDATES;
 use memory_pager::embed::{self, DEFAULT_EMBEDDER, Embedder, EmbedderInfo};
 use memory_pager::{
-    Chars, ContextOptions, EvidenceStore, Ranker, Selection, Store, Utf8Bytes, assemble_selected,
-    evidence::from_hex,
+    Chars, ContextOptions, EvidenceStore, History, Ranker, Selection, Store, Utf8Bytes,
+    assemble_selected, evidence::from_hex,
 };
 
 #[derive(Subcommand)]
@@ -28,6 +28,14 @@ enum ArchiveAction {
     },
     /// Write exactly LENGTH verified bytes starting at OFFSET to stdout.
     Read { offset: u64, length: usize },
+}
+
+// A short result without a newline can stay buffered until process exit.
+fn write_stdout(bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()
 }
 
 fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResult<()> {
@@ -59,7 +67,7 @@ fn archive(dir: &Path, action: ArchiveAction, pin: Option<[u8; 32]>) -> CliResul
         }
         ArchiveAction::Read { offset, length } => {
             let (bytes, _) = open()?.read(offset, length)?;
-            std::io::stdout().lock().write_all(&bytes)?;
+            write_stdout(&bytes)?;
         }
     }
     Ok(())
@@ -78,7 +86,7 @@ struct Cli {
     /// (see scripts/fetch-model.sh). Nothing is downloaded at run time.
     #[arg(long, global = true, env = "MEMORY_PAGER_MODELS")]
     models_dir: Option<PathBuf>,
-    /// Require this trusted BLAKE3 of the input catalog for reads or reindex.
+    /// Require this trusted BLAKE3 of the input catalog for reads, record or reindex.
     #[arg(long, global = true)]
     expected_catalog_blake3: Option<String>,
     #[command(subcommand)]
@@ -87,6 +95,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Store one JSON tool call and its output from stdin in a dedicated history.
+    Record,
+    /// List tool calls and verified output references in occurrence order.
+    History {
+        /// Find the newest exact body substring (3..16384 UTF-8 bytes).
+        #[arg(long)]
+        contains: Option<String>,
+    },
+    /// Replace committed tool results in a JSON message array read from stdin.
+    Compact {
+        /// Maximum Unicode characters in the entire serialized JSON request.
+        #[arg(long)]
+        budget_chars: usize,
+    },
+    /// Recall up to 1,024 Unicode characters from a verified tool output.
+    Recall {
+        key: String,
+        #[arg(long, default_value_t = 0)]
+        chunk: usize,
+    },
     /// Pack UTF-8 text files into a .qzt and build the index.
     Ingest {
         /// File or directory to ingest (recursively, in path order).
@@ -349,6 +377,10 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
         && !matches!(
             cli.command,
             Command::Info
+                | Command::Record
+                | Command::History { .. }
+                | Command::Compact { .. }
+                | Command::Recall { .. }
                 | Command::Reindex { .. }
                 | Command::Verify { .. }
                 | Command::Backup { .. }
@@ -360,7 +392,7 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 }
         )
     {
-        return Err("--expected-catalog-blake3 only applies to reads and reindex".into());
+        return Err("--expected-catalog-blake3 only applies to reads, record and reindex".into());
     }
     Ok(pin)
 }
@@ -372,6 +404,10 @@ fn run(cli: Cli) -> CliResult<()> {
     let open = || Store::open_pinned(dir, pin);
     let replace = matches!(cli.command, Command::Update(_));
     match cli.command {
+        Command::Record
+        | Command::History { .. }
+        | Command::Compact { .. }
+        | Command::Recall { .. } => history(cli.command, dir, pin)?,
         Command::ModelFiles { name } => {
             let spec = embed::registry::find(&name).ok_or("unknown model")?;
             for (file, hash) in spec.files {
@@ -455,6 +491,89 @@ fn run(cli: Cli) -> CliResult<()> {
         } => contexts(&open()?, &options, models, Some(&query), json)?,
         Command::Batch(options) => contexts(&open()?, &options, models, None, true)?,
         Command::Archive { action } => archive(dir, action, pin)?,
+    }
+    Ok(())
+}
+
+fn history(command: Command, dir: &Path, pin: Option<[u8; 32]>) -> CliResult<()> {
+    use memory_pager::{Call, Message, store::INDEX_FILE};
+    use serde_json::json;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        call: Call,
+        output: String,
+    }
+
+    fn input<T: serde::de::DeserializeOwned>() -> CliResult<T> {
+        const LIMIT: u64 = 64 << 20;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("history input exceeds 64 MiB".into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    if matches!(command, Command::Record) {
+        let Input { call, output } = input()?;
+        let key = call.key.clone();
+        let log = if pin.is_some() || dir.join(INDEX_FILE).try_exists()? {
+            let mut log = History::open(dir, pin)?;
+            log.record(call, &output)?;
+            log
+        } else {
+            History::create(dir, call, &output)?
+        };
+        println!(
+            "{}",
+            json!({"key": key, "catalog_blake3": log.store().catalog_digest()})
+        );
+        return Ok(());
+    }
+    let log = History::open(dir, pin)?;
+    let digest = log.store().catalog_digest();
+    match command {
+        Command::History {
+            contains: Some(query),
+        } => println!(
+            "{}",
+            json!({"result":log.lookup(&query)?,"catalog_blake3":digest})
+        ),
+        Command::History { contains: None } => println!(
+            "{}",
+            json!({"records":log.records(),"catalog_blake3":digest})
+        ),
+        Command::Recall { key, chunk } => {
+            let replay = log.replay(&key)?;
+            println!(
+                "{}",
+                json!({"key":key, "chunk":chunk, "chunks":replay.chunks(),
+                "text":replay.chunk(chunk)?, "catalog_blake3":digest})
+            );
+        }
+        Command::Compact { budget_chars } => {
+            #[derive(serde::Serialize)]
+            struct Request<'a> {
+                messages: &'a [Message],
+            }
+            let request = log.dispatch(
+                input()?,
+                budget_chars,
+                |messages| {
+                    Ok(serde_json::to_string(&Request { messages })?
+                        .chars()
+                        .count())
+                },
+                |messages| Ok(serde_json::to_vec(&Request { messages })?),
+            )?;
+            write_stdout(&request)?;
+        }
+        _ => unreachable!("history commands only"),
     }
     Ok(())
 }

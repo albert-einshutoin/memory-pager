@@ -1,5 +1,6 @@
 //! Immutable evidence layers, a durable catalog and disposable indexes.
 mod disk;
+pub use disk::{Call, History, Lookup, Message, Record, Replay};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -575,8 +576,11 @@ impl Store {
             .zip(&self.evidence.catalog.layers)
         {
             reader.verify(qzt::VerifyLevel::Deep)?;
-            for d in &layer.documents {
-                reader.read_document_verified(&d.doc_id, &checksum_from(d.blake3))?;
+            for (i, d) in layer.documents.iter().enumerate() {
+                let bytes = reader.read_document_verified(&d.doc_id, &checksum_from(d.blake3))?;
+                if i == 0 {
+                    self.evidence.catalog.history_call(layer, &bytes)?;
+                }
             }
         }
         let mut verifier = self.verifier();

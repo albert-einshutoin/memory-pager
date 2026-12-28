@@ -1,6 +1,8 @@
 //! The catalog is the only publication point. Immutable files already opened
 //! by another reader remain usable while a writer publishes a new generation.
+mod history;
 mod metadata;
+pub use history::{Call, History, Lookup, Message, Record, Replay};
 #[cfg(test)]
 mod tests;
 use super::{
@@ -197,6 +199,14 @@ impl<'a> Publication<'a> {
         let dir = self.dir;
         let path = dir.join(name);
         tmp.as_file().sync_all().map_err(io_at(&path))?;
+        // Every source and payload has been individually synced. Flush their
+        // directory entries together before the single publication point.
+        #[cfg(unix)]
+        if name == INDEX_FILE {
+            fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(io_at(dir))?;
+        }
         if exists {
             tmp.persist(&path)
         } else {
@@ -205,17 +215,16 @@ impl<'a> Publication<'a> {
         .map_err(|e| io_at(&path)(e.error))?;
         if name == INDEX_FILE {
             self.created.clear();
+            #[cfg(unix)]
+            fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| {
+                    Error::Invalid(format!(
+                        "catalog published but directory sync failed: {e}; inspect before retrying"
+                    ))
+                })?;
         } else if !exists {
             self.created.push(path);
-        }
-        #[cfg(unix)]
-        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
-            if name == INDEX_FILE {
-                return Err(Error::Invalid(format!(
-                    "catalog published but directory sync failed: {e}; inspect before retrying"
-                )));
-            }
-            return Err(io_at(dir)(e));
         }
         Ok(())
     }
@@ -457,7 +466,7 @@ impl Catalog {
 
     fn parse(bytes: &[u8]) -> Result<Self> {
         let catalog: Self = serde_json::from_slice(bytes)?;
-        if catalog.format != INDEX_FORMAT
+        if !matches!(catalog.format.as_str(), INDEX_FORMAT | history::FORMAT)
             || catalog.format_version != INDEX_FORMAT_VERSION
             || catalog.layers.is_empty()
         {
@@ -465,6 +474,15 @@ impl Catalog {
         }
         bound(catalog.layers.len(), MAX_LAYERS)?;
         Ok(catalog)
+    }
+
+    fn require_mutable(&self) -> Result<()> {
+        if self.format == history::FORMAT {
+            return Err(Error::Invalid(
+                "tool histories are append-only; use record".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn rebuild_layer(
@@ -488,6 +506,7 @@ impl Catalog {
             })
             .collect::<Result<Vec<_>>>()?;
         let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
+        self.history_call(layer, texts[0].as_bytes())?;
         let index = build_index(
             layer.evidence.clone(),
             layer.documents.clone(),
@@ -551,6 +570,7 @@ impl Catalog {
 
     fn validate_size(&self) -> Result<()> {
         bound(self.layers.len(), MAX_LAYERS)?;
+        self.validate_history()?;
         bound(
             self.layers.iter().map(|l| l.documents.len()).sum(),
             MAX_FILES,
@@ -650,6 +670,7 @@ impl Store {
     ) -> Result<Self> {
         let mut tx = Publication::new(dir, false)?;
         let mut catalog = Catalog::read(dir)?;
+        catalog.require_mutable()?;
         if embedder.map(Embedder::info) != catalog.embedder.as_ref() {
             return Err(invalid("embedder changed"));
         }
@@ -666,6 +687,7 @@ impl Store {
     pub fn delete(dir: &Path, id: &str) -> Result<Self> {
         let tx = Publication::new(dir, false)?;
         let mut catalog = Catalog::read(dir)?;
+        catalog.require_mutable()?;
         let at = now()?;
         if catalog.owner(id, at).is_none() {
             return Err(Error::UnknownDocument(id.into()));
@@ -684,6 +706,15 @@ impl Store {
 
     pub fn catalog_digest(&self) -> String {
         self.evidence.catalog_digest()
+    }
+
+    /// Reject stale snapshots before returning an agent response.
+    pub fn check_current(&self) -> Result<()> {
+        read_catalog(
+            self.dir(),
+            Some(evidence::blake3(&self.evidence.catalog_bytes)),
+        )?;
+        Ok(())
     }
 
     fn from_evidence(evidence: EvidenceStore) -> Result<Self> {
@@ -812,6 +843,9 @@ impl Store {
         let mut tx = Publication::new(dir, false)?;
         let (mut catalog, _) = Catalog::read_pinned(dir, pin)?;
         catalog.validate_size()?;
+        if embedder.is_some() {
+            catalog.require_mutable()?;
+        }
         let mut raw_left = MAX_RAW * 2;
         catalog.indexer = IndexerInfo::lexical();
         catalog.embedder = embedder.map(|e| e.info().clone());
@@ -898,10 +932,22 @@ fn pack(
         return Err(Error::Invalid("no eligible UTF-8 documents".into()));
     }
     bound(sources.len(), MAX_FILES)?;
+    pack_documents(
+        sources
+            .iter()
+            .map(|(id, text)| (doc_id.unwrap_or(id), text.as_str())),
+        generation,
+    )
+}
+
+fn pack_documents<'a>(
+    sources: impl IntoIterator<Item = (&'a str, &'a str)>,
+    generation: usize,
+) -> Result<Vec<u8>> {
     let mut packed = Vec::new();
     let mut spans = Vec::new();
     for (id, text) in sources {
-        let id = doc_id.map_or(id, str::to_owned);
+        bound(packed.len().saturating_add(text.len()), MAX_RAW)?;
         spans.push(qzt::DocumentSpan::new(
             id,
             packed.len() as u64,
