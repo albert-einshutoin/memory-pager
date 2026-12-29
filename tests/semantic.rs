@@ -77,6 +77,91 @@ fn cross_block_paraphrase_reads_only_selected_evidence() {
 }
 
 #[test]
+fn routes_seek_past_unselected_pages_and_authenticate_selected_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    // The two topics alternate on disk. Each topic must end up on one
+    // page, and page-local row numbers must never become source offsets.
+    let mut text = vec![b'x'; 2048 * 384];
+    for row in text.as_chunks_mut::<384>().0.iter_mut().skip(1).step_by(2) {
+        row[192..201].copy_from_slice("自動車".as_bytes());
+    }
+    fs::write(&src, text).unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let model = model();
+    let vectors = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&vectors.index_blake3).unwrap();
+    let open = || SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    let receipt = open().index_routes().unwrap();
+    let routes = evidence::from_hex(&receipt.routes_blake3).unwrap();
+    let path = dir.join(format!("routes-{}.bin", receipt.routes_blake3));
+    let q = "automobile";
+    let selected = open().with_routes(routes).unwrap();
+    let mut other = self::model();
+    other.0.revision.push('2');
+    assert!(
+        SemanticIndex::open(&dir, pin, digest, &other)
+            .unwrap()
+            .with_routes(routes)
+            .is_err()
+    );
+    assert!(
+        SemanticIndex::open(&dir, pin, [0; 32], &model)
+            .unwrap()
+            .with_routes(routes)
+            .is_err()
+    );
+    let full = open().search(q, 1).unwrap();
+    let report = selected.search(q, 1).unwrap();
+    assert_eq!(report.vector_pages, 2);
+    assert_eq!(report.vector_pages_read, 1);
+    assert_eq!(report.routes_open_bytes, receipt.routes_open_bytes);
+    assert_eq!(report.hits[0].passage_offset, 384);
+    assert!(report.hits[0].text.contains("自動車"));
+    assert_eq!(report.hits[0].blake3, full.hits[0].blake3);
+    let vector_file = dir.join(format!("semantic-{}.bin", vectors.index_blake3));
+    fs::write(&vector_file, b"broken").unwrap();
+    assert!(open().index_routes().is_err());
+    assert!(open().search(q, 1).is_err());
+    fs::remove_file(vector_file).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.len() as u64, receipt.routes_bytes);
+    let footer = bytes.len() - receipt.routes_open_bytes;
+    assert_eq!(&bytes[footer..footer + 8], b"MPVCL001");
+    // Even rows filled the first page one row earlier.
+    let first_len =
+        u32::from_le_bytes(bytes[footer + 76..footer + 80].try_into().unwrap()) as usize;
+    assert_eq!(report.vector_read_bytes, (footer - first_len) as u64);
+    // Verify the physical permutation independently of lexical reranking.
+    let page = zstd::bulk::decompress(&bytes[..first_len], 5 * 1024).unwrap();
+    assert_eq!(page.len(), 5 * 1024);
+    for (i, row) in page.as_chunks::<5>().0.iter().enumerate() {
+        assert_eq!(
+            u32::from_le_bytes(row[..4].try_into().unwrap()) as usize,
+            2 * i
+        );
+    }
+    bytes[0] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let reopened = open().with_routes(routes).unwrap();
+    assert_eq!(
+        reopened.search(q, 1).unwrap().hits[0].blake3,
+        full.hits[0].blake3
+    );
+    assert!(selected.search("other", 1).is_err());
+    bytes[first_len] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert!(selected.search(q, 1).is_err());
+    bytes[footer + 8] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert!(open().with_routes(routes).is_err());
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(open().with_routes(routes).is_err());
+}
+
+#[test]
 fn ordered_decoders_share_overlapping_contexts() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("archive");
@@ -142,10 +227,15 @@ fn model_catalog_and_full_index_must_match_before_delivery() {
         &v1,
     )
     .unwrap();
-    let legacy = SemanticIndex::open(&dir, pin, old, &model)
+    let v1_index = SemanticIndex::open(&dir, pin, old, &model).unwrap();
+    let legacy = v1_index.search(q, 1).unwrap();
+    let routes = v1_index.index_routes().unwrap();
+    let selected = v1_index
+        .with_routes(evidence::from_hex(&routes.routes_blake3).unwrap())
         .unwrap()
         .search(q, 1)
         .unwrap();
+    assert_eq!(legacy.hits[0].blake3, selected.hits[0].blake3);
     assert_eq!(legacy.vector_read_bytes, v1.len() as u64);
     assert_eq!(legacy.hits[0].blake3, result.hits[0].blake3);
     for len in [0, u32::MAX] {
@@ -199,13 +289,38 @@ fn cli_pinned_json_lines_and_empty_index() {
         String::from_utf8_lossy(&built.stderr)
     );
     let receipt: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    let index = receipt["index_blake3"].as_str().unwrap();
+    let route_command = || {
+        let mut cmd = command();
+        cmd.args([
+            "index-routes",
+            "--index-blake3",
+            index,
+            "--embedder",
+            HashEmbedder::NAME,
+        ]);
+        cmd
+    };
+    assert!(!route_command().output().unwrap().status.success());
+    let result = route_command()
+        .args(["--expected-catalog-blake3", &pin])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let routes: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     let mut child = command()
         .args([
             "semantic",
             "--expected-catalog-blake3",
             &pin,
             "--index-blake3",
-            receipt["index_blake3"].as_str().unwrap(),
+            index,
+            "--routes-blake3",
+            routes["routes_blake3"].as_str().unwrap(),
             "--embedder",
             HashEmbedder::NAME,
         ])
@@ -228,6 +343,8 @@ fn cli_pinned_json_lines_and_empty_index() {
         assert_eq!(row["hits"][0]["text"], "検索テスト");
         assert_eq!(row["catalog_blake3"], pin);
         assert_eq!(row["index_blake3"], receipt["index_blake3"]);
+        assert_eq!(row["routes_blake3"], routes["routes_blake3"]);
+        assert_eq!(row["vector_pages_read"], 1);
     }
     fs::write(&src, "   ").unwrap();
     let dir = tmp.path().join("empty");

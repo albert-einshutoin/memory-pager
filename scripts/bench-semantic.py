@@ -76,6 +76,17 @@ def session(args, source, binary, sets, summary, root):
         command.extend(["--qzi-root-blake3", root])
         summary["qzi_root_blake3"] = root
         summary["qzi_bytes"] = (Path(args.store) / f"trigrams-{root}.qzi").stat().st_size
+    if args.routes_blake3:
+        command.extend(["--routes-blake3", args.routes_blake3])
+        summary["routes_blake3"] = args.routes_blake3
+        path = Path(args.store) / f"routes-{args.routes_blake3}.bin"
+        summary["routes_bytes"] = path.stat().st_size
+        with path.open("rb") as f:
+            f.seek(-4, 2)
+            pages = int.from_bytes(f.read(4), "little")
+        summary["vector_pages"] = pages
+        summary["routes_open_bytes"] = 76 + pages * (40 + 256 * 4)
+    reads = []
     summary["vector_bytes"] = (Path(args.store) / f"semantic-{args.index}.bin").stat().st_size
     cold, latencies, expected, results = [], [], {}, {}
     probe = next(iter(sets.values()))[0]
@@ -97,6 +108,21 @@ def session(args, source, binary, sets, summary, root):
             require(expected.setdefault(case, line) == line, "repeat result changed")
             reply = json.loads(line)
             results[case] = check(reply, case, source, args, root)
+            require(reply.get("routes_blake3") == args.routes_blake3, "unexpected routes pin")
+            if args.routes_blake3:
+                require(reply["routes_open_bytes"] == summary["routes_open_bytes"]
+                        and reply["vector_pages"] == pages and 0 < reply["vector_pages_read"] < pages
+                        and 0 < reply["vector_read_bytes"] < summary["vector_bytes"], "invalid selective reads")
+                require(summary.setdefault("vector_pages_read", reply["vector_pages_read"]) ==
+                        reply["vector_pages_read"], "inconsistent page budget")
+                if timed:
+                    reads.append(reply["vector_read_bytes"])
+            elif args.compare_routes:
+                require(reply["vector_read_bytes"] == summary["vector_bytes"]
+                        and reply["routes_open_bytes"] == 0
+                        and reply["vector_pages"] == reply["vector_pages_read"] == 376,
+                        "expected full baseline")
+                summary.update(vector_pages=376, vector_pages_read=376)
             if timed:
                 latencies.append(elapsed_ms)
             if args.compare_index_blake3:
@@ -104,6 +130,8 @@ def session(args, source, binary, sets, summary, root):
                 if binary == args.binary or read is not None:
                     require(read == summary["vector_bytes"], "incorrect vector byte count")
                 del reply["index_blake3"], reply["qzi_root_blake3"]
+                for key in ("vector_pages", "vector_pages_read", "routes_open_bytes"):
+                    reply.pop(key, None)
                 return reply
 
         try:
@@ -121,6 +149,8 @@ def session(args, source, binary, sets, summary, root):
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     require(0 < rss < 256 * archive["MIB"], f"invalid process RSS or exceeded 256 MiB: {rss}")
     latencies.sort()
+    if reads:
+        summary.update(median_vector_read_bytes=statistics.median(reads), max_vector_read_bytes=max(reads))
     summary.update(catalog_blake3=args.catalog, index_blake3=args.index,
                    **{name: report([results[c] for c in group]) for name, group in sets.items()},
                    cold=archive["summary"](cold), warm=dict(
@@ -140,7 +170,9 @@ def run(args, source, sets, *binaries):
             cfg = copy(args)
             if len(binaries) == 2 and not clients:
                 cfg.index = args.compare_index_blake3 or args.index
-                cfg.qzi_root_blake3 = args.compare_qzi_root_blake3
+                if not args.routes_blake3:
+                    cfg.qzi_root_blake3 = args.compare_qzi_root_blake3
+                cfg.routes_blake3 = None
             clients.append(stack.enter_context(session(cfg, source, binary, sets, summary, cfg.qzi_root_blake3)))
         # Pair each question on the same host without overlapping work.
         # Balance first access to cached files across the two processes.
@@ -180,6 +212,11 @@ def benchmark(args, source):
     if args.compare_index_blake3:
         passed &= all(candidate[key] < baseline[key] for key in ("vector_bytes", "qzi_bytes"))
         passed &= candidate["warm"]["median_ms"] < baseline["warm"]["median_ms"]
+    if args.routes_blake3:
+        passed &= all(candidate["warm"][key] < baseline["warm"][key]
+                      for key in ("median_ms", "p95_ms"))
+        passed &= candidate[panel]["top5"] >= baseline[panel]["top5"]
+        passed &= candidate["max_vector_read_bytes"] + candidate["routes_open_bytes"] < baseline["vector_bytes"]
     return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 
 
@@ -188,12 +225,16 @@ if __name__ == "__main__":
     for arg in ("binary", "corpus", "store", "catalog", "index"):
         parser.add_argument(arg)
     parser.add_argument("--qzi-root-blake3", help="pin the candidate's optional disk QZI")
+    parser.add_argument("--routes-blake3", help="compare selective and full reads with the same QZI and vectors")
     parser.add_argument("--compare", metavar="BASELINE",
                         help="compare on a frozen panel (default: replication)")
     parser.add_argument("--compare-index-blake3", help="baseline vector pin for lossless comparison")
     parser.add_argument("--compare-qzi-root-blake3", help="baseline QZI pin for lossless comparison")
     parser.add_argument("--panel", choices=PANELS, help="select a frozen panel with --compare")
     arguments = parser.parse_args()
+    arguments.compare_routes = bool(arguments.routes_blake3 and arguments.compare)
+    if arguments.routes_blake3 and (arguments.compare_index_blake3 or arguments.compare_qzi_root_blake3):
+        parser.error("routing comparisons require the same indexes on both sides")
     if (arguments.compare_index_blake3 or arguments.compare_qzi_root_blake3) and not all((
             arguments.compare, arguments.qzi_root_blake3, arguments.compare_index_blake3,
             arguments.compare_qzi_root_blake3)):

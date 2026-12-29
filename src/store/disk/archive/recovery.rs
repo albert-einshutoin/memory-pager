@@ -133,7 +133,7 @@ impl Archive {
     }
 }
 
-// Both optional sidecars must be derived from the same stable, pinned
+// Optional sidecars must be derived from the same stable, pinned
 // snapshot. Keep the writer lock and source handle through publication.
 pub(super) struct Derived<'a> {
     pub archive: Archive,

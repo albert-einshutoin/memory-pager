@@ -1,0 +1,355 @@
+//! A self-contained semantic permutation of the pinned vector file.
+//! The original row ID travels with its vector, never with its new position.
+use super::{
+    Error, LEVELS, NamedTempFile, Page, PageReads, Result, SemanticIndex, Serialize, blake3, io_at,
+    pages, position, regular, rows, score, scores, to_hex,
+};
+use crate::store::archive::{Source, check_hash, recovery};
+use qzt::ReadAt;
+use std::io::Write;
+
+const MAGIC: &[u8; 8] = b"MPVCL001";
+const HEADER: usize = 8 + 32 + 32;
+const ROWS: usize = 1024;
+const SAMPLE: usize = 16_384;
+
+fn name(pin: &[u8; 32]) -> String {
+    format!("routes-{}.bin", to_hex(pin))
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouteReceipt {
+    pub catalog_blake3: String,
+    pub index_blake3: String,
+    pub routes_blake3: String,
+    pub routes_bytes: u64,
+    pub routes_open_bytes: usize,
+    pub pages: usize,
+}
+
+fn center<'a>(width: usize, rows: impl Iterator<Item = &'a [u8]>) -> Vec<f32> {
+    let mut sum = vec![0f32; width * 4];
+    for row in rows {
+        if row.iter().all(|&b| b == 0) {
+            continue;
+        }
+        for (&byte, group) in row.iter().zip(sum.as_chunks_mut::<4>().0) {
+            for (i, v) in group.iter_mut().enumerate() {
+                *v += LEVELS[usize::from(byte >> (2 * i) & 3)];
+            }
+        }
+    }
+    crate::embed::normalize(&mut sum);
+    sum
+}
+
+// Bound training tables to 16 MiB and unfinished pages to about 17 MiB
+// even for a 1024-dimensional encoder. Identical rows can share a leaf.
+fn leaves(count: usize, width: usize) -> usize {
+    count
+        .div_ceil(ROWS)
+        .next_power_of_two()
+        .min(256)
+        .min(SAMPLE / width.next_power_of_two())
+}
+
+enum Tree {
+    Leaf(usize),
+    Split {
+        table: Vec<[i32; 256]>,
+        pivot: i32,
+        low: Box<Self>,
+        high: Box<Self>,
+    },
+}
+
+impl Tree {
+    // Bisect along the difference of two spherical centroids. Use the
+    // sample median to keep the tree balanced and refine the split twice.
+    fn train(sample: &mut [Vec<u8>], first: usize, leaves: usize) -> Self {
+        if leaves == 1 {
+            return Self::Leaf(first);
+        }
+        let width = sample[0].len();
+        let mid = sample.len() / 2;
+        let mut table = scores(&center(width, std::iter::once(sample[0].as_slice())));
+        for _ in 0..2 {
+            sample.sort_by_cached_key(|row| score(row, &table));
+            let mut axis = center(width, sample[mid..].iter().map(Vec::as_slice));
+            let low = center(width, sample[..mid].iter().map(Vec::as_slice));
+            for (v, x) in axis.iter_mut().zip(low) {
+                *v -= x;
+            }
+            table = scores(&axis);
+        }
+        sample.sort_by_cached_key(|row| score(row, &table));
+        // Split a tied median away from the smallest distinct score.
+        let pivot = score(&sample[mid], &table).max(score(&sample[0], &table) + 1);
+        let (a, b) = sample.split_at_mut(mid);
+        Self::Split {
+            table,
+            pivot,
+            low: Box::new(Self::train(a, first, leaves / 2)),
+            high: Box::new(Self::train(b, first + leaves / 2, leaves / 2)),
+        }
+    }
+
+    fn bucket(&self, row: &[u8]) -> usize {
+        match self {
+            Self::Leaf(i) => *i,
+            Self::Split {
+                table,
+                pivot,
+                low,
+                high,
+            } => if score(row, table) < *pivot {
+                low
+            } else {
+                high
+            }
+            .bucket(row),
+        }
+    }
+}
+
+struct Packing {
+    tmp: NamedTempFile,
+    encoder: zstd::bulk::Compressor<'static>,
+    hash: blake3::Hasher,
+    directory: Vec<u8>,
+    pages: usize,
+}
+
+impl Packing {
+    fn flush(&mut self, page: &mut Vec<u8>, width: usize) -> Result<()> {
+        if page.is_empty() {
+            return Ok(());
+        }
+        let records = page.chunks_exact(width + 4);
+        self.directory.extend(pages::length(records.len())?);
+        let frame = pages::encode(&mut self.encoder, page, 0)?;
+        self.directory.extend(pages::length(frame.len())?);
+        self.directory.extend(blake3(&frame));
+        for v in center(width, records.map(|r| &r[4..])) {
+            self.directory.extend(v.to_le_bytes());
+        }
+        self.hash.update(&frame);
+        self.tmp
+            .write_all(&frame)
+            .map_err(io_at("clustered vector page"))?;
+        self.pages += 1;
+        page.clear();
+        Ok(())
+    }
+}
+
+impl SemanticIndex<'_> {
+    fn visit_rows(
+        &self,
+        count: usize,
+        width: usize,
+        mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut scratch = Vec::new();
+        self.source_pages(count, width, |page| {
+            let first = page.first.expect("source page");
+            for (i, row) in page
+                .decode(width, &mut scratch)?
+                .chunks_exact(width)
+                .enumerate()
+            {
+                visit(first + i, row)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Repack an existing pinned index without embedding the original again.
+    pub fn index_routes(&self) -> Result<RouteReceipt> {
+        let dir = self.directory()?;
+        let build = recovery::Derived::new(dir, self.archive.digest)?;
+        let count = rows(position(self.archive.source_bytes())?);
+        let width = self.model.info().dims / 4;
+        let n = leaves(count, width);
+        let mut sample = Vec::new();
+        let stride = count.div_ceil(SAMPLE);
+        self.visit_rows(count, width, |id, row| {
+            if id.is_multiple_of(stride) {
+                sample.push(row.to_vec());
+            }
+            Ok(())
+        })?;
+        let tree = Tree::train(&mut sample, 0, n);
+        drop(sample);
+        let mut directory = MAGIC.to_vec();
+        directory.extend(self.digest);
+        directory.extend(blake3(&self.header[8..]));
+        let mut pack = Packing {
+            tmp: NamedTempFile::new_in(dir).map_err(io_at(dir))?,
+            encoder: zstd::bulk::Compressor::new(1).map_err(io_at(dir))?,
+            hash: blake3::Hasher::new(),
+            directory,
+            pages: 0,
+        };
+        let mut buffers: Vec<_> = (0..n)
+            .map(|_| Vec::with_capacity(ROWS * (width + 4)))
+            .collect();
+        self.visit_rows(count, width, |id, row| {
+            let buf = &mut buffers[tree.bucket(row)];
+            buf.extend(pages::length(id)?);
+            buf.extend(row);
+            if buf.len() == ROWS * (width + 4) {
+                pack.flush(buf, width)?;
+            }
+            Ok(())
+        })?;
+        for buf in &mut buffers {
+            pack.flush(buf, width)?;
+        }
+        pack.directory.extend(pages::length(pack.pages)?);
+        let pin = blake3(&pack.directory);
+        pack.hash.update(&pack.directory);
+        pack.tmp.write_all(&pack.directory).map_err(io_at(dir))?;
+        let routes_bytes = pack.tmp.as_file().metadata().map_err(io_at(dir))?.len();
+        build.publish(&name(&pin), pack.tmp, *pack.hash.finalize().as_bytes())?;
+        Ok(RouteReceipt {
+            catalog_blake3: self.archive.catalog_digest(),
+            index_blake3: to_hex(&self.digest),
+            routes_blake3: to_hex(&pin),
+            routes_bytes,
+            routes_open_bytes: pack.directory.len(),
+            pages: pack.pages,
+        })
+    }
+
+    /// Opt in to approximate selection of independently verified vector pages.
+    pub fn with_routes(mut self, pin: [u8; 32]) -> Result<Self> {
+        self.routes = Some(Routes::open(&self, pin)?);
+        Ok(self)
+    }
+}
+
+struct Entry {
+    offset: u64,
+    len: usize,
+    raw_len: usize,
+    digest: [u8; 32],
+    center: Vec<f32>,
+}
+
+pub(super) struct Routes {
+    pub pin: [u8; 32],
+    pub open_bytes: usize,
+    file: Source,
+    entries: Vec<Entry>,
+}
+
+impl Routes {
+    fn open(index: &SemanticIndex<'_>, pin: [u8; 32]) -> Result<Self> {
+        let path = index.directory()?.join(name(&pin));
+        let count = rows(position(index.archive.source_bytes())?);
+        let width = index.model.info().dims / 4;
+        let invalid = || Error::Invalid("invalid clustered vector directory".into());
+        let (file, len) = regular(&path)?;
+        let file = Source::from(file);
+        let mut tail = [0; 4];
+        file.read_exact_at(len.checked_sub(4).ok_or_else(invalid)?, &mut tail)
+            .map_err(io_at(&path))?;
+        let n = u32::from_le_bytes(tail) as usize;
+        let min = count.div_ceil(ROWS);
+        if n < min || n > min + leaves(count, width) - 1 {
+            return Err(invalid());
+        }
+        let stride = 40 + width * 16;
+        let open_bytes = HEADER + n * stride + 4;
+        let end = len.checked_sub(open_bytes as u64).ok_or_else(invalid)?;
+        let mut bytes = vec![0; open_bytes];
+        file.read_exact_at(end, &mut bytes[..open_bytes - 4])
+            .map_err(io_at(&path))?;
+        bytes[open_bytes - 4..].copy_from_slice(&tail);
+        check_hash(&bytes, pin)?;
+        if &bytes[..8] != MAGIC
+            || bytes[8..40] != index.digest
+            || bytes[40..HEADER] != blake3(&index.header[8..])
+        {
+            return Err(invalid());
+        }
+        let mut entries = Vec::with_capacity(n);
+        let mut offset = 0;
+        let mut total = 0;
+        for item in bytes[HEADER..open_bytes - 4].chunks_exact(stride) {
+            let n = u32::from_le_bytes(item[..4].try_into().expect("row count")) as usize;
+            let len = u32::from_le_bytes(item[4..8].try_into().expect("frame length")) as usize;
+            let raw_len = n.checked_mul(width + 4).ok_or_else(invalid)?;
+            if !(1..=ROWS).contains(&n) || !(1..=raw_len).contains(&len) {
+                return Err(invalid());
+            }
+            let center: Vec<_> = item[40..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_le_bytes(*v))
+                .collect();
+            if center.iter().any(|v| !v.is_finite() || v.abs() > 1.) {
+                return Err(invalid());
+            }
+            entries.push(Entry {
+                offset,
+                len,
+                raw_len,
+                digest: item[8..40].try_into().expect("page hash"),
+                center,
+            });
+            total += n;
+            offset += len as u64;
+        }
+        if total != count || offset != end {
+            return Err(invalid());
+        }
+        Ok(Self {
+            pin,
+            open_bytes,
+            file,
+            entries,
+        })
+    }
+
+    pub fn select(&self, query: &[f32]) -> (Vec<usize>, PageReads) {
+        let total = self.entries.len();
+        let mut ranked: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, crate::embed::cosine(query, &e.center)))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let pages = total.div_ceil(3).max(16).min(total.div_ceil(2));
+        ranked.truncate(pages);
+        let mut ids: Vec<_> = ranked.into_iter().map(|(i, _)| i).collect();
+        ids.sort_unstable();
+        let bytes = ids.iter().map(|&i| self.entries[i].len as u64).sum();
+        (
+            ids,
+            PageReads {
+                bytes,
+                pages,
+                total,
+            },
+        )
+    }
+
+    pub fn load(&self, id: usize) -> Result<Page> {
+        let entry = &self.entries[id];
+        let mut frame = vec![0; entry.len];
+        self.file
+            .read_exact_at(entry.offset, &mut frame)
+            .map_err(io_at("clustered vector page"))?;
+        check_hash(&frame, entry.digest)?;
+        Ok(Page {
+            first: None,
+            bytes: frame,
+            raw_len: entry.raw_len,
+        })
+    }
+}

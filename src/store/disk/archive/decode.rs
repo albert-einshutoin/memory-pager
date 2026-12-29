@@ -51,6 +51,39 @@ impl Archive {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Prefetch {
+    Off,
+    Literal,
+    Neighborhood,
+}
+
+// The semantic caller has already included both context edges. Unlike a
+// literal match with conditional lookahead, it knows every required block.
+// QZT still authenticates every touched chunk, but returns only this span.
+fn trim_to_blocks(range: &mut Range<usize>, offsets: &[usize]) -> Result<()> {
+    let first = offsets.partition_point(|&offset| offset + BLOCK <= range.start);
+    let last = offsets.partition_point(|&offset| offset < range.end);
+    if first >= last {
+        return Err(Error::Invalid("empty semantic read plan".into()));
+    }
+    range.start = range.start.max(offsets[first]);
+    range.end = range.end.min(offsets[last - 1] + BLOCK);
+    Ok(())
+}
+
+#[test]
+fn trim_preserves_crossing_blocks_and_shared_chunk() {
+    let required = [BLOCK, 2 * BLOCK, 7 * BLOCK];
+    let mut left = 0..(2 * BLOCK + 5);
+    let mut right = left.end..(11 * BLOCK);
+    trim_to_blocks(&mut left, &required).unwrap();
+    trim_to_blocks(&mut right, &required).unwrap();
+    assert_eq!(left, BLOCK..(2 * BLOCK + 5));
+    assert_eq!(right, left.end..8 * BLOCK);
+    assert!(trim_to_blocks(&mut (3 * BLOCK..5 * BLOCK), &required).is_err());
+}
+
 pub(super) struct Reads<'a> {
     pub(super) archive: &'a Archive,
     pending: &'a [Range<usize>],
@@ -62,12 +95,15 @@ impl Reads<'_> {
         archive: &Archive,
         offsets: &[usize],
         mut covered: usize,
-        exhaustive: bool,
+        prefetch: Prefetch,
         visit: impl FnOnce(&mut Reads<'_>) -> Result<()>,
     ) -> Result<()> {
         let mut plan = Vec::new();
         // Only budget extra threads when the OS reports spare parallelism.
-        let workers = if archive.worker_limit > 1 && exhaustive && offsets.len() >= MIN_CANDIDATES {
+        let workers = if archive.worker_limit > 1
+            && !matches!(prefetch, Prefetch::Off)
+            && offsets.len() >= MIN_CANDIDATES
+        {
             thread::available_parallelism().map_or(1, |n| n.get().min(archive.worker_limit))
         } else {
             1
@@ -95,6 +131,10 @@ impl Reads<'_> {
             }
             if plan.len() == 1 {
                 plan.clear();
+            } else if matches!(prefetch, Prefetch::Neighborhood) {
+                for range in &mut plan {
+                    trim_to_blocks(range, offsets)?;
+                }
             }
         }
         thread::scope(|scope| {

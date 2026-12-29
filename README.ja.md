@@ -105,7 +105,9 @@ MEMORY_PAGER_BIN="$mp" scripts/fetch-model.sh potion-base-8M "$MEMORY_PAGER_MODE
 検索でこの値を指定するとQZIを使います。読んだ索引に破損があれば検索を中止します。
 新規作成時はベクトル索引とQZIを個別に圧縮します。従来のハッシュも使えます。
 移行時は新旧両方の容量を確保し、各索引を再作成して検証後にハッシュを切り替えてください。
-検索結果の `vector_read_bytes` は、質問ごとにヘッダーを含めて読み込んだベクトル索引のバイト数です。
+検索結果の `vector_read_bytes` は質問ごとに読み込んだベクトル索引のバイト数です。
+全ページ検索ではヘッダーを含みます。選択検索で起動時に一度だけ読むディレクトリのサイズは
+`routes_open_bytes` に分けて記録します。
 
 ```sh
 "$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
@@ -114,6 +116,34 @@ MEMORY_PAGER_BIN="$mp" scripts/fetch-model.sh potion-base-8M "$MEMORY_PAGER_MODE
 
 QZIと作成途中のファイルには、原文に含まれる文字列や位置の情報が残ります。
 原文と同じアクセス制限を設けてください。
+
+### ベクトル索引の一部だけを読む
+
+既存のベクトルを意味が近いもの同士でまとめ、別の索引ファイルを作れます。
+1.18 GBの固定40問で、上位5件の引用に正解が入った質問は両方式とも38問です。
+1問あたりのベクトル読み出し量の中央値は59.7%、連続検索の時間の中央値は13.2%減りました。
+新しい索引ファイルは元の索引より22.3%大きくなります。
+[SciFact](docs/eval/archive.md#public-document-retrieval-benchmark)の文書Recall@5は
+66.92%から66.25%に下がり、速度差はわずかでした。
+構築時に全ベクトルを検証します。原文の再埋め込みは不要です。
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive index-routes --index-blake3 "$semantic_pin"
+```
+
+出力の `routes_blake3` をストアの外に保管し、`routes_pin` に設定します。
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive semantic --index-blake3 "$semantic_pin" --routes-blake3 "$routes_pin" \
+  --qzi-root-blake3 "$qzi_pin" 'Which task completed?'
+```
+
+QZIの指定は任意です。選択時は近似検索の候補や順位が変わり、読まなかった
+ページの破損は検出できません。元の索引を全ページ検証して採点する場合は
+`--routes-blake3` を省略します。[選択方法](docs/eval/archive.md#selective-vector-reads)と
+[計測結果](docs/eval/archive.md#evaluating-selective-reads)も参照してください。
 
 ## 言い換えで探す
 

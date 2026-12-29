@@ -33,19 +33,15 @@ enum ArchiveAction {
         #[arg(long, default_value = embed::registry::POTION)]
         embedder: String,
     },
-    /// Rank verified passages. Omit QUERY to stream one JSON string per line.
-    Semantic {
-        query: Option<String>,
+    /// Cluster the vectors of a trusted semantic index into searchable pages.
+    IndexRoutes {
         #[arg(long)]
         index_blake3: String,
-        /// Trusted directory digest returned by archive index-qzi.
-        #[arg(long)]
-        qzi_root_blake3: Option<String>,
         #[arg(long, default_value = embed::registry::POTION)]
         embedder: String,
-        #[arg(long, default_value_t = 5)]
-        limit: usize,
     },
+    /// Rank verified passages. Omit QUERY to stream one JSON string per line.
+    Semantic(SemanticArgs),
     /// Find a literal substring (4..4096 bytes). Offsets are zero-based.
     Search {
         query: String,
@@ -73,6 +69,45 @@ fn write_json(value: &impl serde::Serialize) -> CliResult<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     Ok(write_stdout(&line)?)
+}
+
+#[derive(clap::Args)]
+struct SemanticArgs {
+    query: Option<String>,
+    #[arg(long)]
+    index_blake3: String,
+    /// Pin the directory from index-routes to search a subset of vector pages.
+    #[arg(long)]
+    routes_blake3: Option<String>,
+    /// Trusted directory digest returned by archive index-qzi.
+    #[arg(long)]
+    qzi_root_blake3: Option<String>,
+    #[arg(long, default_value = embed::registry::POTION)]
+    embedder: String,
+    #[arg(long, default_value_t = 5)]
+    limit: usize,
+}
+
+impl SemanticArgs {
+    fn run(self, dir: &Path, pin: Option<[u8; 32]>, models: Option<&Path>) -> CliResult<()> {
+        let pin = pin.ok_or("archive semantic requires --expected-catalog-blake3")?;
+        let digest = from_hex(&self.index_blake3)?;
+        let model = embed::load(&self.embedder, models)?;
+        let mut index =
+            memory_pager::store::archive::SemanticIndex::open(dir, pin, digest, &*model)?;
+        if let Some(root) = self.qzi_root_blake3 {
+            index = index.with_qzi(from_hex(&root)?)?;
+        }
+        if let Some(routes) = self.routes_blake3 {
+            index = index.with_routes(from_hex(&routes)?)?;
+        }
+        let emit = |q: &str| write_json(&index.search(q, self.limit)?);
+        if let Some(query) = self.query {
+            emit(&query)
+        } else {
+            batch_queries(emit)
+        }
+    }
 }
 
 fn archive(
@@ -109,28 +144,18 @@ fn archive(
             let index = Archive::index_semantic(dir, pin, &*model)?;
             write_json(&index)?;
         }
-        ArchiveAction::Semantic {
-            query,
+        ArchiveAction::IndexRoutes {
             index_blake3,
-            qzi_root_blake3,
             embedder,
-            limit,
         } => {
-            let pin = pin.ok_or("archive semantic requires --expected-catalog-blake3")?;
+            let pin = pin.ok_or("archive index-routes requires --expected-catalog-blake3")?;
             let digest = from_hex(&index_blake3)?;
             let model = embed::load(&embedder, models)?;
-            let mut index =
+            let index =
                 memory_pager::store::archive::SemanticIndex::open(dir, pin, digest, &*model)?;
-            if let Some(root) = qzi_root_blake3 {
-                index = index.with_qzi(from_hex(&root)?)?;
-            }
-            let emit = |q: &str| write_json(&index.search(q, limit)?);
-            if let Some(query) = query {
-                emit(&query)?;
-            } else {
-                batch_queries(emit)?;
-            }
+            write_json(&index.index_routes()?)?;
         }
+        ArchiveAction::Semantic(args) => args.run(dir, pin, models)?,
         ArchiveAction::Search { query, limit, all } => {
             let store = open()?;
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
@@ -509,14 +534,15 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                     action: ArchiveAction::Search { .. }
                         | ArchiveAction::IndexQzi
                         | ArchiveAction::IndexSemantic { .. }
-                        | ArchiveAction::Semantic { .. }
+                        | ArchiveAction::IndexRoutes { .. }
+                        | ArchiveAction::Semantic(_)
                         | ArchiveAction::Batch
                         | ArchiveAction::Read { .. }
                         | ArchiveAction::Reindex
                 }
         )
     {
-        return Err("--expected-catalog-blake3 only applies to reads, record and reindex".into());
+        return Err("--expected-catalog-blake3 only applies to reads, record, reindex and derived archive indexes".into());
     }
     Ok(pin)
 }

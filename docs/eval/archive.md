@@ -65,14 +65,16 @@ still defaults to ruri-v3-130m.
   at most 4,096 UTF-8 bytes and at most the model's 512 tokens including
   prefixes. Each input line is limited to 64 KiB. The result limit is
   1–20, default 5. A failed request ends the session.
-- The search streams and authenticates every quantized row. It retains
+- By default the search streams and authenticates every quantized row. It retains
   the top 20 approximate dot products and the best score per 64 KiB
   block. Up to four workers decompress and score one page each, plus
   one page in the reader. They merge by score and then by source order.
   `vector_read_bytes` counts bytes read from the file including framing.
-  OS cache hits count too. A separate worker probes the authenticated
-  lexical indexes for up to 16 more blocks. All these workers finish before
-  QZT decoding. Without disk QZI, probes use the longest 16 distinct alphanumeric runs of at least four
+  OS cache hits count too. Up to two additional workers probe the
+  authenticated lexical indexes for up to 16 more blocks. Each probe
+  contributes at most half the archive block count rounded up. At most
+  96 such lists are reduced in the original term order to preserve scores
+  and ties. All workers finish before QZT decoding. Without disk QZI, probes use the longest 16 distinct alphanumeric runs of at least four
   bytes and the longest 16 distinct adjacent pairs joined with a space
   of at least seven bytes total. These case-sensitive hints can collide.
   A probe matching more than half the blocks (rounded up) has no vote.
@@ -82,6 +84,11 @@ still defaults to ruri-v3-130m.
 - One forward decode window verifies the selected blocks and their
   context. The archive reader can prefetch with up to two decoders for
   at least 32 required blocks, subject to the chunk memory budget.
+  Semantic prefetch knows all the required blocks in advance. For
+  multi-job plans it trims each QZT output range to the first and last
+  required bytes within the job. This saves copies while preserving
+  full chunk verification and the physical decoded byte counts. Literal
+  lookahead remains conditional and uses the original chunk ranges.
   Local ranking checks block starts and the original grid.
   Within a stride it also tries a long line start or a half-stride
   offset to keep a subject with its explanation. Blank spans are skipped.
@@ -106,6 +113,59 @@ still defaults to ruri-v3-130m.
   markup or instructions. Treat it as untrusted text. The result is
   approximate even when every vector is checked. For complete literal
   matches use `archive search --all` or `archive batch`.
+
+## Selective vector reads
+
+`archive index-routes --index-blake3 HEX` repacks an existing vector
+index into an optional clustered file. It needs the original catalog
+pin and encoder. The builder checks the QZT identity under the archive
+writer lock and authenticates the complete `MPSEM001` or `MPSEM002` file
+on both passes. It never re-embeds the source. Keep the returned
+`routes_blake3` and original pins outside the archive. Give the new
+file the same protection as the original vectors.
+
+- Sample up to 16,384 rows at a fixed stride. Recursively split the
+  sample by projection onto the difference between two normalized
+  centers, refining the axis twice. The tree has at most 256 leaves,
+  fewer for small corpora or wider vectors. The second pass assigns
+  each row to a leaf and flushes its buffer every 1,024 rows. Empty
+  codes retain their row IDs and contribute nothing to a center.
+- `routes-<routes_blake3>.bin` holds the pages followed by a directory.
+  Each record stores the original u32 row ID and the unchanged packed
+  vector. Pages use zstd or raw records when compression saves no space.
+  All numbers are little endian. The directory starts with `MPVCL001`,
+  the original 32-byte vector digest and BLAKE3 of the catalog and
+  encoder digests together. Each entry holds two u32 values (row count
+  and stored length), BLAKE3 of the stored page, and one f32 per dimension
+  for the normalized sum of decoded quantized vectors. A final u32 gives
+  the page count. The route pin covers the directory including that count.
+- `archive semantic --routes-blake3 HEX` bounds the count using the trusted
+  source length and encoder width before reading the directory. It verifies
+  the pin, identities, lengths and total rows. The original vector file is
+  only needed for construction or a full scan. Retain it for comparisons.
+- In parallel with lexical probing, rank pages by cosine with the query,
+  breaking ties by file order. Read the top third rounded up, with a
+  minimum of 16 pages capped at half the file rounded up. A single-page
+  index always reads that page. Up to four workers each read an ordered
+  slice of the selected pages. Each worker authenticates the stored frame
+  before scoring. Check original row IDs for range and strict order
+  within the page. Use those IDs to recover source offsets and break ties.
+  The same scorer keeps the top 20 dense rows and lexical hints still
+  nominate up to 16 blocks. When a majority of the 20 rows comes from
+  one block, include its immediate neighbors to capture a discussion
+  spanning a boundary. The duplicate slots keep this within 36 blocks.
+- The selector is approximate. It can miss a page and change local BM25
+  scores and result order. An invalid pin or damaged accessed page stops
+  the query. Skipped pages are unchecked. Rebuild from the pinned source
+  index to check a complete clustered file at the same path. Omitting
+  `--routes-blake3` checks and scores the original index. Literal search
+  is unaffected.
+
+`vector_pages_read` and `vector_pages` report the actual and total page
+counts for the active layout. Add `routes_open_bytes` once per session
+to the sum of per-query `vector_read_bytes`. These are application bytes
+with filesystem caches intact. Model, bitmap, QZI and QZT reads are
+separate. The build receipt's `routes_bytes` includes the directory.
 
 ## Disk QZI
 
@@ -700,6 +760,141 @@ python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
   --qzi-root-blake3 "$ROOT" --compare "$BASE" --panel disk-qzi \
   --compare-index-blake3 "$OLD_VECTOR" --compare-qzi-root-blake3 "$OLD_ROOT"
 ```
+
+### Evaluating selective reads
+
+Use the same Wikipedia archive, vectors, QZI and encoder in both
+sessions. Record `routes_blake3` as `ROUTES` after constructing the
+clustered file. Both sessions use the same release binary. This measures
+the complete clustered path, including its neighborhood selection.
+
+```sh
+export RAYON_NUM_THREADS=6
+"$mp" --store "$STORE" --expected-catalog-blake3 "$PIN" \
+  archive index-routes --index-blake3 "$VECTOR"
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --compare "$mp" --panel disk-qzi --routes-blake3 "$ROUTES"
+```
+
+The paired run keeps the same 40 questions, three warm rounds, source
+checks and memory ceiling. The warm median and p95 must both fall.
+Citation Recall@5 must reach 95% and match or exceed the full reader's
+recall. Even the largest selective vector read plus a fresh directory
+load must be smaller than the full file.
+
+The paired comparison used the same 1,181,167,547-byte Wikipedia
+fixture and Potion model as above. The local macOS arm64 release build
+used Rust 1.96.0 and Accelerate. The clustered index occupies 188,974,748
+bytes including a 3,328,268-byte directory loaded once per session.
+The active archive occupies 801,379,076 bytes with the clustered file
+alone or 955,939,470 bytes retaining both vector layouts. A fresh repack
+took 6.55 s and 152.36 MiB peak RSS. The two builds produced identical
+files. The original vector index occupies 154,560,394 bytes.
+
+An independent streaming decoder verified that each of 3,075,957 IDs
+appeared once with the original packed vector. Grouping the source rows
+into consecutive sets of 1,024 gives mean within-page cosine 0.336.
+The clustered pages reached 0.434. For this check, normalize each
+nonempty quantized vector, sum the vectors in each page, subtract the
+row count from the squared norm of that sum, and divide the accumulated
+result by the total number of ordered pairs of distinct nonempty rows.
+
+| Metric | Full vector scan | Clustered pages |
+| --- | ---: | ---: |
+| Pages read / available | 376 / 376 | 1,043 / 3,128 |
+| Median vector bytes per query | 154,560,394 | 62,259,288 |
+| First / top-five citation covers the full label | 36 / 38 of 40 | 36 / 38 of 40 |
+| Top-five scored passage covers the full label | 35/40 | 35/40 |
+| Median / max decoded QZT bytes | 104,841,866 / 146,777,255 | 106,939,717.5 / 146,777,434 |
+| Warm median / p95 over 120 requests (ms) | 224.57 / 300.61 | 194.92 / 285.54 |
+| Warm peak RSS (MiB) | 159.66 | 160.00 |
+| Three fresh processes, median wall / CPU time (ms) | 305.86 / 705.68 | 290.48 / 517.03 |
+
+The paired run passed. Median vector reads fell 59.7%. The largest
+read including a fresh directory load was 66,368,866 bytes, down 57.1%.
+Warm median and p95 fell 13.2% and 5.0%. The single slowest request
+increased from 395.45 to 464.09 ms. The clustered vector file grew
+22.3% and median decoded QZT bytes rose 2.0%. Both configurations missed
+questions 26 and 39 and agreed on the first matching rank for all 40.
+The scored spans alone covered 87.5% of labels. The 95% result measures
+the wider citations on this fixed regression panel.
+
+A second check rotated three warmed processes over 127 earlier
+questions once each. All three covered 121/127 citations, including
+39/40 on each of the older 40-question panels. The full reader
+matched all responses from `e5e3c6d` after removing the new telemetry.
+These are known questions. Neither panel establishes general recall.
+
+| 127 development questions | Median (ms) | p95 (ms) |
+| --- | ---: | ---: |
+| Previous full reader (`e5e3c6d`) | 239.05 | 366.28 |
+| Current full reader | 222.56 | 390.35 |
+| Current clustered reader | 187.21 | 279.78 |
+
+The default full reader had a lower median but a higher p95 than
+the previous build. The clustered reader reduced both on this panel.
+
+An earlier unmerged prototype selected original-order pages with
+eight-row summaries. Its paired median rose from 279.75 to 297.00 ms.
+In development, taking a fifth of the new clustered pages lost two
+of 121 known hits. Cutting the dense shortlist to ten when lexical
+slots were full lost four. Neither policy shipped. The first paired
+clustered build used a single reader. Its median fell from 307.90 to
+284.17 ms, but its p95 rose from 472.92 to 526.49 ms. This failed the
+latency check. The next build moved verified positional reads to the
+scoring workers. Its median fell from 280.18 to 268.35 ms and its p95
+rose from 349.76 to 365.18 ms. Both runs preserved 38/40 citations.
+An attempt with up to four concurrent lexical probes exceeded the
+256 MiB ceiling (288,325,632 bytes RSS). No latency result from that run
+qualifies. With two lexical workers and prefetch disabled for wide
+chunks, the paired test passed but the clustered reader was slower than
+`e5e3c6d` on 127 development queries (277.32 vs 251.43 ms median).
+Restoring prefetch alone produced no valid report when the harness
+failed at session teardown. The final build instead trims the QZT
+output ranges, retains the original prefetch limits and uses at
+most two lexical workers in both layouts. Compare paired measurements
+within a run because host load varies.
+
+### Public document retrieval benchmark
+
+The [BEIR SciFact test set](https://github.com/beir-cellar/beir) provides
+5,183 documents, 300 test queries and 339 positive judgments. Use Python
+3.11+ and the same local encoder as above. Supply the official
+[scifact.zip](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip)
+and an existing private scratch directory. The script checks the ZIP
+digest and builds its own temporary archive and indexes.
+
+```sh
+python3 -B scripts/bench-scifact.py "$mp" "$SCIFACT_ZIP" "$WORK"
+```
+
+The adapter concatenates title, newline, abstract and two newlines in
+corpus order. It requests up to 20 passages and assigns each to the
+document with the largest byte overlap with the scored span, preferring
+the earlier document on ties. Deduplicate in rank order. A wider citation
+alone earns no credit. Recall@5 averages the fraction of relevant documents
+retrieved per query. nDCG@10 uses binary gains and log-base-two discount.
+Each configuration warms up on the first query, then runs every query once
+in alternating order. Latency includes the JSON exchange. Mapping and
+checking the quotations against the original corpus happen outside the timer.
+These document metrics and the Wikipedia citation metric use different
+units and labels. Report them separately.
+
+On the 7,788,747-byte SciFact text stream both configurations used
+Potion and QZI. The selector read 16 of 32 pages and opened 34,124
+bytes of directory data once. The original layout read all three pages.
+Both fit in a small working set. Vector reads fell 42.1%, but the
+median fell just 0.8%, p95 rose 1.4% and document recall fell by 0.67
+percentage points. There is no evidence of a substantial speedup on
+this corpus. The same test set was also used during development.
+These are descriptive results without a statistical significance claim.
+
+| Metric over 300 test queries | Full vector scan | Clustered pages |
+| --- | ---: | ---: |
+| Document Recall@5 | 0.6692 | 0.6625 |
+| nDCG@10 | 0.5983 | 0.5954 |
+| Median vector bytes per query | 1,065,156 | 616,221.5 |
+| Warm median / p95 (ms) | 40.11 / 48.24 | 39.78 / 48.90 |
 
 ## Shared batch decoding on 1.18 GB
 
