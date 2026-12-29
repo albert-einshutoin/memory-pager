@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1] / "eval" / "archive"
 PANELS = {
     "independent": "45447940c4698f263e67f23b8f0e8f5dcac0673cfc9d99d631a0dedfbc67b694",
     "replication": "c16b63238bce2b2e5183ff6373b25eb30795cf49250f3b3ad175df7a84fc752b",
+    "disk-qzi": "28d533f575376c6ff263dac3422865126bfe9163c4ca84bc9b250c7f21634209",
 }
 
 
@@ -35,7 +36,8 @@ def load_cases(path, digest=None):
     return cases
 
 
-def check(reply, case, source, args):
+def check(reply, case, source, args, root=None):
+    require(reply.get("qzi_root_blake3") == root, "unexpected QZI root")
     start, end, _ = case
     require(reply["catalog_blake3"] == args.catalog and reply["index_blake3"] == args.index
             and reply["embedder"] == "potion-base-8M" and reply["approximate"], "wrong snapshot or model")
@@ -66,14 +68,17 @@ def report(results):
 
 
 @contextmanager
-def session(args, source, binary, sets, summary):
+def session(args, source, binary, sets, summary, root):
     command = [binary, "--store", args.store, "--expected-catalog-blake3", args.catalog,
                "archive", "semantic", "--index-blake3", args.index]
+    if root:
+        command.extend(["--qzi-root-blake3", root])
+        summary["qzi_root_blake3"] = root
     cold, latencies, expected, results = [], [], {}, {}
     probe = next(iter(sets.values()))[0]
     for _ in range(3):
         line = archive["measure"]([*command, probe[2]], cold)
-        check(json.loads(line), probe, source, args)
+        check(json.loads(line), probe, source, args, root)
         require(expected.setdefault(probe, line) == line, "cold result changed")
 
     # Warm the process, then time one complete request and response at a time.
@@ -87,7 +92,7 @@ def session(args, source, binary, sets, summary):
             elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
             require(line.endswith(b"\n"), "incomplete response")
             require(expected.setdefault(case, line) == line, "repeat result changed")
-            results[case] = check(json.loads(line), case, source, args)
+            results[case] = check(json.loads(line), case, source, args, root)
             if timed:
                 latencies.append(elapsed_ms)
 
@@ -118,8 +123,10 @@ def run(args, source, sets, *binaries):
     cases = [case for group in sets.values() for case in group]
     summaries = [{} for _ in binaries]
     with ExitStack() as stack:
-        clients = [stack.enter_context(session(args, source, binary, sets, summary))
-                   for binary, summary in zip(binaries, summaries)]
+        # Only the candidate (last process) receives the optional directory pin.
+        roots = [None] * (len(binaries) - 1) + [args.qzi_root_blake3]
+        clients = [stack.enter_context(session(args, source, binary, sets, summary, root))
+                   for binary, summary, root in zip(binaries, summaries, roots, strict=True)]
         # Pair each question on the same host without overlapping work.
         # Balance first access to cached files across the two processes.
         for order in (cases, reversed(cases), cases):
@@ -161,10 +168,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "corpus", "store", "catalog", "index"):
         parser.add_argument(arg)
+    parser.add_argument("--qzi-root-blake3", help="pin the candidate's optional disk QZI")
     parser.add_argument("--compare", metavar="BASELINE",
-                        help="compare the baseline and candidate on the final replication panel")
+                        help="compare on a frozen panel (default: replication)")
     parser.add_argument("--panel", choices=PANELS, help="select a frozen panel with --compare")
     arguments = parser.parse_args()
+    if arguments.panel == "disk-qzi" and not arguments.qzi_root_blake3:
+        parser.error("disk-qzi requires --qzi-root-blake3")
     if arguments.panel and not arguments.compare:
         parser.error("--panel requires --compare")
     with open(arguments.corpus, "rb") as corpus:

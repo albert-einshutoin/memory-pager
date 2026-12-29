@@ -8,10 +8,12 @@ use crate::{
 };
 mod decode;
 mod index;
+mod qzi;
 mod recovery;
 mod semantic;
 use decode::Reads;
 use index::Index;
+pub use qzi::QziReceipt;
 use qzt::{QztFileReader, QztFileWriter};
 pub use semantic::{SemanticHit, SemanticIndex, SemanticReceipt, SemanticSearch};
 use serde::{Deserialize, Serialize};
@@ -353,8 +355,18 @@ impl Archive {
     }
 
     fn from_manifest(dir: &Path, manifest: Manifest, digest: [u8; 32]) -> Result<Self> {
-        let count = blocks(manifest.bytes)?;
         let (file, size) = regular(&dir.join(QZT_FILE))?;
+        Self::from_source(dir, manifest, digest, file, size)
+    }
+
+    fn from_source(
+        dir: &Path,
+        manifest: Manifest,
+        digest: [u8; 32],
+        file: File,
+        size: u64,
+    ) -> Result<Self> {
+        let count = blocks(manifest.bytes)?;
         let source = Self::checked_source(file, size, &manifest)?;
         let peak = source
             .skeleton_details()

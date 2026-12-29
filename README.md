@@ -108,6 +108,25 @@ explains the optional English model, Japanese alternatives and measurements.
 The returned ranges verify the source bytes. Check whether they support
 the answer. Ranking is approximate.
 
+### Add disk QZI to an existing semantic archive
+
+For additional clues from names, marked subjects and unsegmented CJK
+text, build an optional disk index alongside the current vector file.
+Check the [space and file descriptor limits](docs/eval/archive.md#disk-qzi)
+first. Protect the index and scratch space like the original text.
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive index-qzi
+```
+
+Save the returned `qzi_root_blake3` outside the store as `qzi_pin`.
+Only queries that specify the pin use QZI. Errors on that path stop the search.
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive semantic --index-blake3 "$semantic_pin" --qzi-root-blake3 "$qzi_pin" 'Which task completed?'
+```
+
 ## Local semantic search
 
 For Apple Silicon use `cargo build --release --locked --features accelerate --bins`.

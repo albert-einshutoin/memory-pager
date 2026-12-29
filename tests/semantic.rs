@@ -330,7 +330,7 @@ fn phrase_reaches_a_distant_block_and_preserves_the_paragraph_start() {
     // Every block has both terms and every nonempty vector ties. Only
     // the final block has the phrase. Its subject crosses the grid cut.
     let mut raw = vec![b' '; 25 * 65536];
-    for block in raw.chunks_exact_mut(65536) {
+    for block in raw.as_chunks_mut::<65536>().0 {
         block[..16].copy_from_slice(b"amber and lagoon");
     }
     let start = 24 * 65536 + 380;
@@ -359,7 +359,7 @@ fn rank_the_prefix_before_the_first_grid_row_of_a_selected_block() {
     // distant clue beyond the bitmap lookahead selects block 13.
     let mut raw = vec![b' '; 14 * 65536];
     raw[..65536].fill(b'x');
-    for block in raw.chunks_exact_mut(65536).skip(1) {
+    for block in raw.as_chunks_mut::<65536>().0.iter_mut().skip(1) {
         block[..12].copy_from_slice(b"amber lagoon");
     }
     let start = 13 * 65536;
@@ -377,4 +377,121 @@ fn rank_the_prefix_before_the_first_grid_row_of_a_selected_block() {
             .iter()
             .any(|hit| hit.passage_offset == start as u64)
     );
+}
+
+#[test]
+fn pinned_qzi_finds_short_and_unsegmented_clues_and_rejects_damage() {
+    // A disk QZI build needs 129 open files. Keep CLI and library coverage
+    // together so concurrent test threads don't multiply this requirement.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("store");
+    let src = temp.path().join("source");
+    let text = format!(
+        "{}\nXYZ opened in July.\n風見鶏は屋根にある。\n",
+        "x".repeat(24 * 65536)
+    );
+    fs::write(&src, &text).unwrap();
+    let catalog = Archive::build(&src, &dir).unwrap().catalog_digest();
+    let pin = evidence::from_hex(&catalog).unwrap();
+    let model = model();
+    let vectors = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&vectors.index_blake3).unwrap();
+    let open = || SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    // Every document vector ties, well outside the dense shortlist.
+    assert!(
+        !open().search("XYZ", 1).unwrap().hits[0]
+            .text
+            .contains("XYZ")
+    );
+    let cli = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_memory-pager"));
+        c.arg("--store").arg(&dir).arg("archive");
+        c
+    };
+    assert!(!cli().arg("index-qzi").output().unwrap().status.success());
+    let built = cli()
+        .args(["index-qzi", "--expected-catalog-blake3", &catalog])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    let root = receipt["qzi_root_blake3"].as_str().unwrap();
+    assert_eq!(receipt["catalog_blake3"], catalog);
+    assert_eq!(Archive::index_qzi(&dir, pin).unwrap().qzi_root_blake3, root);
+    let root_bytes = evidence::from_hex(root).unwrap();
+    let index = open().with_qzi(root_bytes).unwrap();
+    for (query, answer) in [("XYZ", "XYZ opened"), ("風見鶏の場所", "風見鶏は屋根")] {
+        let result = index.search(query, 1).unwrap();
+        assert_eq!(result.qzi_root_blake3.as_deref(), Some(root));
+        assert!(result.work.decoded_bytes < text.len() as u64);
+        let hit = &result.hits[0];
+        assert!(hit.text.contains(answer));
+        assert_eq!(
+            hit.text.as_bytes(),
+            &text.as_bytes()[usize::try_from(hit.offset).unwrap()..][..hit.length]
+        );
+    }
+    // The two-scalar, single-scalar and long inputs don't fit the QZI API.
+    for q in ["猫", "風見", &"x".repeat(257)] {
+        index.search(q, 1).unwrap();
+    }
+    check_cli_qzi(&dir, &catalog, root);
+    let path = dir.join(format!("trigrams-{root}.qzi"));
+    let wrong = dir.join(format!("trigrams-{}.qzi", "00".repeat(32)));
+    fs::copy(&path, wrong).unwrap();
+    assert!(open().with_qzi([0; 32]).is_err());
+    // Keep the directory valid and damage all posting buckets in place.
+    let mut bytes = fs::read(&path).unwrap();
+    for byte in &mut bytes[655_456..] {
+        *byte ^= 1;
+    }
+    fs::write(&path, &bytes).unwrap();
+    assert!(index.search("XYZ", 5).is_err());
+    assert!(
+        open()
+            .with_qzi(root_bytes)
+            .unwrap()
+            .search("風見鶏の場所", 1)
+            .is_err()
+    );
+    assert!(Archive::index_qzi(&dir, pin).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        Archive::open(&dir, Some(pin)).unwrap().catalog_digest(),
+        catalog
+    );
+}
+
+fn check_cli_qzi(dir: &std::path::Path, catalog: &str, root: &str) {
+    let pin = evidence::from_hex(catalog).unwrap();
+    let vectors = Archive::index_semantic(dir, pin, &HashEmbedder::new()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+        .arg("--store")
+        .arg(dir)
+        .args([
+            "archive",
+            "semantic",
+            "--expected-catalog-blake3",
+            catalog,
+            "--index-blake3",
+            &vectors.index_blake3,
+            "--embedder",
+            HashEmbedder::NAME,
+            "--qzi-root-blake3",
+            root,
+            "XYZ",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["qzi_root_blake3"], root);
 }

@@ -1,4 +1,4 @@
-# Large UTF-8 files with QZT pre.9
+# Large UTF-8 files with QZT
 
 Use `memory-pager --store DIR archive build FILE` for one stable regular
 UTF-8 file between 1 byte and 2 GiB. Keep the input and archive in private
@@ -63,9 +63,10 @@ still defaults to ruri-v3-130m.
   1–20, default 5. A failed request ends the session.
 - The search streams and authenticates every quantized row. It retains
   the top 20 approximate dot products and the best score per 64 KiB
-  block. One concurrent worker probes the authenticated bitmap index
-  for up to 16 more blocks. Both reads finish before QZT decoding.
-  Probes use the longest 16 distinct alphanumeric runs of at least four
+  block. A worker scores the same bytes the reader hashes with at most
+  two 8,192-row pages in flight. A second worker probes the authenticated
+  lexical indexes for up to 16 more blocks. All workers finish before
+  QZT decoding. Without disk QZI, probes use the longest 16 distinct alphanumeric runs of at least four
   bytes and the longest 16 distinct adjacent pairs joined with a space
   of at least seven bytes total. These case-sensitive hints can collide.
   A probe matching more than half the blocks (rounded up) has no vote.
@@ -97,6 +98,48 @@ still defaults to ruri-v3-130m.
   markup or instructions. Treat it as untrusted text. The result is
   approximate even when every vector is checked. For complete literal
   matches use `archive search --all` or `archive batch`.
+
+## Disk QZI
+
+QZT revision `fdb9aeb` adds the [disk QZI API](https://github.com/albert-einshutoin/qzt/blob/fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9/docs/disk-qzi.md)
+after pre.9. It can add lexical hints to a semantic archive without
+rebuilding vectors, migrating the catalog or changing exact searches.
+
+1. Run `memory-pager --store DIR --expected-catalog-blake3 PIN archive index-qzi`
+   in a private stable directory. QZT checks the original stream while
+   building in a temporary subdirectory. The existing writer lock, source
+   identity and catalog checks cover publication. Memory Pager checks
+   the file length, QZT binding and every bucket before publishing
+   `trigrams-<qzi_root_blake3>.qzi`. An existing file must be byte-identical.
+2. Keep the returned `qzi_root_blake3` outside the archive. It hashes the
+   655,456-byte `QZIDSK01` prefix including the bucket hashes. A trusted
+   build is required because a producer could omit occurrences. Treat
+   temporary files, trigrams and positions as sensitive source data.
+3. Add `--qzi-root-blake3 HEX` to `archive semantic` alongside the vector
+   pin. The response echoes the root. The reader authenticates the prefix
+   once and QZT validates every bucket used. A missing or mismatched file,
+   a corrupt accessed bucket or an exhausted budget fails the request.
+   Omit this option to use bitmap and vector search alone.
+
+The builder needs 129 file descriptors plus process and reader overhead.
+Allow space beside the archive for up to 8 GiB of scratch files and a
+final index of up to 4 GiB. Vocabulary skew can reach upstream partition
+or bucket limits earlier. The Memory Pager archive limit remains 2 GiB.
+The index is case-sensitive. Three-scalar probes use posting lists,
+longer probes up to 256 bytes use candidate start blocks. Both operations
+read only QZI. For probes of four bytes or more the bitmap also has to
+agree. Terms outside QZI limits can contribute bitmap votes when at least
+four bytes long. Neither index proves a match.
+
+With QZI the minimum word length is three bytes. The additional probes
+cover up to 16 consecutive CJK triples and 24 possible subjects marked
+with Markdown or wikitext strong emphasis. Subjects come from title-cased
+words or adjacent pairs and runs of capitalized or numeric words, sorted
+longest first within 3–96 bytes. Up to four of the 16 lexical slots go to
+subject votes, then up to four to remaining single-word and subject votes.
+Pairs and vector rank inform the remaining selections. All 20 dense
+candidates remain eligible. Quoted bytes still require QZT and catalog
+block verification. The approximate rank can improve or regress by query.
 
 ## Recover from a trusted QZT
 
@@ -192,7 +235,7 @@ chunks on decode. Each block must also pass its catalog hash check before
 matching, including when its bytes came from a retained tail. The window
 moves forward across stripe boundaries so even a dense search that selects
 every block decodes each chunk at most once. The implementation depends on
-the chunk table exposed by the pinned QZT pre.9 reader's
+the chunk table exposed by the pinned QZT reader's
 `skeleton_details()`. Recheck this unstable interface when upgrading QZT.
 
 For exhaustive searches with at least 32 candidate blocks in a stripe,
@@ -434,7 +477,7 @@ development data and froze the [replication](../../eval/archive/replication.tsv)
 in `575fa29` before the next change. Its labels occupy separate 64 KiB
 blocks from the first 40 and all 47 earlier examples. We used the initial
 misses to develop verified subject matching. No result from the replication
-informed the final ranking.
+informed that candidate. Both panels were later used in disk QZI development.
 
 | Replication on 40 questions | Cited @1 | Cited @5 | Scored span @5 | Citation MRR@5 |
 | --- | ---: | ---: | ---: | ---: |
@@ -485,6 +528,89 @@ flag the harness evaluates the original 47 examples only. Both panels are
 now known. Future changes informed by either need fresh evaluation data.
 The samples measure English evidence retrieval in the same collection.
 Neither panel estimates recall on unstructured private data or other languages.
+
+### Disk QZI comparison on 1.18 GB
+
+We froze a [new 40-question panel](../../eval/archive/disk-qzi.tsv)
+before changing retrieval. It shares no labeled 64 KiB block with
+the 127 existing questions. See the [sampling and pass criteria](../../eval/archive/independent.md#disk-qzi-evaluation).
+This is an in-house English Wikipedia test with labels written by the
+developer. It cannot establish a population recall of 95% or predict
+large-scale Japanese results.
+
+The previous pushed build was `7db6aff` (code at `5964eef`). The local
+candidate used QZT `fdb9aeb`, optional QZI hints and concurrent vector
+scoring. Its release binary SHA-256 was
+`923dc659ffb4c4fd8b3993a042acaa6006fa4daa2905f0c0ad4088f49d3ec9e3`.
+Both used Rust 1.96.0, the Accelerate feature, six Rayon threads, the
+same local Potion model, catalog and vector pins. The raw byte oracle
+was streamed to disk from the original QZT and checked against the
+independent SHA-256 above. Only the harness consulted the oracle.
+
+| Metric | Previous | Candidate with QZI |
+| --- | ---: | ---: |
+| Top citation contains full label | 36/40 | 36/40 |
+| Any top-five citation contains full label | 38/40 | 38/40 |
+| Any top-five scored passage contains full label | 35/40 | 35/40 |
+| Warm median / p95 over 120 calls (ms) | 343.98 / 518.87 | 321.22 / 476.80 |
+| Slowest warm call (ms) | 1,608.83 | 1,925.76 |
+| Warm peak process RSS (MiB) | 164.23 | 168.92 |
+| Median / max QZT bytes decoded | 102,744,604 / 138,396,514 | 104,841,866 / 146,777,255 |
+| Three fresh processes, median wall time (ms) | 443.05 | 474.45 |
+| Three fresh processes, median CPU time (ms) | 405.93 | 661.27 |
+
+Both builds missed questions 26 (Spain's Council of State) and 39
+(Edward II). Questions 19 and 40 ranked second on both. All others
+ranked first. Every returned quotation matched the original bytes.
+Repeated requests produced identical responses per binary. The candidate
+met the recall, warm median, warm p95, partial decoding and memory gates.
+The new panel showed no accuracy gain. The warm median and p95 fell
+6.6% and 8.1% for the combined change. Fresh process time, CPU cost,
+worst latency and decoded bytes increased.
+
+Indexing took 36.88 s and 107.56 MiB peak process RSS, including the
+publication checks. QZI contained 1,085,450 distinct trigrams and
+164,964,722 postings. Temporary partitions used 1,979,576,664 bytes.
+The extra index occupied 194,213,826 bytes (16.44% of source). All
+archive files together occupied 903,419,151 bytes (76.49%). The QZT,
+catalog, bitmap and vectors remained byte-identical. Another construction
+produced identical QZI bytes. The directory root was
+`6f1a10182382d3d7d34e11200fb0a9c459af02dcf821f226f9f3a02aeba35fb6`.
+
+With the same inputs as above, set `BASE` to the previous pushed release
+binary and save the QZI receipt's root as `ROOT` outside the store.
+
+```sh
+"$mp" --store "$STORE" --expected-catalog-blake3 "$PIN" archive index-qzi
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$SEMANTIC_PIN" \
+  --compare "$BASE" --panel disk-qzi --qzi-root-blake3 "$ROOT"
+```
+
+### Regression checks after enabling QZI
+
+In one untimed pass over all 127 known questions, the default path
+returned the same JSON bytes as the previous pushed binary for every
+question. With QZI, 121 of 127 citations covered their labels, up from
+118. The first 47 questions stayed at 43 hits, gaining Pope Innocent I
+and losing the Morphy number. The two older 40-question sets rose from
+38 to 39 and 37 to 39. QZI recovered California, John Horton Conway
+and the exit poll. These are development results.
+
+To isolate the cost of the optional index, we also paired the **same**
+new binary with and without QZI on the known replication questions,
+120 requests per configuration. The two additional hits came with
+a warm median of 307.58 versus 302.60 ms and a p95 of 365.06 versus
+360.73 ms. Peak RSS was 157.58 versus 151.58 MiB. The harness returned
+a failure on this secondary comparison because both latency measures
+increased. The faster result against the previous pushed build includes
+concurrent vector scoring. QZI remains opt-in. To reproduce this check
+use `--compare "$mp" --panel replication --qzi-root-blake3 "$ROOT"`.
+
+After the dependency change, a separate check of the 13 literal probes
+on the imported QZT matched all 3,332,822 overlapping start offsets
+and lengths against a streaming reference. Five 512-byte partial reads
+also matched the reference. This exhaustive batch touched all 282 chunks
+once. A query can decode the entire stream in bounded memory.
 
 ## Shared batch decoding on 1.18 GB
 

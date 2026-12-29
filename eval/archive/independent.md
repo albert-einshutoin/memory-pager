@@ -45,3 +45,25 @@ thresholds. Move each starting point to the first quarter of its stratum.
 Skip 64 KiB blocks containing any previous gold label. This advances
 question 17 to the next eligible block. Require 38/40 on the replication
 alone. Report the first panel separately even if the replication passes.
+
+## Disk QZI evaluation
+
+The earlier replication also scored 37/40. Both panels and the earlier
+47 cases are now development data. For the disk QZI integration we froze
+[disk-qzi.tsv](disk-qzi.tsv) locally before retrieval changes, recording
+SHA-256 `28d533f575376c6ff263dac3422865126bfe9163c4ca84bc9b250c7f21634209`.
+Use the same 40 strata and patterns, starting three quarters of the way
+through each stratum, at floor(size × (4i + 3) / 160) for zero-based i.
+The space and pipe filters use the first 215 bytes. Exclude previous
+gold blocks. The harness checks every block touched by all 40 spans
+against all 127 prior cases and against each other. Questions and gold
+prefixes were written by the same developer, with no retrieval on this
+panel during tuning. This is a new same-corpus holdout, not a blind
+third-party assessment.
+
+Compare the previous pushed candidate (`7db6aff`, code at `5964eef`)
+with the new QZI-enabled release binary on the same catalog, vector
+index and local model. Run the frozen candidate once through the paired
+protocol above using `--compare BASE --panel disk-qzi --qzi-root-blake3 ROOT`.
+Keep the same 38/40, latency, byte verification, partial decode and RSS
+gates. Report any misses, including cases where the baseline succeeded.

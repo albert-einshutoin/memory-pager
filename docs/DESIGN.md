@@ -19,7 +19,7 @@ The test-only hash embedder works in both. No subprocess is needed for
 verification. The [MIT license](../LICENSE) covers this project.
 
 Cargo pins `qzt` and `qzt-onecomp-conditions` to the same Git revision,
-`632826411bc00aeccdbb906cd6221c874a27ebaf` (QZT 0.1.0-pre.9).
+`fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9` (QZT after 0.1.0-pre.9, disk QZI).
 Update both pins together. Recheck the old-store migration, chunk crossings,
 verified reads and sampler outputs on a bump. The evaluation harness uses
 the shared corpus loader, sampler and SHA-256 implementation.
@@ -71,6 +71,12 @@ from verified blocks. `SemanticIndex::open` needs the original catalog pin,
 the trusted index digest and the same encoder. Each search authenticates
 the vector rows and verifies returned QZT ranges. Only the ordinary
 document store uses the ruri-specific CJK and evidence thresholds.
+
+`Archive::index_qzi` optionally adds a disk QZI with its own trusted
+directory digest. `SemanticIndex::with_qzi` checks the pinned directory
+and QZT binding before enabling trigram hints. Index hits only guide
+candidate selection. The same verification and ranking code handles
+all selected blocks. See [disk QZI](eval/archive.md#disk-qzi).
 
 ## 4. Store and evidence
 

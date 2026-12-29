@@ -1,8 +1,9 @@
 //! Optional, content-addressed vector sidecar. Rows have implicit source
 //! offsets. Trust the caller's digest, never a digest read from the store.
+use super::qzi::Hints;
 use super::{
-    Archive, BLOCK, Error, NamedTempFile, Path, Publication, Reads, Result, Window, Work, blake3,
-    io_at, position, read_catalog, regular, to_hex,
+    Archive, BLOCK, Error, NamedTempFile, Path, Reads, Result, Window, Work, blake3, io_at,
+    position, regular, to_hex,
 };
 use crate::lexical::{Bm25, tokenize};
 use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
@@ -135,17 +136,8 @@ impl Archive {
         pin: [u8; 32],
         model: &dyn Embedder,
     ) -> Result<SemanticReceipt> {
-        let mut tx = Publication::new(dir, false)?;
-        let qzt = dir.join(super::QZT_FILE);
-        let (source, _) = regular(&qzt)?;
-        let expected = super::recovery::digest(&source)?;
-        let original = same_file::Handle::from_file(source).map_err(io_at(&qzt))?;
-        let archive = Self::open(dir, Some(pin))?;
-        let current = || {
-            super::recovery::check_file(&regular(&qzt)?.0, expected)?;
-            read_catalog(dir, Some(pin))?;
-            super::super::check_identity(&qzt, &original)
-        };
+        let build = super::recovery::Derived::new(dir, pin)?;
+        let archive = &build.archive;
         let size = position(archive.source_bytes())?;
         let count = rows(size);
         let mut tmp = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
@@ -155,10 +147,10 @@ impl Archive {
             digest.update(data);
             out.write_all(data).map_err(io_at(dir))
         };
-        write(&header(&archive, model)?)?;
+        write(&header(archive, model)?)?;
         let mut window = Window::default();
         let mut empty_rows = 0;
-        Reads::stripe(&archive, &[], 0, false, |reads| {
+        Reads::stripe(archive, &[], 0, false, |reads| {
             for first in (0..count).step_by(BATCH) {
                 let stop = count.min(first + BATCH);
                 let start = first * STEP;
@@ -179,20 +171,7 @@ impl Archive {
         out.flush().map_err(io_at(dir))?;
         drop(out);
         let digest = *digest.finalize().as_bytes();
-        let file = name(&digest);
-        let path = dir.join(&file);
-        super::recovery::check_file(tmp.as_file(), digest)?;
-        if path.try_exists().map_err(io_at(&path))? {
-            super::recovery::check_file(&regular(&path)?.0, digest)?;
-            current()?;
-        } else {
-            tx.publish_checked(&file, tmp, false, current)?;
-            tx.created.clear();
-            #[cfg(unix)]
-            std::fs::File::open(dir)
-                .and_then(|d| d.sync_all())
-                .map_err(io_at(dir))?;
-        }
+        build.publish(&name(&digest), tmp, digest)?;
         Ok(SemanticReceipt {
             catalog_blake3: to_hex(&pin),
             index_blake3: to_hex(&digest),
@@ -233,6 +212,8 @@ pub struct SemanticSearch {
     pub catalog_blake3: String,
     pub index_blake3: String,
     pub embedder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qzi_root_blake3: Option<String>,
     pub approximate: bool,
     pub rows: usize,
     pub candidates: usize,
@@ -247,6 +228,7 @@ pub struct SemanticIndex<'a> {
     path: PathBuf,
     digest: [u8; 32],
     header: Vec<u8>,
+    qzi: Option<Hints>,
 }
 
 // Precompute four dot-product contributions per byte. Even for 1024
@@ -269,6 +251,31 @@ fn scores(query: &[f32]) -> Vec<[i32; 256]> {
         .collect()
 }
 
+fn score_pages(
+    pages: impl IntoIterator<Item = (usize, Vec<u8>)>,
+    table: &[[i32; 256]],
+    peaks: &mut [i32],
+) -> BinaryHeap<(Reverse<i32>, usize)> {
+    let mut best = BinaryHeap::with_capacity(DENSE + 1);
+    for (first, page) in pages {
+        for (i, row) in page.chunks_exact(table.len()).enumerate() {
+            if row.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let score: i32 = row.iter().zip(table).map(|(&b, t)| t[b as usize]).sum();
+            let peak = &mut peaks[(first + i) * STEP / BLOCK];
+            *peak = (*peak).max(score);
+            let key = (Reverse(score), first + i);
+            if best.len() < DENSE {
+                best.push(key);
+            } else if key < best.peek().copied().expect("full heap") {
+                *best.peek_mut().expect("full heap") = key;
+            }
+        }
+    }
+    best
+}
+
 impl<'a> SemanticIndex<'a> {
     /// Open the pinned archive. Authenticate the sidecar as each query consumes it.
     pub fn open(
@@ -284,7 +291,18 @@ impl<'a> SemanticIndex<'a> {
             model,
             path: dir.join(name(&digest)),
             digest,
+            qzi: None,
         })
+    }
+
+    /// Add lexical hints from a separately pinned QZI on this same archive.
+    pub fn with_qzi(mut self, root: [u8; 32]) -> Result<Self> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| Error::Invalid("missing archive directory".into()))?;
+        self.qzi = Some(Hints::open(dir, &self.archive, root)?);
+        Ok(self)
     }
 
     fn shortlist(&self, query: &[f32], count: usize, peaks: &mut [i32]) -> Result<Vec<usize>> {
@@ -304,27 +322,29 @@ impl<'a> SemanticIndex<'a> {
         }
         let mut digest = blake3::Hasher::new();
         digest.update(&data);
-        let mut best = BinaryHeap::with_capacity(DENSE + 1);
-        data.resize(PAGE * width, 0);
-        for first in (0..count).step_by(PAGE) {
-            let page = &mut data[..(count - first).min(PAGE) * width];
-            file.read_exact(page).map_err(io_at(&self.path))?;
-            digest.update(page);
-            for (i, row) in page.chunks_exact(width).enumerate() {
-                if row.iter().all(|b| *b == 0) {
-                    continue;
-                }
-                let score: i32 = row.iter().zip(&table).map(|(&b, t)| t[b as usize]).sum();
-                let peak = &mut peaks[(first + i) * STEP / BLOCK];
-                *peak = (*peak).max(score);
-                let key = (Reverse(score), first + i);
-                if best.len() < DENSE {
-                    best.push(key);
-                } else if key < best.peek().copied().expect("full heap") {
-                    *best.peek_mut().expect("full heap") = key;
-                }
-            }
-        }
+        // Hash and score the same bytes. A rendezvous keeps at most two
+        // pages live, even when the reader outruns the scoring worker.
+        let best = std::thread::scope(|scope| -> Result<_> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(0);
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || score_pages(rx, &table, peaks))
+                .map_err(io_at("vector scoring"))?;
+            let sent = (0..count).step_by(PAGE).try_for_each(|first| {
+                let mut page = vec![0; (count - first).min(PAGE) * width];
+                file.read_exact(&mut page).map_err(io_at(&self.path))?;
+                digest.update(&page);
+                tx.send((first, page))
+                    .map_err(|_| Error::Invalid("vector scoring stopped".into()))
+            });
+            // Close even on read failure, and join even on send failure.
+            // Otherwise scope would propagate the worker panic itself.
+            drop(tx);
+            let best = worker
+                .join()
+                .map_err(|_| Error::Invalid("vector scoring failed".into()))?;
+            sent?;
+            Ok(best)
+        })?;
         if digest.finalize().as_bytes() != &self.digest {
             return Err(Error::Invalid("semantic index checksum mismatch".into()));
         }
@@ -372,18 +392,19 @@ impl<'a> SemanticIndex<'a> {
         let size = position(self.archive.source_bytes())?;
         let count = rows(size);
         let mut peaks = vec![i32::MIN; super::blocks(self.archive.source_bytes())?];
-        // Probe the bitmap index while streaming the independent vector
-        // file. Join before decoding so only one QZT window is resident.
+        // Probe the lexical indexes while streaming the vector file.
+        // Join before decoding so only one QZT window is resident.
         let index = &self.archive.index;
         let n = peaks.len();
+        let qzi = self.qzi.as_ref();
         let (offsets, (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
             let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, || hints(index, n, query))
-                .map_err(io_at("archive bitmap probe"))?;
+                .spawn_scoped(scope, || hints(index, qzi, n, query))
+                .map_err(io_at("archive lexical probe"))?;
             let offsets = self.shortlist(&q[0], count, &mut peaks);
             let hints = worker
                 .join()
-                .map_err(|_| Error::Invalid("bitmap probe failed".into()))?;
+                .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
             Ok((offsets?, hints?))
         })?;
         let mut window = Window::default();
@@ -413,6 +434,7 @@ impl<'a> SemanticIndex<'a> {
             catalog_blake3: self.archive.catalog_digest(),
             index_blake3: to_hex(&self.digest),
             embedder: self.model.info().name.clone(),
+            qzi_root_blake3: qzi.map(|h| to_hex(&h.root)),
             approximate: true,
             rows: count,
             candidates,
@@ -523,10 +545,12 @@ impl<'a> SemanticIndex<'a> {
     }
 }
 
+const MARKERS: [&str; 2] = ["'''", "**"];
+
 // Strong emphasis at a line start often names the subject. Check whole
 // tokens in verified text. A bitmap collision earns no bonus.
 fn subject(query: &[String], text: &str) -> bool {
-    ["'''", "**"].into_iter().any(|marker| {
+    MARKERS.into_iter().any(|marker| {
         let Some((name, _)) = text
             .strip_prefix(marker)
             .and_then(|rest| rest.split_once(marker))
@@ -556,20 +580,43 @@ fn subject_requires_a_complete_ordered_phrase() {
     }
 }
 
-fn vote(index: &super::Index, votes: &mut [f64], term: &str) -> Result<()> {
-    let needle = super::Needle::new(index, term)?;
-    let mut probe = index.probe(&needle.keys);
-    let mut matching = Vec::new();
+fn vote(index: &super::Index, qzi: Option<&Hints>, votes: &mut [f64], term: &str) -> Result<()> {
     let count = votes.len();
-    let mut read = 0;
-    for base in (0..count).step_by(super::STRIPE) {
-        let bits = probe.candidates(base, &mut read)?;
-        for i in 0..(count - base).min(super::STRIPE) {
-            if bits[i / 8] & (1 << (i % 8)) != 0 {
-                matching.push(base + i);
+    // Four-byte signatures and collision-free trigrams have different
+    // false positives. Intersect them at the owning start block. Three
+    // ASCII bytes can only use QZI, long and two-scalar terms only bitmap.
+    let possible = qzi
+        .filter(|_| term.len() <= 256 && term.chars().nth(2).is_some())
+        .map(|h| h.blocks(term))
+        .transpose()?;
+    if possible.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
+    let matching = if term.len() < 4 {
+        let Some(ids) = possible else {
+            // A single three-byte character is too short for either index.
+            return Ok(());
+        };
+        ids
+    } else {
+        let needle = super::Needle::new(index, term)?;
+        let mut probe = index.probe(&needle.keys);
+        let mut matching = Vec::new();
+        let mut read = 0;
+        for base in (0..count).step_by(super::STRIPE) {
+            let bits = probe.candidates(base, &mut read)?;
+            for i in 0..(count - base).min(super::STRIPE) {
+                if bits[i / 8] & (1 << (i % 8)) != 0
+                    && possible
+                        .as_ref()
+                        .is_none_or(|ids| ids.binary_search(&(base + i)).is_ok())
+                {
+                    matching.push(base + i);
+                }
             }
         }
-    }
+        matching
+    };
     if !matching.is_empty() && matching.len() <= count.div_ceil(2) {
         let weight = ((count + 1) as f64 / matching.len() as f64).ln();
         for row in matching {
@@ -579,16 +626,49 @@ fn vote(index: &super::Index, votes: &mut [f64], term: &str) -> Result<()> {
     Ok(())
 }
 
+// Probe marked subjects before decoding so the article introducing a
+// name can compete with the many blocks merely mentioning it. Include
+// title-cased phrases, contiguous names and numeric subjects.
+fn subjects(words: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    for run in
+        words.split(|w| !w.starts_with(char::is_uppercase) && !w.starts_with(char::is_numeric))
+    {
+        if !run.is_empty() {
+            names.push(run.join(" "));
+        }
+    }
+    for width in 1..=2 {
+        for part in words.windows(width) {
+            let term = part.join(" ");
+            let mut chars = term.chars();
+            if let Some(first) = chars.next() {
+                names.push(format!("{}{}", first.to_uppercase(), chars.as_str()));
+            }
+        }
+    }
+    names.retain(|name| (3..=96).contains(&name.len()));
+    names.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    names.dedup();
+    names.truncate(24);
+    names
+}
+
 // Keep some single-word hints even if an incidental phrase dominates.
 // Case-sensitive probes can miss punctuation, variant casing or inflections.
-fn hints(index: &super::Index, count: usize, query: &str) -> Result<(Vec<f64>, Vec<usize>)> {
+fn hints(
+    index: &super::Index,
+    qzi: Option<&Hints>,
+    count: usize,
+    query: &str,
+) -> Result<(Vec<f64>, Vec<usize>)> {
     let mut votes = vec![0.; count];
     let mut selected = Vec::new();
     let words: Vec<_> = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    for (width, min_bytes) in [(1, 4), (2, 7)] {
+    for (width, min_bytes) in [(1, if qzi.is_some() { 3 } else { 4 }), (2, 7)] {
         let mut terms: Vec<_> = words
             .windows(width)
             .map(|w| w.join(" "))
@@ -597,10 +677,35 @@ fn hints(index: &super::Index, count: usize, query: &str) -> Result<(Vec<f64>, V
         terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         terms.dedup();
         for term in terms.into_iter().take(16) {
-            vote(index, &mut votes, &term)?;
+            vote(index, qzi, &mut votes, &term)?;
         }
         if width == 1 {
-            selected = strongest(&votes, 4);
+            if qzi.is_some() {
+                // CJK questions often have no spaces between the relevant
+                // name and the question ending. Sample overlapping triples.
+                let chars: Vec<_> = query.chars().collect();
+                for triple in chars
+                    .windows(3)
+                    .filter(|w| w.iter().all(|&c| crate::lexical::cjk(c)))
+                    .take(16)
+                {
+                    vote(index, qzi, &mut votes, &triple.iter().collect::<String>())?;
+                }
+                let mut titles = vec![0.; count];
+                for name in subjects(&words) {
+                    for marker in MARKERS {
+                        vote(index, qzi, &mut titles, &format!("{marker}{name}{marker}"))?;
+                    }
+                }
+                selected = strongest(&titles, 4);
+                for (vote, title) in votes.iter_mut().zip(titles) {
+                    *vote += title;
+                }
+            }
+            for &i in &selected {
+                votes[i] = 0.;
+            }
+            selected.extend(strongest(&votes, 4));
         }
     }
     Ok((votes, selected))

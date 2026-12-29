@@ -91,6 +91,27 @@ MEMORY_PAGER_BIN="$mp" scripts/fetch-model.sh potion-base-8M "$MEMORY_PAGER_MODE
 引用した原文のバイト列は検証済みです。順位は近似なので、質問の根拠になるかは原文を確認してください。
 [計測結果と検索の制約](docs/eval/archive.md#semantic-retrieval)も参照してください。
 
+### 既存の意味検索にディスク転置索引を追加する
+
+大きなアーカイブで固有名詞や空白のない日本語を探す場合、QZIで候補を絞れます。
+既存のベクトル索引を再利用できます。構築中は作業用ディスク領域と多数の
+ファイルを開ける環境が必要です。[容量と上限](docs/eval/archive.md#disk-qzi)を確認してください。
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive index-qzi
+```
+
+返された `qzi_root_blake3` をストアの外に保管し、`qzi_pin` に設定します。
+検索でこの値を指定するとQZIを使います。読んだ索引に破損があれば検索を中止します。
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive semantic --index-blake3 "$semantic_pin" --qzi-root-blake3 "$qzi_pin" 'Which task completed?'
+```
+
+QZIと作成途中のファイルには、原文に含まれる文字列や位置の情報が残ります。
+原文と同じアクセス制限を設けてください。
+
 ## 言い換えで探す
 
 Apple Silicon では `cargo build --release --locked --features accelerate --bins`、その他の環境では `cargo build --release --locked --bins` を先に実行します。
