@@ -1,5 +1,6 @@
 """Measure the pinned, local Wikipedia semantic archive. No model or corpus download."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import math
@@ -15,6 +16,7 @@ archive = runpy.run_path(str(Path(__file__).with_name("bench-archive.py")))
 require = archive["require"]
 SIZE = archive["SIZE"]
 ROOT = Path(__file__).resolve().parents[1] / "eval" / "archive"
+PANEL_SHA256 = "45447940c4698f263e67f23b8f0e8f5dcac0673cfc9d99d631a0dedfbc67b694"
 
 
 def load_cases(path):
@@ -50,22 +52,19 @@ def check(reply, case, source, args):
 def report(results):
     ranks, decoded = zip(*results)
     cited, scored = zip(*ranks)
-    return dict(questions=len(results), top1=cited.count(1), top5=sum(bool(r) for r in cited),
+    top5 = sum(bool(r) for r in cited)
+    return dict(questions=len(results), top1=cited.count(1), top5=top5, recall_at_5=top5/len(cited),
                 scored_top5=sum(bool(r) for r in scored), ranks=cited,
                 mrr5=statistics.mean(1/r if r else 0 for r in cited),
                 median_decoded_bytes=statistics.median(decoded), max_decoded_bytes=max(decoded))
 
 
-def run(args, source):
-    dev = load_cases(ROOT / "questions.tsv")
-    heldout = load_cases(ROOT / "heldout.tsv")
-    test = load_cases(ROOT / "test.tsv")
-    cases = dev + heldout + test
-    require(len(dev) == 23 and len(heldout) == 12 and len(test) == 12, "incomplete question set")
-    command = [args.binary, "--store", args.store, "--expected-catalog-blake3", args.catalog,
+@contextmanager
+def session(args, source, binary, sets, summary):
+    command = [binary, "--store", args.store, "--expected-catalog-blake3", args.catalog,
                "archive", "semantic", "--index-blake3", args.index]
     cold, latencies, expected, results = [], [], {}, {}
-    probe = cases[0]
+    probe = next(iter(sets.values()))[0]
     for _ in range(3):
         line = archive["measure"]([*command, probe[2]], cold)
         check(json.loads(line), probe, source, args)
@@ -73,21 +72,22 @@ def run(args, source):
 
     # Warm the process, then time one complete request and response at a time.
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        def send(case, timed):
+            request = json.dumps(case[2]).encode() + b"\n"
+            t0 = time.perf_counter_ns()
+            child.stdin.write(request)
+            child.stdin.flush()
+            line = child.stdout.readline(256 * 1024)
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+            require(line.endswith(b"\n"), "incomplete response")
+            require(expected.setdefault(case, line) == line, "repeat result changed")
+            results[case] = check(json.loads(line), case, source, args)
+            if timed:
+                latencies.append(elapsed_ms)
+
         try:
-            for round_no in range(4):
-                order = [probe] if not round_no else cases if round_no % 2 else reversed(cases)
-                for case in order:
-                    request = json.dumps(case[2]).encode() + b"\n"
-                    t0 = time.perf_counter_ns()
-                    child.stdin.write(request)
-                    child.stdin.flush()
-                    line = child.stdout.readline(256 * 1024)
-                    elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
-                    require(line.endswith(b"\n"), "incomplete response")
-                    require(expected.setdefault(case, line) == line, "repeat result changed")
-                    results[case] = check(json.loads(line), case, source, args)
-                    if round_no:
-                        latencies.append(elapsed_ms)
+            send(probe, False)
+            yield send
             child.stdin.close()
             require(not child.stdout.read(1), "extra result")
             _, status, usage = os.wait4(child.pid, 0)
@@ -100,22 +100,66 @@ def run(args, source):
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     require(0 < rss < 256 * archive["MIB"], f"invalid process RSS or exceeded 256 MiB: {rss}")
     latencies.sort()
-    return dict(catalog_blake3=args.catalog, index_blake3=args.index,
-                development=report([results[c] for c in dev]),
-                validation=report([results[c] for c in heldout]),
-                test=report([results[c] for c in test]),
-                cold=archive["summary"](cold), warm=dict(
-                    count=len(latencies), max_rss_bytes=rss, min_ms=latencies[0],
-                    median_ms=statistics.median(latencies), max_ms=latencies[-1],
-                    p95_ms=latencies[math.ceil(0.95*len(latencies))-1]))
+    summary.update(catalog_blake3=args.catalog, index_blake3=args.index,
+                   **{name: report([results[c] for c in group]) for name, group in sets.items()},
+                   cold=archive["summary"](cold), warm=dict(
+                       count=len(latencies), max_rss_bytes=rss, min_ms=latencies[0],
+                       median_ms=statistics.median(latencies), max_ms=latencies[-1],
+                       p95_ms=latencies[math.ceil(0.95*len(latencies))-1]))
+
+
+def run(args, source, sets, *binaries):
+    cases = [case for group in sets.values() for case in group]
+    summaries = [{} for _ in binaries]
+    with ExitStack() as stack:
+        clients = [stack.enter_context(session(args, source, binary, sets, summary))
+                   for binary, summary in zip(binaries, summaries)]
+        # Pair each question on the same host without overlapping work.
+        # Balance first access to cached files across the two processes.
+        for order in (cases, reversed(cases), cases):
+            for case in order:
+                for send in clients:
+                    send(case, True)
+                clients.reverse()
+    return summaries
+
+
+def benchmark(args, source):
+    previous = dict(development=load_cases(ROOT / "questions.tsv"),
+                    validation=load_cases(ROOT / "heldout.tsv"),
+                    test=load_cases(ROOT / "test.tsv"))
+    require([len(cases) for cases in previous.values()] == [23, 12, 12], "incomplete question set")
+    if not args.compare:
+        return run(args, source, previous, args.binary)[0]
+
+    path = ROOT / "independent.tsv"
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == PANEL_SHA256, "panel changed")
+    cases = load_cases(path)
+    seen = {block for group in previous.values() for start, end, _ in group
+            for block in range(start // 65536, (end - 1) // 65536 + 1)}
+    require(len(cases) == len({q for _, _, q in cases}) == 40, "incomplete panel")
+    for start, end, _ in cases:
+        blocks = set(range(start // 65536, (end - 1) // 65536 + 1))
+        require(seen.isdisjoint(blocks), "shared gold block")
+        seen.update(blocks)
+    baseline, candidate = run(args, source, dict(independent=cases), args.compare, args.binary)
+    passed = (candidate["independent"]["top5"] * 100 >= 95 * len(cases)
+              and all(candidate["warm"][key] <= baseline["warm"][key]
+                      for key in ("median_ms", "p95_ms")))
+    return dict(panel_sha256=PANEL_SHA256, baseline=baseline, candidate=candidate, passed=passed)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "corpus", "store", "catalog", "index"):
         parser.add_argument(arg)
+    parser.add_argument("--compare", metavar="BASELINE",
+                        help="run the frozen independent panel on the baseline and candidate only")
     arguments = parser.parse_args()
     with open(arguments.corpus, "rb") as corpus:
         require(os.fstat(corpus.fileno()).st_size == SIZE and
                 hashlib.file_digest(corpus, "sha256").hexdigest() == archive["SHA256"], "wrong corpus")
-        print(json.dumps(run(arguments, corpus), indent=2))
+        result = benchmark(arguments, corpus)
+        print(json.dumps(result, indent=2))
+        if arguments.compare and not result["passed"]:
+            sys.exit("independent recall or latency target missed")
