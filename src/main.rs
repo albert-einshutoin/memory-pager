@@ -26,6 +26,8 @@ enum ArchiveAction {
     },
     /// Restore a v2 index using the trusted catalog pin and the original QZT.
     Reindex,
+    /// Build an optional disk QZI for lexical hints from a pinned archive.
+    IndexQzi,
     /// Build a derived semantic index from a pinned archive.
     IndexSemantic {
         #[arg(long, default_value = embed::registry::POTION)]
@@ -36,6 +38,9 @@ enum ArchiveAction {
         query: Option<String>,
         #[arg(long)]
         index_blake3: String,
+        /// Trusted directory digest returned by archive index-qzi.
+        #[arg(long)]
+        qzi_root_blake3: Option<String>,
         #[arg(long, default_value = embed::registry::POTION)]
         embedder: String,
         #[arg(long, default_value_t = 5)]
@@ -80,15 +85,10 @@ fn archive(
     use std::io::Write;
     let open = || Archive::open(dir, pin);
     let receipt = |(store, qzt): (Archive, [u8; 32])| -> CliResult<()> {
-        writeln!(
-            std::io::stdout().lock(),
-            "{}",
-            serde_json::json!({
-                "catalog_blake3":store.catalog_digest(), "source_bytes":store.source_bytes(),
-                "qzt_blake3":memory_pager::evidence::to_hex(&qzt)
-            })
-        )?;
-        Ok(())
+        write_json(&serde_json::json!({
+            "catalog_blake3":store.catalog_digest(), "source_bytes":store.source_bytes(),
+            "qzt_blake3":memory_pager::evidence::to_hex(&qzt)
+        }))
     };
     match action {
         ArchiveAction::Build { input } => receipt(Archive::build_with_digest(&input, dir)?)?,
@@ -99,6 +99,10 @@ fn archive(
             dir,
             pin.ok_or("archive reindex requires --expected-catalog-blake3")?,
         )?)?,
+        ArchiveAction::IndexQzi => {
+            let pin = pin.ok_or("archive index-qzi requires --expected-catalog-blake3")?;
+            write_json(&Archive::index_qzi(dir, pin)?)?;
+        }
         ArchiveAction::IndexSemantic { embedder } => {
             let pin = pin.ok_or("archive index-semantic requires --expected-catalog-blake3")?;
             let model = embed::load(&embedder, models)?;
@@ -108,14 +112,18 @@ fn archive(
         ArchiveAction::Semantic {
             query,
             index_blake3,
+            qzi_root_blake3,
             embedder,
             limit,
         } => {
             let pin = pin.ok_or("archive semantic requires --expected-catalog-blake3")?;
             let digest = from_hex(&index_blake3)?;
             let model = embed::load(&embedder, models)?;
-            let index =
+            let mut index =
                 memory_pager::store::archive::SemanticIndex::open(dir, pin, digest, &*model)?;
+            if let Some(root) = qzi_root_blake3 {
+                index = index.with_qzi(from_hex(&root)?)?;
+            }
             let emit = |q: &str| write_json(&index.search(q, limit)?);
             if let Some(query) = query {
                 emit(&query)?;
@@ -499,6 +507,7 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 | Command::Resolve { .. }
                 | Command::Archive {
                     action: ArchiveAction::Search { .. }
+                        | ArchiveAction::IndexQzi
                         | ArchiveAction::IndexSemantic { .. }
                         | ArchiveAction::Semantic { .. }
                         | ArchiveAction::Batch

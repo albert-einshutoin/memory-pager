@@ -132,3 +132,55 @@ impl Archive {
         Ok((archive, expected))
     }
 }
+
+// Both optional sidecars must be derived from the same stable, pinned
+// snapshot. Keep the writer lock and source handle through publication.
+pub(super) struct Derived<'a> {
+    pub archive: Archive,
+    tx: Publication<'a>,
+    original: same_file::Handle,
+    expected: [u8; 32],
+}
+
+impl<'a> Derived<'a> {
+    pub fn new(dir: &'a Path, pin: [u8; 32]) -> Result<Self> {
+        let tx = Publication::new(dir, false)?;
+        let qzt = dir.join(QZT_FILE);
+        let (source, size) = regular(&qzt)?;
+        let expected = digest(&source)?;
+        let original = same_file::Handle::from_file(source.try_clone().map_err(io_at(&qzt))?)
+            .map_err(io_at(&qzt))?;
+        let raw = read_catalog(dir, Some(pin))?;
+        let archive = Archive::from_source(dir, serde_json::from_slice(&raw)?, pin, source, size)?;
+        Ok(Self {
+            archive,
+            tx,
+            original,
+            expected,
+        })
+    }
+
+    pub fn publish(mut self, file: &str, tmp: NamedTempFile, hash: [u8; 32]) -> Result<()> {
+        let dir = self.tx.dir;
+        let qzt = dir.join(QZT_FILE);
+        let current = || {
+            check_file(&regular(&qzt)?.0, self.expected)?;
+            read_catalog(dir, Some(self.archive.digest))?;
+            super::super::check_identity(&qzt, &self.original)
+        };
+        let path = dir.join(file);
+        check_file(tmp.as_file(), hash)?;
+        if path.try_exists().map_err(io_at(&path))? {
+            check_file(&regular(&path)?.0, hash)?;
+            current()?;
+        } else {
+            self.tx.publish_checked(file, tmp, false, current)?;
+            self.tx.created.clear();
+            #[cfg(unix)]
+            File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(io_at(dir))?;
+        }
+        Ok(())
+    }
+}

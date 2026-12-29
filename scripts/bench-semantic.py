@@ -1,5 +1,6 @@
 """Measure the pinned, local Wikipedia semantic archive. No model or corpus download."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import math
@@ -15,11 +16,19 @@ archive = runpy.run_path(str(Path(__file__).with_name("bench-archive.py")))
 require = archive["require"]
 SIZE = archive["SIZE"]
 ROOT = Path(__file__).resolve().parents[1] / "eval" / "archive"
+PANELS = {
+    "independent": "45447940c4698f263e67f23b8f0e8f5dcac0673cfc9d99d631a0dedfbc67b694",
+    "replication": "c16b63238bce2b2e5183ff6373b25eb30795cf49250f3b3ad175df7a84fc752b",
+    "disk-qzi": "28d533f575376c6ff263dac3422865126bfe9163c4ca84bc9b250c7f21634209",
+}
 
 
-def load_cases(path):
+def load_cases(path, digest=None):
+    raw = path.read_bytes()
+    if digest:
+        require(hashlib.sha256(raw).hexdigest() == digest, "panel changed")
     cases = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw.decode("utf-8").splitlines():
         offset, length, question = line.split("\t")
         start, length = int(offset), int(length)
         require(0 <= start < start + length <= SIZE and question.strip(), "bad gold span")
@@ -27,7 +36,8 @@ def load_cases(path):
     return cases
 
 
-def check(reply, case, source, args):
+def check(reply, case, source, args, root=None):
+    require(reply.get("qzi_root_blake3") == root, "unexpected QZI root")
     start, end, _ = case
     require(reply["catalog_blake3"] == args.catalog and reply["index_blake3"] == args.index
             and reply["embedder"] == "potion-base-8M" and reply["approximate"], "wrong snapshot or model")
@@ -50,44 +60,45 @@ def check(reply, case, source, args):
 def report(results):
     ranks, decoded = zip(*results)
     cited, scored = zip(*ranks)
-    return dict(questions=len(results), top1=cited.count(1), top5=sum(bool(r) for r in cited),
+    top5 = sum(bool(r) for r in cited)
+    return dict(questions=len(results), top1=cited.count(1), top5=top5, recall_at_5=top5/len(cited),
                 scored_top5=sum(bool(r) for r in scored), ranks=cited,
                 mrr5=statistics.mean(1/r if r else 0 for r in cited),
                 median_decoded_bytes=statistics.median(decoded), max_decoded_bytes=max(decoded))
 
 
-def run(args, source):
-    dev = load_cases(ROOT / "questions.tsv")
-    heldout = load_cases(ROOT / "heldout.tsv")
-    test = load_cases(ROOT / "test.tsv")
-    cases = dev + heldout + test
-    require(len(dev) == 23 and len(heldout) == 12 and len(test) == 12, "incomplete question set")
-    command = [args.binary, "--store", args.store, "--expected-catalog-blake3", args.catalog,
+@contextmanager
+def session(args, source, binary, sets, summary, root):
+    command = [binary, "--store", args.store, "--expected-catalog-blake3", args.catalog,
                "archive", "semantic", "--index-blake3", args.index]
+    if root:
+        command.extend(["--qzi-root-blake3", root])
+        summary["qzi_root_blake3"] = root
     cold, latencies, expected, results = [], [], {}, {}
-    probe = cases[0]
+    probe = next(iter(sets.values()))[0]
     for _ in range(3):
         line = archive["measure"]([*command, probe[2]], cold)
-        check(json.loads(line), probe, source, args)
+        check(json.loads(line), probe, source, args, root)
         require(expected.setdefault(probe, line) == line, "cold result changed")
 
     # Warm the process, then time one complete request and response at a time.
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        def send(case, timed):
+            request = json.dumps(case[2]).encode() + b"\n"
+            t0 = time.perf_counter_ns()
+            child.stdin.write(request)
+            child.stdin.flush()
+            line = child.stdout.readline(256 * 1024)
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+            require(line.endswith(b"\n"), "incomplete response")
+            require(expected.setdefault(case, line) == line, "repeat result changed")
+            results[case] = check(json.loads(line), case, source, args, root)
+            if timed:
+                latencies.append(elapsed_ms)
+
         try:
-            for round_no in range(4):
-                order = [probe] if not round_no else cases if round_no % 2 else reversed(cases)
-                for case in order:
-                    request = json.dumps(case[2]).encode() + b"\n"
-                    t0 = time.perf_counter_ns()
-                    child.stdin.write(request)
-                    child.stdin.flush()
-                    line = child.stdout.readline(256 * 1024)
-                    elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
-                    require(line.endswith(b"\n"), "incomplete response")
-                    require(expected.setdefault(case, line) == line, "repeat result changed")
-                    results[case] = check(json.loads(line), case, source, args)
-                    if round_no:
-                        latencies.append(elapsed_ms)
+            send(probe, False)
+            yield send
             child.stdin.close()
             require(not child.stdout.read(1), "extra result")
             _, status, usage = os.wait4(child.pid, 0)
@@ -100,22 +111,76 @@ def run(args, source):
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     require(0 < rss < 256 * archive["MIB"], f"invalid process RSS or exceeded 256 MiB: {rss}")
     latencies.sort()
-    return dict(catalog_blake3=args.catalog, index_blake3=args.index,
-                development=report([results[c] for c in dev]),
-                validation=report([results[c] for c in heldout]),
-                test=report([results[c] for c in test]),
-                cold=archive["summary"](cold), warm=dict(
-                    count=len(latencies), max_rss_bytes=rss, min_ms=latencies[0],
-                    median_ms=statistics.median(latencies), max_ms=latencies[-1],
-                    p95_ms=latencies[math.ceil(0.95*len(latencies))-1]))
+    summary.update(catalog_blake3=args.catalog, index_blake3=args.index,
+                   **{name: report([results[c] for c in group]) for name, group in sets.items()},
+                   cold=archive["summary"](cold), warm=dict(
+                       count=len(latencies), max_rss_bytes=rss, min_ms=latencies[0],
+                       median_ms=statistics.median(latencies), max_ms=latencies[-1],
+                       p95_ms=latencies[math.ceil(0.95*len(latencies))-1]))
+
+
+def run(args, source, sets, *binaries):
+    cases = [case for group in sets.values() for case in group]
+    summaries = [{} for _ in binaries]
+    with ExitStack() as stack:
+        # Only the candidate (last process) receives the optional directory pin.
+        roots = [None] * (len(binaries) - 1) + [args.qzi_root_blake3]
+        clients = [stack.enter_context(session(args, source, binary, sets, summary, root))
+                   for binary, summary, root in zip(binaries, summaries, roots, strict=True)]
+        # Pair each question on the same host without overlapping work.
+        # Balance first access to cached files across the two processes.
+        for order in (cases, reversed(cases), cases):
+            for case in order:
+                for send in clients:
+                    send(case, True)
+                clients.reverse()
+    return summaries
+
+
+def benchmark(args, source):
+    previous = dict(development=load_cases(ROOT / "questions.tsv"),
+                    validation=load_cases(ROOT / "heldout.tsv"),
+                    test=load_cases(ROOT / "test.tsv"))
+    require([len(cases) for cases in previous.values()] == [23, 12, 12], "incomplete question set")
+    if not args.compare:
+        return run(args, source, previous, args.binary)[0]
+
+    seen = {block for group in previous.values() for start, end, _ in group
+            for block in range(start // 65536, (end - 1) // 65536 + 1)}
+    panel = args.panel or "replication"
+    for name, digest in PANELS.items():
+        cases = load_cases(ROOT / f"{name}.tsv", digest)
+        require(len(cases) == len({q for _, _, q in cases}) == 40, "incomplete panel")
+        for start, end, _ in cases:
+            blocks = set(range(start // 65536, (end - 1) // 65536 + 1))
+            require(seen.isdisjoint(blocks), "shared gold block")
+            seen.update(blocks)
+        if name == panel:
+            break
+    baseline, candidate = run(args, source, {panel: cases}, args.compare, args.binary)
+    passed = (candidate[panel]["top5"] * 100 >= 95 * len(cases)
+              and all(candidate["warm"][key] <= baseline["warm"][key]
+                      for key in ("median_ms", "p95_ms")))
+    return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "corpus", "store", "catalog", "index"):
         parser.add_argument(arg)
+    parser.add_argument("--qzi-root-blake3", help="pin the candidate's optional disk QZI")
+    parser.add_argument("--compare", metavar="BASELINE",
+                        help="compare on a frozen panel (default: replication)")
+    parser.add_argument("--panel", choices=PANELS, help="select a frozen panel with --compare")
     arguments = parser.parse_args()
+    if arguments.panel == "disk-qzi" and not arguments.qzi_root_blake3:
+        parser.error("disk-qzi requires --qzi-root-blake3")
+    if arguments.panel and not arguments.compare:
+        parser.error("--panel requires --compare")
     with open(arguments.corpus, "rb") as corpus:
         require(os.fstat(corpus.fileno()).st_size == SIZE and
                 hashlib.file_digest(corpus, "sha256").hexdigest() == archive["SHA256"], "wrong corpus")
-        print(json.dumps(run(arguments, corpus), indent=2))
+        result = benchmark(arguments, corpus)
+        print(json.dumps(result, indent=2))
+        if arguments.compare and not result["passed"]:
+            sys.exit("independent recall or latency target missed")
