@@ -67,3 +67,25 @@ index and local model. Run the frozen candidate once through the paired
 protocol above using `--compare BASE --panel disk-qzi --qzi-root-blake3 ROOT`.
 Keep the same 38/40, latency, byte verification, partial decode and RSS
 gates. Report any misses, including cases where the baseline succeeded.
+
+## Scored passage holdout
+
+For the next change, freeze [scored.tsv](scored.tsv) before editing
+retrieval. SHA-256 is
+`119ec17e22092560875d732f73fcb4b27975a1ca50e18125b1ba42761cf0dbf8`.
+Use the same sampling rules, starting one eighth into each stratum at
+floor(size × (8i + 1) / 320) for zero-based i. Exclude the 64 KiB blocks
+touched by the first 480 bytes of a prospective line start if they
+overlap any of the 167 earlier labels. Label one contiguous supporting
+prefix per question, including the following list items when needed.
+This English panel was written from the source by the implementer.
+It tests new passages from the same archive and includes literal clues.
+
+Freeze the candidate before searching this panel. Compare against
+`2435191` with the same pinned QZI and clustered routes for both readers.
+Keep all the previous citation, integrity, memory and speed requirements.
+Additionally require at least 38/40 questions with one top-five **scored
+passage** covering the whole label. The maximum stays 480 bytes. Do not
+combine spans or give credit for the wider citation. Report both sets
+of ranks and retain misses. Any tuning using this panel requires another
+independent evaluation.
