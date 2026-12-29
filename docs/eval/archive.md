@@ -63,7 +63,8 @@ still defaults to ruri-v3-130m.
   1–20, default 5. A failed request ends the session.
 - The search streams and authenticates every quantized row. It retains
   the top 20 approximate dot products and the best score per 64 KiB
-  block. The authenticated bitmap index supplies up to 16 more blocks.
+  block. One concurrent worker probes the authenticated bitmap index
+  for up to 16 more blocks. Both reads finish before QZT decoding.
   Probes use the longest 16 distinct alphanumeric runs of at least four
   bytes and the longest 16 distinct adjacent pairs joined with a space
   of at least seven bytes total. These case-sensitive hints can collide.
@@ -75,9 +76,15 @@ still defaults to ruri-v3-130m.
   context. Local ranking checks block starts and the original grid.
   Within a stride it also tries a long line start or a half-stride
   offset to keep a subject with its explanation. Blank spans are skipped.
-  BM25 adds up to 64 passages to the dense shortlist. The encoder then
-  rescores the union at full precision. Only positive cosines qualify.
-- The score adds 0.03 times local BM25 to cosine, plus 0.05 per distinct
+  Up to 64 passages join the dense shortlist by local relevance. The
+  encoder rescores the union at full precision. Only positive cosines qualify.
+- Local relevance starts at 0.03 times neighborhood BM25. Add 0.45
+  for a line opening with a strong subject in Markdown (`**`) or
+  wikitext (`'''`) if the complete token sequence inside the delimiters
+  appears in the query. This requires at least three bytes between the
+  markers on the same line of verified text. The `bm25` field keeps the
+  original BM25 value.
+- The score adds local relevance to cosine, plus 0.05 per distinct
   shared token (at least three bytes), 0.11 per distinct shared adjacent
   pair (at least six token bytes) and 0.22 if a line starts the passage
   and its first four tokens include a qualifying shared token. A passage

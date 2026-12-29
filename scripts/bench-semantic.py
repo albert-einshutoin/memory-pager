@@ -16,12 +16,18 @@ archive = runpy.run_path(str(Path(__file__).with_name("bench-archive.py")))
 require = archive["require"]
 SIZE = archive["SIZE"]
 ROOT = Path(__file__).resolve().parents[1] / "eval" / "archive"
-PANEL_SHA256 = "45447940c4698f263e67f23b8f0e8f5dcac0673cfc9d99d631a0dedfbc67b694"
+PANELS = {
+    "independent": "45447940c4698f263e67f23b8f0e8f5dcac0673cfc9d99d631a0dedfbc67b694",
+    "replication": "c16b63238bce2b2e5183ff6373b25eb30795cf49250f3b3ad175df7a84fc752b",
+}
 
 
-def load_cases(path):
+def load_cases(path, digest=None):
+    raw = path.read_bytes()
+    if digest:
+        require(hashlib.sha256(raw).hexdigest() == digest, "panel changed")
     cases = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw.decode("utf-8").splitlines():
         offset, length, question = line.split("\t")
         start, length = int(offset), int(length)
         require(0 <= start < start + length <= SIZE and question.strip(), "bad gold span")
@@ -132,21 +138,23 @@ def benchmark(args, source):
     if not args.compare:
         return run(args, source, previous, args.binary)[0]
 
-    path = ROOT / "independent.tsv"
-    require(hashlib.sha256(path.read_bytes()).hexdigest() == PANEL_SHA256, "panel changed")
-    cases = load_cases(path)
     seen = {block for group in previous.values() for start, end, _ in group
             for block in range(start // 65536, (end - 1) // 65536 + 1)}
-    require(len(cases) == len({q for _, _, q in cases}) == 40, "incomplete panel")
-    for start, end, _ in cases:
-        blocks = set(range(start // 65536, (end - 1) // 65536 + 1))
-        require(seen.isdisjoint(blocks), "shared gold block")
-        seen.update(blocks)
-    baseline, candidate = run(args, source, dict(independent=cases), args.compare, args.binary)
-    passed = (candidate["independent"]["top5"] * 100 >= 95 * len(cases)
+    panel = args.panel or "replication"
+    for name, digest in PANELS.items():
+        cases = load_cases(ROOT / f"{name}.tsv", digest)
+        require(len(cases) == len({q for _, _, q in cases}) == 40, "incomplete panel")
+        for start, end, _ in cases:
+            blocks = set(range(start // 65536, (end - 1) // 65536 + 1))
+            require(seen.isdisjoint(blocks), "shared gold block")
+            seen.update(blocks)
+        if name == panel:
+            break
+    baseline, candidate = run(args, source, {panel: cases}, args.compare, args.binary)
+    passed = (candidate[panel]["top5"] * 100 >= 95 * len(cases)
               and all(candidate["warm"][key] <= baseline["warm"][key]
                       for key in ("median_ms", "p95_ms")))
-    return dict(panel_sha256=PANEL_SHA256, baseline=baseline, candidate=candidate, passed=passed)
+    return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 
 
 if __name__ == "__main__":
@@ -154,8 +162,11 @@ if __name__ == "__main__":
     for arg in ("binary", "corpus", "store", "catalog", "index"):
         parser.add_argument(arg)
     parser.add_argument("--compare", metavar="BASELINE",
-                        help="run the frozen independent panel on the baseline and candidate only")
+                        help="compare the baseline and candidate on the final replication panel")
+    parser.add_argument("--panel", choices=PANELS, help="select a frozen panel with --compare")
     arguments = parser.parse_args()
+    if arguments.panel and not arguments.compare:
+        parser.error("--panel requires --compare")
     with open(arguments.corpus, "rb") as corpus:
         require(os.fstat(corpus.fileno()).st_size == SIZE and
                 hashlib.file_digest(corpus, "sha256").hexdigest() == archive["SHA256"], "wrong corpus")

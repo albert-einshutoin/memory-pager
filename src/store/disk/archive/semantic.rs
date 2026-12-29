@@ -208,6 +208,7 @@ impl Archive {
 const DENSE: usize = 20;
 const LEXICAL_BLOCKS: usize = 16;
 const LOCAL: usize = 64;
+const BM25_WEIGHT: f64 = 0.03;
 // Two adjacent steps each way give the caller the surrounding reasoning.
 // The shorter scored span is reported separately from its citation.
 const CONTEXT: usize = 2 * STEP;
@@ -335,53 +336,8 @@ impl<'a> SemanticIndex<'a> {
         Ok(offsets)
     }
 
-    // Narrow a common word with its neighbor. A literal phrase is only a
-    // hint: markup, punctuation or a word split can hide a valid match.
-    fn lexical_blocks(&self, query: &str, peaks: &[i32]) -> Result<Vec<usize>> {
+    fn lexical_blocks(mut votes: Vec<f64>, mut selected: Vec<usize>, peaks: &[i32]) -> Vec<usize> {
         let count = peaks.len();
-        let mut votes = vec![0.; count];
-        let words: Vec<_> = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect();
-        let index = &self.archive.index;
-        let mut read = 0;
-        let mut selected = Vec::new();
-        for (width, min_bytes) in [(1, 4), (2, 7)] {
-            let mut terms: Vec<_> = words
-                .windows(width)
-                .map(|w| w.join(" "))
-                .filter(|t| t.len() >= min_bytes)
-                .collect();
-            terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-            terms.dedup();
-            for term in terms.iter().take(16) {
-                let needle = super::Needle::new(index, term)?;
-                let mut probe = index.probe(&needle.keys);
-                let mut matching = Vec::new();
-                for base in (0..count).step_by(super::STRIPE) {
-                    let bits = probe.candidates(base, &mut read)?;
-                    for i in 0..(count - base).min(super::STRIPE) {
-                        if bits[i / 8] & (1 << (i % 8)) != 0 {
-                            matching.push(base + i);
-                        }
-                    }
-                }
-                if matching.is_empty() || matching.len() > count.div_ceil(2) {
-                    continue;
-                }
-                let weight = ((count + 1) as f64 / matching.len() as f64).ln();
-                for row in matching {
-                    votes[row] += weight;
-                }
-            }
-
-            // Reserve slots for individual rare clues before adding phrase
-            // votes. An incidental exact phrase can otherwise dominate.
-            if width == 1 {
-                selected = strongest(&votes, 4);
-            }
-        }
         // Use the peak vector rank to break near ties between similar
         // bitmap votes, independent of the scale of the encoder.
         let mut sorted = peaks.to_vec();
@@ -396,7 +352,7 @@ impl<'a> SemanticIndex<'a> {
             votes[i] = 0.;
         }
         selected.extend(strongest(&votes, LEXICAL_BLOCKS - selected.len()));
-        Ok(selected.into_iter().map(|i| i * BLOCK).collect())
+        selected.into_iter().map(|i| i * BLOCK).collect()
     }
 
     /// Retrieve an approximate top-k. Rerank only against verified QZT bytes.
@@ -416,10 +372,23 @@ impl<'a> SemanticIndex<'a> {
         let size = position(self.archive.source_bytes())?;
         let count = rows(size);
         let mut peaks = vec![i32::MIN; super::blocks(self.archive.source_bytes())?];
-        let offsets = self.shortlist(&q[0], count, &mut peaks)?;
+        // Probe the bitmap index while streaming the independent vector
+        // file. Join before decoding so only one QZT window is resident.
+        let index = &self.archive.index;
+        let n = peaks.len();
+        let (offsets, (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || hints(index, n, query))
+                .map_err(io_at("archive bitmap probe"))?;
+            let offsets = self.shortlist(&q[0], count, &mut peaks);
+            let hints = worker
+                .join()
+                .map_err(|_| Error::Invalid("bitmap probe failed".into()))?;
+            Ok((offsets?, hints?))
+        })?;
         let mut window = Window::default();
         let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
-        blocks.extend(self.lexical_blocks(query, &peaks)?);
+        blocks.extend(Self::lexical_blocks(votes, selected, &peaks));
         blocks.sort_unstable();
         blocks.dedup();
         let mut pages = Vec::new();
@@ -499,23 +468,29 @@ impl<'a> SemanticIndex<'a> {
                 }
             }
         }
+        let words = tokenize(query).collect::<Vec<_>>();
         let mut lexical = vec![0.; texts.len()];
-        for (rank, (i, score)) in Bm25::neighborhood(query, &texts).into_iter().enumerate() {
-            lexical[i] = score;
-            if rank < LOCAL {
-                shortlist.push(i);
+        let mut relevance = vec![0.; texts.len()];
+        let mut local = Bm25::neighborhood(query, &texts);
+        for (i, score) in &mut local {
+            lexical[*i] = *score;
+            *score *= BM25_WEIGHT;
+            if ranges[*i].3 && subject(&words, texts[*i]) {
+                *score += 0.45;
             }
+            relevance[*i] = *score;
         }
+        local.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        shortlist.extend(local.into_iter().take(LOCAL).map(|(i, _)| i));
         shortlist.sort_unstable();
         shortlist.dedup();
         let selected: Vec<_> = shortlist.iter().map(|&i| texts[i]).collect();
         let mut ranked = Vec::new();
-        let words = tokenize(query).collect::<Vec<_>>();
         for (i, vector) in shortlist.into_iter().zip(documents(self.model, &selected)?) {
             let cosine = embed::cosine(q, &vector);
             if cosine > 0. {
                 let score =
-                    f64::from(cosine) + 0.03 * lexical[i] + overlap(&words, texts[i], ranges[i].3);
+                    f64::from(cosine) + relevance[i] + overlap(&words, texts[i], ranges[i].3);
                 ranked.push((i, score, cosine));
             }
         }
@@ -546,6 +521,89 @@ impl<'a> SemanticIndex<'a> {
         }
         Ok((hits, selected.len()))
     }
+}
+
+// Strong emphasis at a line start often names the subject. Check whole
+// tokens in verified text. A bitmap collision earns no bonus.
+fn subject(query: &[String], text: &str) -> bool {
+    ["'''", "**"].into_iter().any(|marker| {
+        let Some((name, _)) = text
+            .strip_prefix(marker)
+            .and_then(|rest| rest.split_once(marker))
+        else {
+            return false;
+        };
+        if name.len() < 3 || name.contains(['\r', '\n']) {
+            return false;
+        }
+        let terms = tokenize(name).collect::<Vec<_>>();
+        !terms.is_empty() && query.windows(terms.len()).any(|w| w == terms)
+    })
+}
+
+#[test]
+fn subject_requires_a_complete_ordered_phrase() {
+    let query = tokenize("When did the amber project start?").collect::<Vec<_>>();
+    assert!(subject(&query, "**Amber Project** started in May."));
+    assert!(subject(&query, "'''Amber Project''' started in May."));
+    for other in [
+        "**Project Amber**",
+        "**Amber Project Two**",
+        "**Amber\nProject**",
+        "**Amber",
+    ] {
+        assert!(!subject(&query, other));
+    }
+}
+
+fn vote(index: &super::Index, votes: &mut [f64], term: &str) -> Result<()> {
+    let needle = super::Needle::new(index, term)?;
+    let mut probe = index.probe(&needle.keys);
+    let mut matching = Vec::new();
+    let count = votes.len();
+    let mut read = 0;
+    for base in (0..count).step_by(super::STRIPE) {
+        let bits = probe.candidates(base, &mut read)?;
+        for i in 0..(count - base).min(super::STRIPE) {
+            if bits[i / 8] & (1 << (i % 8)) != 0 {
+                matching.push(base + i);
+            }
+        }
+    }
+    if !matching.is_empty() && matching.len() <= count.div_ceil(2) {
+        let weight = ((count + 1) as f64 / matching.len() as f64).ln();
+        for row in matching {
+            votes[row] += weight;
+        }
+    }
+    Ok(())
+}
+
+// Keep some single-word hints even if an incidental phrase dominates.
+// Case-sensitive probes can miss punctuation, variant casing or inflections.
+fn hints(index: &super::Index, count: usize, query: &str) -> Result<(Vec<f64>, Vec<usize>)> {
+    let mut votes = vec![0.; count];
+    let mut selected = Vec::new();
+    let words: Vec<_> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (width, min_bytes) in [(1, 4), (2, 7)] {
+        let mut terms: Vec<_> = words
+            .windows(width)
+            .map(|w| w.join(" "))
+            .filter(|s| s.len() >= min_bytes)
+            .collect();
+        terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        terms.dedup();
+        for term in terms.into_iter().take(16) {
+            vote(index, &mut votes, &term)?;
+        }
+        if width == 1 {
+            selected = strongest(&votes, 4);
+        }
+    }
+    Ok((votes, selected))
 }
 
 fn strongest(votes: &[f64], limit: usize) -> Vec<usize> {
