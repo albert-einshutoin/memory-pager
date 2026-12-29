@@ -86,7 +86,7 @@ def session(args, source, binary, sets, summary, root):
             pages = int.from_bytes(f.read(4), "little")
         summary["vector_pages"] = pages
         summary["routes_open_bytes"] = 76 + pages * (40 + 256 * 4)
-    reads = []
+    reads, budgets = [], []
     summary["vector_bytes"] = (Path(args.store) / f"semantic-{args.index}.bin").stat().st_size
     cold, latencies, expected, results = [], [], {}, {}
     probe = next(iter(sets.values()))[0]
@@ -113,9 +113,10 @@ def session(args, source, binary, sets, summary, root):
                 require(reply["routes_open_bytes"] == summary["routes_open_bytes"]
                         and reply["vector_pages"] == pages and 0 < reply["vector_pages_read"] < pages
                         and 0 < reply["vector_read_bytes"] < summary["vector_bytes"], "invalid selective reads")
-                require(summary.setdefault("vector_pages_read", reply["vector_pages_read"]) ==
-                        reply["vector_pages_read"], "inconsistent page budget")
+                require(math.ceil(pages / 3) <= reply["vector_pages_read"] <= math.ceil(pages / 2),
+                        "out of bounds page budget")
                 if timed:
+                    budgets.append(reply["vector_pages_read"])
                     reads.append(reply["vector_read_bytes"])
             elif args.compare_routes:
                 require(reply["vector_read_bytes"] == summary["vector_bytes"]
@@ -150,7 +151,9 @@ def session(args, source, binary, sets, summary, root):
     require(0 < rss < 256 * archive["MIB"], f"invalid process RSS or exceeded 256 MiB: {rss}")
     latencies.sort()
     if reads:
-        summary.update(median_vector_read_bytes=statistics.median(reads), max_vector_read_bytes=max(reads))
+        summary.update(min_pages_read=min(budgets), median_pages_read=statistics.median(budgets),
+                       max_pages_read=max(budgets), median_vector_read_bytes=statistics.median(reads),
+                       max_vector_read_bytes=max(reads))
     summary.update(catalog_blake3=args.catalog, index_blake3=args.index,
                    **{name: report([results[c] for c in group]) for name, group in sets.items()},
                    cold=archive["summary"](cold), warm=dict(
@@ -216,6 +219,7 @@ def benchmark(args, source):
         passed &= all(candidate["warm"][key] < baseline["warm"][key]
                       for key in ("median_ms", "p95_ms"))
         passed &= candidate[panel]["top5"] >= baseline[panel]["top5"]
+        passed &= candidate["min_pages_read"] < candidate["max_pages_read"]
         passed &= candidate["max_vector_read_bytes"] + candidate["routes_open_bytes"] < baseline["vector_bytes"]
     return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 

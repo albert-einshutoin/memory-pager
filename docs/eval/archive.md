@@ -144,9 +144,12 @@ file the same protection as the original vectors.
   the pin, identities, lengths and total rows. The original vector file is
   only needed for construction or a full scan. Retain it for comparisons.
 - In parallel with lexical probing, rank pages by cosine with the query,
-  breaking ties by file order. Read the top third rounded up, with a
-  minimum of 16 pages capped at half the file rounded up. A single-page
-  index always reads that page. Up to four workers each read an ordered
+  breaking ties by file order. For each query compute the mean and best
+  centroid scores. Count pages scoring at least
+  `mean + (best - mean) / 12`. A high peak raises the bar, and more
+  pages can qualify for a broad query. Clamp this count between one
+  third and one half of the pages, rounding each bound up. A single
+  page is always read. Up to four workers each read an ordered
   slice of the selected pages. Each worker authenticates the stored frame
   before scoring. Check original row IDs for range and strict order
   within the page. Use those IDs to recover source offsets and break ties.
@@ -154,6 +157,20 @@ file the same protection as the original vectors.
   nominate up to 16 blocks. When a majority of the 20 rows comes from
   one block, include its immediate neighbors to capture a discussion
   spanning a boundary. The duplicate slots keep this within 36 blocks.
+- Before scoring overlapping passages in clustered mode, rank disjoint
+  sections of the verified blocks by BM25. Within each 64 KiB block, end
+  a section at the first double LF starting at or after byte 384, up to
+  1,920 bytes. A passage belongs to only one section. For scoring,
+  extend 240 bytes across artificial cuts and up to 480 bytes past the
+  owning block end, using only the verified context and trimming to
+  UTF-8 boundaries. This preserves terms spanning the cuts. Ignore blank
+  scoring ranges. Keep the best 64 matching sections. Retain passages whose midpoint
+  lies inside one of them, clamping the midpoint to the owning block.
+  Retain all dense candidates even without a matching section. Add
+  0.03 times the section BM25 to the local score. The reported `bm25`
+  remains the passage score. This bounds the overlapping text processed
+  for lexical ranking and lets terms in adjacent sentences contribute.
+  No change to the stored `MPVCL001` file or pins is needed.
 - The selector is approximate. It can miss a page and change local BM25
   scores and result order. An invalid pin or damaged accessed page stops
   the query. Skipped pages are unchecked. Rebuild from the pinned source
@@ -763,6 +780,10 @@ python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
 
 ### Evaluating selective reads
 
+The commands below run the current adaptive selector. The fixed-budget
+results in this section and the SciFact section describe `0c20fdb`.
+See [adaptive selection](#adaptive-selection) for the new measurements.
+
 Use the same Wikipedia archive, vectors, QZI and encoder in both
 sessions. Record `routes_blake3` as `ROUTES` after constructing the
 clustered file. Both sessions use the same release binary. This measures
@@ -895,6 +916,84 @@ These are descriptive results without a statistical significance claim.
 | nDCG@10 | 0.5983 | 0.5954 |
 | Median vector bytes per query | 1,065,156 | 616,221.5 |
 | Warm median / p95 (ms) | 40.11 / 48.24 | 39.78 / 48.90 |
+
+### Adaptive selection
+
+Use the two commands above for [Wikipedia](#evaluating-selective-reads)
+and [SciFact](#public-document-retrieval-benchmark) with the same
+release binary on each side. Both scripts check that page counts vary
+and stay within the declared bounds. The Wikipedia script also checks
+repeatability, quoted source bytes, partial QZT decoding and the
+256 MiB process limit. The SciFact script requires higher document
+Recall@5 and nDCG@10, lower warm median and p95, and fewer median vector
+bytes. These runs used Rust 1.96.0, macOS arm64, Accelerate, six Rayon
+threads, Potion and QZI, with filesystem caches intact. The adaptive
+reader reused the original clustered format with no index rebuild.
+
+| Wikipedia, 1,181,167,547 bytes | Full | Adaptive |
+| --- | ---: | ---: |
+| Vector pages per query / available | 376 / 376 | 1,043–1,459 / 3,128 |
+| Median vector bytes per query | 154,560,394 | 62,490,133.5 |
+| Top-five citations covering the label | 38/40 | 38/40 |
+| Top-five scored spans covering the label | 35/40 | 36/40 |
+| Warm median / p95 over 120 requests (ms) | 225.34 / 269.41 | 170.04 / 213.30 |
+| Fresh process median over three starts (ms) | 293.14 | 236.30 |
+| Warm peak RSS (MiB) | 142.88 | 153.05 |
+| Median / max decoded QZT bytes | 104,841,866 / 146,777,255 | 106,940,435 / 146,777,434 |
+
+The adaptive median fell 24.5% and p95 fell 20.8%. Both readers
+missed questions 26 and 39. The 95% threshold applies to the wider
+citation on this fixed panel. The median page count was 1,043.
+Even the largest vector read plus the 3,328,268-byte directory used
+89,965,805 bytes. Resident memory and median decoded QZT bytes rose.
+
+| SciFact, 300 test queries over 5,183 documents | Full | Adaptive |
+| --- | ---: | ---: |
+| Vector pages per query / available | 3 / 3 | 11–16 / 32 |
+| Median vector bytes per query | 1,065,156 | 577,653.5 |
+| Document Recall@5 | 66.92% | 70.65% |
+| nDCG@10 | 0.5983 | 0.6452 |
+| Warm median / p95 (ms) | 40.77 / 49.10 | 24.50 / 29.12 |
+
+Document Recall@5 rose 3.73 percentage points, median latency fell
+39.9% and p95 fell 40.7%. The median query read 15 pages. As in the
+previous evaluation, each query ran once per mode with alternating
+order. We verified every returned quotation against the raw stream.
+
+To separate the two changes, a development run took every fourth
+query from the 809 SciFact training queries in file order, starting
+with the first. Four warmed processes shared one store and rotated the
+first reader after each question. The page-only prototype used the
+adaptive cutoff and the previous passage scorer. It accumulated the
+mean in f32. The final build uses f64. Both chose identical page counts
+for all 203 questions.
+
+| SciFact training subset | Recall@5 | nDCG@10 | Median / p95 (ms) | Median vector bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Full | 69.21% | 0.6474 | 40.74 / 50.15 | 1,065,156 |
+| Fixed page count (`0c20fdb`) | 68.72% | 0.6441 | 40.02 / 50.06 | 616,512 |
+| Adaptive page count alone | 68.72% | 0.6440 | 40.17 / 48.65 | 579,189 |
+| Adaptive pages and section scoring | 73.40% | 0.6782 | 24.20 / 29.64 | 579,189 |
+
+Changing only the page count reduced median vector traffic compared
+with the fixed budget. The material gains in accuracy and response
+time on this subset came from ranking sections first.
+
+We also rotated four warmed readers over the 127 earlier Wikipedia
+questions once each. All four covered the same 121 labels. The current
+full scan returned identical JSON values to the previous full scan.
+
+| Wikipedia development questions | Median (ms) | p95 (ms) |
+| --- | ---: | ---: |
+| Full (`0c20fdb`) | 249.13 | 351.74 |
+| Current full | 249.75 | 353.49 |
+| Fixed page count (`0c20fdb`) | 203.07 | 295.50 |
+| Adaptive pages and section scoring | 185.64 | 252.88 |
+
+These timings are local observations. The comparison covers the entire
+adaptive path including section selection, scoring and page reads.
+Both evaluation sets were used in earlier work. These measurements
+provide regression evidence without establishing quality on new data.
 
 ## Shared batch decoding on 1.18 GB
 
