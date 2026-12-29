@@ -405,6 +405,87 @@ On other CPUs omit `--features accelerate`. The TSV files under
 `eval/archive/` contain the start, length and question. Each rank of
 zero in the report means that none of the five citations covered the label.
 
+### Independent retrieval comparison
+
+We compared release builds on the same 1,181,167,547-byte archive,
+model, host and thread settings as above. The two pinned indexes needed
+no rebuild. The harness checks the raw corpus SHA-256, then reads only
+the cited bytes for comparison outside each timer. The search processes
+receive the archive path, pins and questions. Neither receives the raw
+corpus path or the labels.
+
+We froze [the protocol](../../eval/archive/independent.md) before
+changing retrieval. Each of 40 English questions has one supporting
+span. Recall@5 counts a question once if any of the five citations covers
+the full span. The narrower scored-span measure uses at most 480 bytes.
+The pass criteria require at least 38 hits, no increase in either warm
+median or p95, partial decoding on every request and peak RSS under
+256 MiB per process. For each binary we measured three fresh processes,
+warmed another process, then measured three passes through all questions
+(120 requests). Each pair ran serially, alternating which process went
+first. Repeats had to be byte-identical.
+
+The [first panel](../../eval/archive/independent.tsv) was frozen in
+`be23ac0`. The original build scored 36/40. The first candidate
+(`8f2c519`) missed questions 5, 11 and 19, reaching **37/40 (92.5%)**.
+Median and p95 fell from 733.0 and 1,207.1 ms to 606.0 and 1,103.6 ms
+in that run. This failed the recall target. We retained all cases as
+development data and froze the [replication](../../eval/archive/replication.tsv)
+in `575fa29` before the next change. Its labels occupy separate 64 KiB
+blocks from the first 40 and all 47 earlier examples. We used the initial
+misses to develop verified subject matching. No result from the replication
+informed the final ranking.
+
+| Replication on 40 questions | Cited @1 | Cited @5 | Scored span @5 | Citation MRR@5 |
+| --- | ---: | ---: | ---: | ---: |
+| Original `7db7524` | 27 | 35 (87.5%) | 26 | 0.7625 |
+| Revised `5964eef` | 35 | 37 (92.5%) | 37 | 0.9000 |
+
+| Reused process, 120 requests | Median (ms) | P95 (ms) | Peak RSS (MiB) | Median QZT bytes decoded | Max QZT bytes decoded |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 459.5 | 593.9 | 169.77 | 174,034,804 | 260,010,927 |
+| Revised | 352.4 | 565.3 | 154.97 | 109,041,419 | 146,784,514 |
+
+The revised build met both latency limits and the memory requirement.
+It **missed the recall target by one question**. The original build
+missed 2, 3, 19, 33 and 37 (one-based TSV order). The revised build
+recovered 2, 3 and 19, lost 15 (John Horton Conway), and still missed
+33 (the Gregorian year) and 37 (the exit poll). Questions 10 and 14
+ranked second. All other revised hits ranked first. Compare timings
+within each paired run because host load varied between runs.
+
+A separate diagnostic run logged selected blocks from a disposable
+copy, with responses byte-identical to the fixed binary at limit 20.
+All three missed questions lacked the labeled block in the candidate
+set (28, 29 and 28 blocks selected respectively). Changing final score
+weights cannot recover an absent block. A more selective posting index
+would need its own size, rebuild cost and retrieval evaluation.
+
+In a separate regression run with 261 warm requests per build, the
+original 47 questions improved from 34 to 43 citation hits, losing
+the first development question and gaining ten others. On the initial
+40, now used for development, the revised build scored 38/40, missing
+5 and 19. Paired median and p95 for these 87 questions went from
+416.4 and 518.9 ms to 327.1 and 384.5 ms. These scores do not count
+toward the replication threshold.
+
+For a paired comparison, save a release binary built from `7db7524`
+as `$BASE`. Use the current checkout for the Python harness and build
+the revision under test with the same Cargo flags. Use the environment,
+archive, original source and model from the commands above.
+
+```sh
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$SEMANTIC_PIN" --compare "$BASE"
+```
+
+This emits the per-question ranks and returns a nonzero status if either
+the recall or latency threshold is missed. To reproduce the earlier panel
+add `--panel independent` with the first candidate. With no comparison
+flag the harness evaluates the original 47 examples only. Both panels are
+now known. Future changes informed by either need fresh evaluation data.
+The samples measure English evidence retrieval in the same collection.
+Neither panel estimates recall on unstructured private data or other languages.
+
 ## Shared batch decoding on 1.18 GB
 
 We used the same 13 exhaustive searches described above, including the
