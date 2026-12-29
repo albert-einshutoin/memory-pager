@@ -306,7 +306,7 @@ fn rare_name_recovers_a_block_beyond_dense_ties() {
     let dir = tmp.path().join("archive");
     let src = tmp.path().join("source");
     // This fixture encoder gives every passage the same vector. Dense
-    // ordering alone would only consider the first 64 rows.
+    // ordering alone would only consider the first 20 rows.
     let text = format!(
         "{} Project zephyrmarker closed in July.",
         "x".repeat(65536 * 12)
@@ -320,4 +320,61 @@ fn rare_name_recovers_a_block_beyond_dense_ties() {
     let report = index.search("When did zephyrmarker close?", 1).unwrap();
     assert!(report.hits[0].text.contains("zephyrmarker closed in July"));
     assert!(report.hits[0].bm25 > 0.);
+}
+
+#[test]
+fn phrase_reaches_a_distant_block_and_preserves_the_paragraph_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    // Every block has both terms and every nonempty vector ties. Only
+    // the final block has the phrase. Its subject crosses the grid cut.
+    let mut raw = vec![b' '; 25 * 65536];
+    for block in raw.chunks_exact_mut(65536) {
+        block[..16].copy_from_slice(b"amber and lagoon");
+    }
+    let start = 24 * 65536 + 380;
+    let evidence = format!("amber lagoon opened in July. {}", "岸".repeat(111));
+    raw[start - 1] = b'\n';
+    raw[start..start + evidence.len()].copy_from_slice(evidence.as_bytes());
+    fs::write(&src, raw).unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let model = model();
+    let receipt = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&receipt.index_blake3).unwrap();
+    let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    let report = index.search("When did amber lagoon open?", 5).unwrap();
+    let hit = &report.hits[0];
+    assert_eq!(hit.passage_offset, start as u64);
+    assert!(hit.text.contains(&evidence));
+    assert!(report.work.decoded_bytes < 25 * 65536);
+}
+
+#[test]
+fn rank_the_prefix_before_the_first_grid_row_of_a_selected_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    // Common phrase, absent in the first (dense) block. Only the
+    // distant clue beyond the bitmap lookahead selects block 13.
+    let mut raw = vec![b' '; 14 * 65536];
+    raw[..65536].fill(b'x');
+    for block in raw.chunks_exact_mut(65536).skip(1) {
+        block[..12].copy_from_slice(b"amber lagoon");
+    }
+    let start = 13 * 65536;
+    raw[start + 5000..start + 5006].copy_from_slice(b"beacon");
+    fs::write(&src, raw).unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let model = model();
+    let receipt = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&receipt.index_blake3).unwrap();
+    let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    let report = index.search("amber lagoon beacon", 5).unwrap();
+    assert!(
+        report
+            .hits
+            .iter()
+            .any(|hit| hit.passage_offset == start as u64)
+    );
 }

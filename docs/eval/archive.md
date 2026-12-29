@@ -61,18 +61,28 @@ still defaults to ruri-v3-130m.
   at most 4,096 UTF-8 bytes and at most the model's 512 tokens including
   prefixes. Each input line is limited to 64 KiB. The result limit is
   1–20, default 5. A failed request ends the session.
-- The search streams and authenticates every quantized row, retaining
-  the best 64 by approximate dot product. Up to 16 of the longest
-  distinct alphanumeric runs of at least four bytes supply up to eight more
-  blocks through verified case-sensitive bitmap intersections. Terms
-  reaching more than one eighth of the blocks (rounded up) are excluded.
-  These hints never qualify as evidence.
-- In a single forward decode window, the search checks selected 64 KiB
-  blocks and the edges needed for context. Local BM25 adds at most 64
-  passages to the dense shortlist. Re-embed the union at full precision,
-  keep positive cosines, order by cosine plus 0.02 times neighborhood
-  BM25, then skip passages already covered by a higher-ranked citation.
-  This is a heuristic ranking. A high score cannot certify an answer.
+- The search streams and authenticates every quantized row. It retains
+  the top 20 approximate dot products and the best score per 64 KiB
+  block. The authenticated bitmap index supplies up to 16 more blocks.
+  Probes use the longest 16 distinct alphanumeric runs of at least four
+  bytes and the longest 16 distinct adjacent pairs joined with a space
+  of at least seven bytes total. These case-sensitive hints can collide.
+  A probe matching more than half the blocks (rounded up) has no vote.
+  Up to four slots go to rare word matches. Remaining slots combine
+  inverse block frequency votes for words and pairs with a bonus for
+  high vector rank. The index format and trusted digests are unchanged.
+- One forward decode window verifies the selected blocks and their
+  context. Local ranking checks block starts and the original grid.
+  Within a stride it also tries a long line start or a half-stride
+  offset to keep a subject with its explanation. Blank spans are skipped.
+  BM25 adds up to 64 passages to the dense shortlist. The encoder then
+  rescores the union at full precision. Only positive cosines qualify.
+- The score adds 0.03 times local BM25 to cosine, plus 0.05 per distinct
+  shared token (at least three bytes), 0.11 per distinct shared adjacent
+  pair (at least six token bytes) and 0.22 if a line starts the passage
+  and its first four tokens include a qualifying shared token. A passage
+  fully covered by a higher-ranked citation is skipped. The score is a
+  heuristic. A high score cannot certify an answer.
 - `passage_offset` and `passage_length` identify the scored text.
   `offset`, `length`, `blake3` and `text` describe the larger verified
   citation with up to 768 bytes on each side. Re-read that range with
@@ -312,6 +322,8 @@ not a universal allocation bound. The oracle is outside timed operations.
 
 ## Questions over 1.18 GB
 
+### Original ranking at 7db7524
+
 This local Apple Silicon run used the imported QZT and the exact corpus
 identified above, a release binary with Accelerate, Potion Base 8M and
 six Rayon threads. The semantic index has 3,075,957 rows. It adds
@@ -365,7 +377,7 @@ Repeated requests with parallel decoders exceeded the 256 MiB test limit
 on wide QZT chunks. The semantic reader uses one ordered decode window.
 The model, query mix and layout all affect memory and timing.
 
-To reproduce from the checkout, use the same trusted imported archive
+To reproduce the original measurements, build at `7db7524` with the same trusted imported archive
 and model files. Save the catalog digest during import. The corpus stays
 outside the store and is used only by the independent benchmark harness.
 Use Python 3.11+ on macOS or Linux. The benchmark keeps filesystem caches

@@ -4,11 +4,15 @@ use super::{
     Archive, BLOCK, Error, NamedTempFile, Path, Publication, Reads, Result, Window, Work, blake3,
     io_at, position, read_catalog, regular, to_hex,
 };
-use crate::lexical::Bm25;
+use crate::lexical::{Bm25, tokenize};
 use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
 use serde::Serialize;
 use std::io::{BufWriter, Read, Write};
-use std::{cmp::Reverse, collections::BinaryHeap, path::PathBuf};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
+    path::PathBuf,
+};
 
 const STEP: usize = 384;
 const BATCH: usize = 512;
@@ -200,7 +204,10 @@ impl Archive {
     }
 }
 
-const CANDIDATES: usize = 64;
+// Bound expensive QZT neighborhoods separately from local reranking.
+const DENSE: usize = 20;
+const LEXICAL_BLOCKS: usize = 16;
+const LOCAL: usize = 64;
 // Two adjacent steps each way give the caller the surrounding reasoning.
 // The shorter scored span is reported separately from its citation.
 const CONTEXT: usize = 2 * STEP;
@@ -279,7 +286,7 @@ impl<'a> SemanticIndex<'a> {
         })
     }
 
-    fn shortlist(&self, query: &[f32], count: usize) -> Result<Vec<usize>> {
+    fn shortlist(&self, query: &[f32], count: usize, peaks: &mut [i32]) -> Result<Vec<usize>> {
         let expected = &self.header;
         let (mut file, size) = regular(&self.path)?;
         let table = scores(query);
@@ -296,7 +303,7 @@ impl<'a> SemanticIndex<'a> {
         }
         let mut digest = blake3::Hasher::new();
         digest.update(&data);
-        let mut best = BinaryHeap::with_capacity(CANDIDATES + 1);
+        let mut best = BinaryHeap::with_capacity(DENSE + 1);
         data.resize(PAGE * width, 0);
         for first in (0..count).step_by(PAGE) {
             let page = &mut data[..(count - first).min(PAGE) * width];
@@ -307,8 +314,10 @@ impl<'a> SemanticIndex<'a> {
                     continue;
                 }
                 let score: i32 = row.iter().zip(&table).map(|(&b, t)| t[b as usize]).sum();
+                let peak = &mut peaks[(first + i) * STEP / BLOCK];
+                *peak = (*peak).max(score);
                 let key = (Reverse(score), first + i);
-                if best.len() < CANDIDATES {
+                if best.len() < DENSE {
                     best.push(key);
                 } else if key < best.peek().copied().expect("full heap") {
                     *best.peek_mut().expect("full heap") = key;
@@ -326,44 +335,68 @@ impl<'a> SemanticIndex<'a> {
         Ok(offsets)
     }
 
-    // A rare name may occur only once in a weakly related passage. Give
-    // such blocks a route into local BM25 without requiring any literal
-    // overlap of the dense candidates. Bitmap matches are only hints.
-    fn lexical_blocks(&self, query: &str) -> Result<Vec<usize>> {
-        let count = super::blocks(self.archive.source_bytes())?;
+    // Narrow a common word with its neighbor. A literal phrase is only a
+    // hint: markup, punctuation or a word split can hide a valid match.
+    fn lexical_blocks(&self, query: &str, peaks: &[i32]) -> Result<Vec<usize>> {
+        let count = peaks.len();
         let mut votes = vec![0.; count];
-        let mut terms: Vec<_> = query
+        let words: Vec<_> = query
             .split(|c: char| !c.is_alphanumeric())
-            .filter(|term| term.len() >= 4)
+            .filter(|word| !word.is_empty())
             .collect();
-        terms.sort_unstable();
-        terms.dedup();
-        terms.sort_by_key(|t| Reverse(t.len()));
         let index = &self.archive.index;
         let mut read = 0;
-        for term in terms.into_iter().take(16) {
-            let needle = super::Needle::new(index, term)?;
-            let mut probe = index.probe(&needle.keys);
-            let mut matching = Vec::new();
-            for base in (0..count).step_by(super::STRIPE) {
-                let bits = probe.candidates(base, &mut read)?;
-                for i in 0..(count - base).min(super::STRIPE) {
-                    if bits[i / 8] & (1 << (i % 8)) != 0 {
-                        matching.push(base + i);
+        let mut selected = Vec::new();
+        for (width, min_bytes) in [(1, 4), (2, 7)] {
+            let mut terms: Vec<_> = words
+                .windows(width)
+                .map(|w| w.join(" "))
+                .filter(|t| t.len() >= min_bytes)
+                .collect();
+            terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+            terms.dedup();
+            for term in terms.iter().take(16) {
+                let needle = super::Needle::new(index, term)?;
+                let mut probe = index.probe(&needle.keys);
+                let mut matching = Vec::new();
+                for base in (0..count).step_by(super::STRIPE) {
+                    let bits = probe.candidates(base, &mut read)?;
+                    for i in 0..(count - base).min(super::STRIPE) {
+                        if bits[i / 8] & (1 << (i % 8)) != 0 {
+                            matching.push(base + i);
+                        }
                     }
                 }
+                if matching.is_empty() || matching.len() > count.div_ceil(2) {
+                    continue;
+                }
+                let weight = ((count + 1) as f64 / matching.len() as f64).ln();
+                for row in matching {
+                    votes[row] += weight;
+                }
             }
-            if matching.is_empty() || matching.len() > count.div_ceil(8) {
-                continue;
-            }
-            let weight = ((count + 1) as f64 / matching.len() as f64).ln();
-            for row in matching {
-                votes[row] += weight;
+
+            // Reserve slots for individual rare clues before adding phrase
+            // votes. An incidental exact phrase can otherwise dominate.
+            if width == 1 {
+                selected = strongest(&votes, 4);
             }
         }
-        let mut order: Vec<_> = (0..count).filter(|&i| votes[i] > 0.).collect();
-        order.sort_by(|&a, &b| votes[b].total_cmp(&votes[a]).then(a.cmp(&b)));
-        Ok(order.into_iter().take(8).map(|i| i * BLOCK).collect())
+        // Use the peak vector rank to break near ties between similar
+        // bitmap votes, independent of the scale of the encoder.
+        let mut sorted = peaks.to_vec();
+        sorted.sort_unstable();
+        for (vote, &peak) in votes.iter_mut().zip(peaks) {
+            if *vote > 0. {
+                let rank = count - sorted.partition_point(|&v| v < peak);
+                *vote += 0.5 * (count as f64 / rank as f64).ln();
+            }
+        }
+        for &i in &selected {
+            votes[i] = 0.;
+        }
+        selected.extend(strongest(&votes, LEXICAL_BLOCKS - selected.len()));
+        Ok(selected.into_iter().map(|i| i * BLOCK).collect())
     }
 
     /// Retrieve an approximate top-k. Rerank only against verified QZT bytes.
@@ -382,10 +415,11 @@ impl<'a> SemanticIndex<'a> {
         }
         let size = position(self.archive.source_bytes())?;
         let count = rows(size);
-        let offsets = self.shortlist(&q[0], count)?;
+        let mut peaks = vec![i32::MIN; super::blocks(self.archive.source_bytes())?];
+        let offsets = self.shortlist(&q[0], count, &mut peaks)?;
         let mut window = Window::default();
         let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
-        blocks.extend(self.lexical_blocks(query)?);
+        blocks.extend(self.lexical_blocks(query, &peaks)?);
         blocks.sort_unstable();
         blocks.dedup();
         let mut pages = Vec::new();
@@ -435,25 +469,40 @@ impl<'a> SemanticIndex<'a> {
         let count = rows(position(self.archive.source_bytes())?);
         let mut shortlist = Vec::new();
         for (&block, bytes) in blocks.iter().zip(pages) {
-            for offset in
-                (block.next_multiple_of(STEP)..(block + BLOCK).min(count * STEP)).step_by(STEP)
-            {
-                let base = block.saturating_sub(CONTEXT);
-                let at = offset - base;
-                let (trim, passage) = text(&bytes[at..(at + WIDTH).min(bytes.len())])?;
-                let start = at.saturating_sub(CONTEXT);
-                let (skip, body) = text(&bytes[start..(at + WIDTH + CONTEXT).min(bytes.len())])?;
-                if dense.binary_search(&offset).is_ok() {
-                    shortlist.push(texts.len());
+            let base = block.saturating_sub(CONTEXT);
+            // The row covering the prefix can start in an unselected block.
+            // Include the prefix even when no grid row starts in this block.
+            let first = (block + 1).next_multiple_of(STEP);
+            let grid = (first..(block + BLOCK).min(count * STEP)).step_by(STEP);
+            for offset in std::iter::once(block).chain(grid) {
+                let end = (offset + 1)
+                    .next_multiple_of(STEP)
+                    .min(block + BLOCK)
+                    .min(base + bytes.len());
+                let extra = aligned(&bytes[offset - base..], end - offset).map(|n| offset + n);
+                for offset in std::iter::once(offset).chain(extra) {
+                    let at = offset - base;
+                    let (trim, passage) = text(&bytes[at..(at + WIDTH).min(bytes.len())])?;
+                    // Empty padding would skew both IDF and length normalization.
+                    if passage.trim().is_empty() {
+                        continue;
+                    }
+                    let start = (at + trim).saturating_sub(CONTEXT);
+                    let stop = (at + trim + passage.len() + CONTEXT).min(bytes.len());
+                    let (skip, body) = text(&bytes[start..stop])?;
+                    if dense.binary_search(&offset).is_ok() {
+                        shortlist.push(texts.len());
+                    }
+                    texts.push(passage);
+                    let line_start = offset == 0 || bytes[at - 1] == b'\n';
+                    ranges.push((base + start + skip, body, offset + trim, line_start));
                 }
-                texts.push(passage);
-                ranges.push((base + start + skip, body, offset + trim));
             }
         }
         let mut lexical = vec![0.; texts.len()];
         for (rank, (i, score)) in Bm25::neighborhood(query, &texts).into_iter().enumerate() {
             lexical[i] = score;
-            if rank < CANDIDATES {
+            if rank < LOCAL {
                 shortlist.push(i);
             }
         }
@@ -461,17 +510,19 @@ impl<'a> SemanticIndex<'a> {
         shortlist.dedup();
         let selected: Vec<_> = shortlist.iter().map(|&i| texts[i]).collect();
         let mut ranked = Vec::new();
+        let words = tokenize(query).collect::<Vec<_>>();
         for (i, vector) in shortlist.into_iter().zip(documents(self.model, &selected)?) {
             let cosine = embed::cosine(q, &vector);
             if cosine > 0. {
-                let score = f64::from(cosine) + 0.02 * lexical[i];
+                let score =
+                    f64::from(cosine) + 0.03 * lexical[i] + overlap(&words, texts[i], ranges[i].3);
                 ranked.push((i, score, cosine));
             }
         }
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut hits = Vec::<SemanticHit>::new();
         for (i, score, cosine) in ranked {
-            let (offset, body, passage) = ranges[i];
+            let (offset, body, passage, _) = ranges[i];
             if hits.iter().any(|h| {
                 h.offset <= passage as u64
                     && h.offset + h.length as u64 >= (passage + texts[i].len()) as u64
@@ -495,4 +546,53 @@ impl<'a> SemanticIndex<'a> {
         }
         Ok((hits, selected.len()))
     }
+}
+
+fn strongest(votes: &[f64], limit: usize) -> Vec<usize> {
+    let mut order: Vec<_> = (0..votes.len()).filter(|&i| votes[i] > 0.).collect();
+    order.sort_unstable_by(|&a, &b| votes[b].total_cmp(&votes[a]).then(a.cmp(&b)));
+    order.truncate(limit);
+    order
+}
+
+// Keep the exact dense row and try a second start inside its stride.
+// Prefer the start of a long line so the subject stays with its explanation.
+fn aligned(bytes: &[u8], stride: usize) -> Option<usize> {
+    let mut start = 0;
+    let mut best = (0, 0);
+    let sample = &bytes[..bytes.len().min(stride + WIDTH)];
+    for line in sample.split(|&b| b == b'\n') {
+        if start >= stride {
+            break;
+        }
+        if start > 0 && line.len() > best.0 {
+            best = (line.len(), start);
+        }
+        start += line.len() + 1;
+    }
+    if best.0 >= 64 {
+        Some(best.1)
+    } else {
+        (stride == STEP && bytes.len() > WIDTH).then_some(STEP / 2)
+    }
+}
+
+// Count distinct terms and consecutive pairs once. Early terms in a
+// paragraph often name its subject rather than incidental references.
+fn overlap(query: &[String], passage: &str, line_start: bool) -> f64 {
+    let words = tokenize(passage).collect::<Vec<_>>();
+    let mut terms = HashSet::new();
+    let mut pairs = HashSet::new();
+    for word in query.iter().filter(|t| t.len() >= 3) {
+        if words.contains(word) {
+            terms.insert(word);
+        }
+    }
+    for pair in query.windows(2) {
+        if pair[0].len() + pair[1].len() >= 6 && words.windows(2).any(|w| w == pair) {
+            pairs.insert(pair);
+        }
+    }
+    let subject = line_start && words.iter().take(4).any(|w| terms.contains(w));
+    0.05 * terms.len() as f64 + 0.11 * pairs.len() as f64 + if subject { 0.22 } else { 0. }
 }
