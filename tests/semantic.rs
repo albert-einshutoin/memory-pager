@@ -58,6 +58,7 @@ fn cross_block_paraphrase_reads_only_selected_evidence() {
     let q = "Where is the automobile?";
     let report = index.search(q, 5).unwrap();
     assert!(report.approximate);
+    assert!(report.vector_read_bytes < receipt.rows as u64);
     assert!(report.work.decoded_bytes < text.len() as u64);
     let hit = &report.hits[0];
     assert!(hit.text.contains("自動車は車庫にある。"));
@@ -73,6 +74,32 @@ fn cross_block_paraphrase_reads_only_selected_evidence() {
     for (question, k) in [("", 1), ("  !", 1), (&"a".repeat(4097), 1), (q, 0), (q, 21)] {
         assert!(index.search(question, k).is_err());
     }
+}
+
+#[test]
+fn ordered_decoders_share_overlapping_contexts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    let mut raw = vec![b' '; 65_536 * 36];
+    // One dense row in every third block, covering 36 blocks with
+    // context. Adjacent hits near the start also share a neighbor.
+    for block in (1usize..36).step_by(3).chain([2, 3]) {
+        let start = (block * 65_536).next_multiple_of(384) + 192;
+        raw[start..start + 9].copy_from_slice("自動車".as_bytes());
+    }
+    fs::write(&src, &raw).unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let model = model();
+    let receipt = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&receipt.index_blake3).unwrap();
+    let report = SemanticIndex::open(&dir, pin, digest, &model)
+        .unwrap()
+        .search("automobile", 20)
+        .unwrap();
+    assert_eq!(report.hits.len(), 14);
+    assert_eq!(report.work.decoded_bytes, raw.len() as u64);
+    assert_eq!(report.work.decoded_chunks, receipt.work.decoded_chunks);
 }
 
 #[test]
@@ -98,8 +125,35 @@ fn model_catalog_and_full_index_must_match_before_delivery() {
             .is_err()
     );
     let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
-    assert_eq!(index.search(q, 1).unwrap().hits.len(), 1);
+    let result = index.search(q, 1).unwrap();
+    assert_eq!(result.hits.len(), 1);
     let mut raw = fs::read(&path).unwrap();
+    // The four one-byte rows are stored verbatim. Recreate a pinned v1
+    // file with the same encoder and catalog, without the length word.
+    assert_eq!(&raw[..8], b"MPSEM002");
+    assert_eq!(raw.len(), 76 + built.rows);
+    assert_eq!(result.vector_read_bytes, raw.len() as u64);
+    let mut v1 = raw.clone();
+    v1[..8].copy_from_slice(b"MPSEM001");
+    v1.drain(72..76);
+    let old = evidence::blake3(&v1);
+    fs::write(
+        dir.join(format!("semantic-{}.bin", evidence::to_hex(&old))),
+        &v1,
+    )
+    .unwrap();
+    let legacy = SemanticIndex::open(&dir, pin, old, &model)
+        .unwrap()
+        .search(q, 1)
+        .unwrap();
+    assert_eq!(legacy.vector_read_bytes, v1.len() as u64);
+    assert_eq!(legacy.hits[0].blake3, result.hits[0].blake3);
+    for len in [0, u32::MAX] {
+        let mut bad = raw.clone();
+        bad[72..76].copy_from_slice(&len.to_le_bytes());
+        fs::write(&path, bad).unwrap();
+        assert!(index.search(q, 1).is_err());
+    }
     *raw.last_mut().unwrap() ^= 1;
     fs::write(&path, &raw).unwrap();
     assert!(index.search(q, 1).is_err());
@@ -446,7 +500,13 @@ fn pinned_qzi_finds_short_and_unsegmented_clues_and_rejects_damage() {
     assert!(open().with_qzi([0; 32]).is_err());
     // Keep the directory valid and damage all posting buckets in place.
     let mut bytes = fs::read(&path).unwrap();
-    for byte in &mut bytes[655_456..] {
+    assert_eq!(&bytes[..8], b"MPQZI001");
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert!(open().with_qzi(root_bytes).is_err());
+    *bytes.last_mut().unwrap() ^= 1;
+    let end = bytes.len() - 655_456 - 16_384 * 36;
+    for byte in &mut bytes[8..end] {
         *byte ^= 1;
     }
     fs::write(&path, &bytes).unwrap();

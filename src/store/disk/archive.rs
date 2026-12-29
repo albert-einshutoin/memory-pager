@@ -8,6 +8,7 @@ use crate::{
 };
 mod decode;
 mod index;
+mod pages;
 mod qzi;
 mod recovery;
 mod semantic;

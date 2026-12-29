@@ -49,9 +49,13 @@ still defaults to ruri-v3-130m.
   `empty_rows`. These windows cannot contribute dense matches.
 - Keep the returned `index_blake3` separately. Treat derived vectors like
   sensitive source data. The sidecar `semantic-<index_blake3>.bin` starts
-  with `MPSEM001`, the 32-byte catalog digest and the 32-byte BLAKE3 of the
-  JSON encoder identity. Each following row uses two bits per dimension
-  with implicit byte coordinates. An all-zero row is reserved. A new
+  with `MPSEM002`, the 32-byte catalog digest and the 32-byte BLAKE3 of the
+  JSON encoder identity. Each row uses two bits per dimension with implicit
+  byte coordinates. An all-zero row is reserved. Each page holds up to
+  8,192 rows with a little-endian u32 stored length. The first row is
+  unchanged. Subsequent rows are XORed with their previous original row
+  within the page before zstd compression. If this saves no space, store
+  the original rows verbatim. The pin covers the whole stored file. A new
   encoder or format needs its own index. To rebuild a lost sidecar repeat
   the build with trusted inputs. A mismatched existing file at the target
   name stops publication. Preserve it separately before repairing.
@@ -63,18 +67,22 @@ still defaults to ruri-v3-130m.
   1–20, default 5. A failed request ends the session.
 - The search streams and authenticates every quantized row. It retains
   the top 20 approximate dot products and the best score per 64 KiB
-  block. A worker scores the same bytes the reader hashes with at most
-  two 8,192-row pages in flight. A second worker probes the authenticated
-  lexical indexes for up to 16 more blocks. All workers finish before
+  block. Up to four workers decompress and score one page each, plus
+  one page in the reader. They merge by score and then by source order.
+  `vector_read_bytes` counts bytes read from the file including framing.
+  OS cache hits count too. A separate worker probes the authenticated
+  lexical indexes for up to 16 more blocks. All these workers finish before
   QZT decoding. Without disk QZI, probes use the longest 16 distinct alphanumeric runs of at least four
   bytes and the longest 16 distinct adjacent pairs joined with a space
   of at least seven bytes total. These case-sensitive hints can collide.
   A probe matching more than half the blocks (rounded up) has no vote.
   Up to four slots go to rare word matches. Remaining slots combine
   inverse block frequency votes for words and pairs with a bonus for
-  high vector rank. The index format and trusted digests are unchanged.
+  high vector rank.
 - One forward decode window verifies the selected blocks and their
-  context. Local ranking checks block starts and the original grid.
+  context. The archive reader can prefetch with up to two decoders for
+  at least 32 required blocks, subject to the chunk memory budget.
+  Local ranking checks block starts and the original grid.
   Within a stride it also tries a long line start or a half-stride
   offset to keep a subject with its explanation. Blank spans are skipped.
   Up to 64 passages join the dense shortlist by local relevance. The
@@ -111,25 +119,44 @@ rebuilding vectors, migrating the catalog or changing exact searches.
    identity and catalog checks cover publication. Memory Pager checks
    the file length, QZT binding and every bucket before publishing
    `trigrams-<qzi_root_blake3>.qzi`. An existing file must be byte-identical.
-2. Keep the returned `qzi_root_blake3` outside the archive. It hashes the
-   655,456-byte `QZIDSK01` prefix including the bucket hashes. A trusted
+2. Keep the returned `qzi_root_blake3` outside the archive. It hashes
+   `MPQZI001` followed by the footer. The file starts with that marker,
+   followed by the bucket payloads and then the footer. Each bucket is a
+   zstd frame or the original bytes when compression saves no space.
+   The footer contains the 655,456-byte QZT `QZIDSK01` prefix and 16,384
+   pairs of little-endian u32 stored length and 32-byte BLAKE3 of the stored
+   bucket. This wrapper is specific to Memory Pager. The receipt reports
+   `index_bytes` on disk and `unpacked_bytes` for QZT's intermediate file. A trusted
    build is required because a producer could omit occurrences. Treat
    temporary files, trigrams and positions as sensitive source data.
 3. Add `--qzi-root-blake3 HEX` to `archive semantic` alongside the vector
-   pin. The response echoes the root. The reader authenticates the prefix
-   once and QZT validates every bucket used. A missing or mismatched file,
+   pin. The response echoes the root. The reader authenticates the directory
+   once and stored buckets on access. QZT validates the corresponding decoded
+   bytes. A missing or mismatched file,
    a corrupt accessed bucket or an exhausted budget fails the request.
    Omit this option to use bitmap and vector search alone.
 
 The builder needs 129 file descriptors plus process and reader overhead.
-Allow space beside the archive for up to 8 GiB of scratch files and a
-final index of up to 4 GiB. Vocabulary skew can reach upstream partition
+Allow space beside the archive for up to 8 GiB of scratch partitions and a
+QZT index of up to 4 GiB. During packing the intermediate index coexists
+with the packed output (at most another 4 GiB plus 589,832 bytes).
+Publication rejects either file over 4 GiB.
+Vocabulary skew can reach upstream partition
 or bucket limits earlier. The Memory Pager archive limit remains 2 GiB.
 The index is case-sensitive. Three-scalar probes use posting lists,
 longer probes up to 256 bytes use candidate start blocks. Both operations
 read only QZI. For probes of four bytes or more the bitmap also has to
 agree. Terms outside QZI limits can contribute bitmap votes when at least
 four bytes long. Neither index proves a match.
+
+The pre-compression archives from `36dbb4a` use unframed `MPSEM001` rows
+and native `QZIDSK01` files pinned by their prefix. Readers recognize only
+explicit version markers and normalize both versions before scoring or
+probing. Rebuild each optional index independently with the original
+catalog pin and encoder. Verify the new pins before switching. The old
+files stay in place. Retire the old readers at the next archive major
+format change once the published fixtures and supported stores have
+migrated and the migration check has verified matching results.
 
 With QZI the minimum word length is three bytes. The additional probes
 cover up to 16 consecutive CJK triples and 24 possible subjects marked
@@ -577,8 +604,9 @@ catalog, bitmap and vectors remained byte-identical. Another construction
 produced identical QZI bytes. The directory root was
 `6f1a10182382d3d7d34e11200fb0a9c459af02dcf821f226f9f3a02aeba35fb6`.
 
-With the same inputs as above, set `BASE` to the previous pushed release
-binary and save the QZI receipt's root as `ROOT` outside the store.
+To reproduce that historical comparison use `mp` from `36dbb4a`, set
+`BASE` to the previous pushed release binary and save the QZI receipt's
+root as `ROOT` outside the store.
 
 ```sh
 "$mp" --store "$STORE" --expected-catalog-blake3 "$PIN" archive index-qzi
@@ -611,6 +639,67 @@ on the imported QZT matched all 3,332,822 overlapping start offsets
 and lengths against a streaming reference. Five 512-byte partial reads
 also matched the reference. This exhaustive batch touched all 282 chunks
 once. A query can decode the entire stream in bounded memory.
+
+### Compressed vector and QZI indexes on 1.18 GB
+
+We paired the merged `36dbb4a` release build with the new reader and
+compressed sidecars on the same 1,181,167,547-byte Wikipedia fixture.
+Both used disk QZI, the same catalog, Potion Base 8M, Rust 1.96.0,
+Accelerate and six Rayon threads on macOS 27.0 arm64. The 40 questions
+from `disk-qzi.tsv` are a fixed regression panel, already used above.
+Each process answered each question three times, alternating which
+process went first. We kept filesystem caches intact. Compare within
+this run because host load and tail latency varied across runs.
+
+| Metric | 36dbb4a | Compressed |
+| --- | ---: | ---: |
+| Vector bytes streamed per question | 196,861,320 | 154,560,394 |
+| QZI file bytes | 194,213,826 | 100,060,323 |
+| Active archive bytes including QZT, bitmap and catalog | 903,419,151 | 766,964,722 |
+| First / top-five citation covers the full label | 36 / 38 of 40 | 36 / 38 of 40 |
+| Scored passage covers the full label in top five | 35/40 | 35/40 |
+| Warm median / p95 over 120 requests (ms) | 416.23 / 1,169.42 | 337.81 / 631.78 |
+| Slowest warm request (ms) | 1,667.24 | 830.56 |
+| Warm peak process RSS (MiB) | 174.59 | 246.36 |
+| Median / max QZT bytes decoded | 104,841,866 / 146,777,255 | 104,841,866 / 146,777,255 |
+| Fresh process median wall / CPU time, three runs (ms) | 376.45 / 511.72 | 321.75 / 700.49 |
+
+The two optional indexes shrank 34.9% together and vector file reads fell 21.5%.
+Each query still scores every vector row. Only requested QZI buckets
+are read. The archive totals exclude superseded copies and the model.
+A separate streaming comparison decoded all 376 vector pages and 16,384
+QZI buckets using Python zstandard and checked every payload byte against
+the previous files. The paired harness checked every quotation against
+the raw oracle and required equal responses apart from the two pins and
+the new read counter. Both versions missed questions 26 and 39.
+
+We also compared the previous build, the new reader using the original
+pins and the new reader using compressed files on all 127 earlier cases.
+All three returned identical evidence, scores, order and QZT work. Full
+citation coverage remained 43/47, 39/40 on `independent.tsv` and 39/40
+on `replication.tsv`. Those cases are development data.
+
+Warm median and p95 fell 18.8% and 46.0% with the combined compression,
+parallel scoring and bounded QZT prefetch changes. Fresh CPU time rose
+36.9%. Peak RSS came within 9.64 MiB of the 256 MiB fixture threshold.
+This comparison gives no throughput guarantee on a busy server.
+Building vectors took 121.42 s and 153.66 MiB peak RSS. QZI took
+34.85 s and 107.98 MiB, with 1,979,576,664 bytes of scratch partitions
+and a 194,213,826-byte intermediate index.
+
+To reproduce, run `cargo build --release --locked --features accelerate --bin memory-pager`
+for both versions. Set `BASE` to the binary from `36dbb4a`
+and `mp` to the new binary. Run both index commands above with each
+binary against the same private copy. Save each pair of receipts
+separately. Use the old vector and QZI pins as `OLD_VECTOR` and
+`OLD_ROOT` and the new pins as `VECTOR` and `ROOT`.
+
+```sh
+export RAYON_NUM_THREADS=6
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --compare "$BASE" --panel disk-qzi \
+  --compare-index-blake3 "$OLD_VECTOR" --compare-qzi-root-blake3 "$OLD_ROOT"
+```
 
 ## Shared batch decoding on 1.18 GB
 

@@ -1,6 +1,7 @@
 """Measure the pinned, local Wikipedia semantic archive. No model or corpus download."""
 import argparse
 from contextlib import ExitStack, contextmanager
+from copy import copy
 import hashlib
 import json
 import math
@@ -74,6 +75,8 @@ def session(args, source, binary, sets, summary, root):
     if root:
         command.extend(["--qzi-root-blake3", root])
         summary["qzi_root_blake3"] = root
+        summary["qzi_bytes"] = (Path(args.store) / f"trigrams-{root}.qzi").stat().st_size
+    summary["vector_bytes"] = (Path(args.store) / f"semantic-{args.index}.bin").stat().st_size
     cold, latencies, expected, results = [], [], {}, {}
     probe = next(iter(sets.values()))[0]
     for _ in range(3):
@@ -92,9 +95,16 @@ def session(args, source, binary, sets, summary, root):
             elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
             require(line.endswith(b"\n"), "incomplete response")
             require(expected.setdefault(case, line) == line, "repeat result changed")
-            results[case] = check(json.loads(line), case, source, args, root)
+            reply = json.loads(line)
+            results[case] = check(reply, case, source, args, root)
             if timed:
                 latencies.append(elapsed_ms)
+            if args.compare_index_blake3:
+                read = reply.pop("vector_read_bytes", None)
+                if binary == args.binary or read is not None:
+                    require(read == summary["vector_bytes"], "incorrect vector byte count")
+                del reply["index_blake3"], reply["qzi_root_blake3"]
+                return reply
 
         try:
             send(probe, False)
@@ -123,16 +133,22 @@ def run(args, source, sets, *binaries):
     cases = [case for group in sets.values() for case in group]
     summaries = [{} for _ in binaries]
     with ExitStack() as stack:
-        # Only the candidate (last process) receives the optional directory pin.
-        roots = [None] * (len(binaries) - 1) + [args.qzi_root_blake3]
-        clients = [stack.enter_context(session(args, source, binary, sets, summary, root))
-                   for binary, summary, root in zip(binaries, summaries, roots, strict=True)]
+        # A format comparison pins both stores' sidecars. The earlier QZI
+        # ablation shares one vector file and only pins QZI on the candidate.
+        clients = []
+        for binary, summary in zip(binaries, summaries, strict=True):
+            cfg = copy(args)
+            if len(binaries) == 2 and not clients:
+                cfg.index = args.compare_index_blake3 or args.index
+                cfg.qzi_root_blake3 = args.compare_qzi_root_blake3
+            clients.append(stack.enter_context(session(cfg, source, binary, sets, summary, cfg.qzi_root_blake3)))
         # Pair each question on the same host without overlapping work.
         # Balance first access to cached files across the two processes.
         for order in (cases, reversed(cases), cases):
             for case in order:
-                for send in clients:
-                    send(case, True)
+                replies = [send(case, True) for send in clients]
+                if args.compare_index_blake3:
+                    require(replies[0] == replies[1], "search result changed after repacking")
                 clients.reverse()
     return summaries
 
@@ -161,6 +177,9 @@ def benchmark(args, source):
     passed = (candidate[panel]["top5"] * 100 >= 95 * len(cases)
               and all(candidate["warm"][key] <= baseline["warm"][key]
                       for key in ("median_ms", "p95_ms")))
+    if args.compare_index_blake3:
+        passed &= all(candidate[key] < baseline[key] for key in ("vector_bytes", "qzi_bytes"))
+        passed &= candidate["warm"]["median_ms"] < baseline["warm"]["median_ms"]
     return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 
 
@@ -171,8 +190,14 @@ if __name__ == "__main__":
     parser.add_argument("--qzi-root-blake3", help="pin the candidate's optional disk QZI")
     parser.add_argument("--compare", metavar="BASELINE",
                         help="compare on a frozen panel (default: replication)")
+    parser.add_argument("--compare-index-blake3", help="baseline vector pin for lossless comparison")
+    parser.add_argument("--compare-qzi-root-blake3", help="baseline QZI pin for lossless comparison")
     parser.add_argument("--panel", choices=PANELS, help="select a frozen panel with --compare")
     arguments = parser.parse_args()
+    if (arguments.compare_index_blake3 or arguments.compare_qzi_root_blake3) and not all((
+            arguments.compare, arguments.qzi_root_blake3, arguments.compare_index_blake3,
+            arguments.compare_qzi_root_blake3)):
+        parser.error("lossless comparison requires --compare and both sets of pins")
     if arguments.panel == "disk-qzi" and not arguments.qzi_root_blake3:
         parser.error("disk-qzi requires --qzi-root-blake3")
     if arguments.panel and not arguments.compare:
@@ -183,4 +208,4 @@ if __name__ == "__main__":
         result = benchmark(arguments, corpus)
         print(json.dumps(result, indent=2))
         if arguments.compare and not result["passed"]:
-            sys.exit("independent recall or latency target missed")
+            sys.exit("recall, latency or index size target missed")

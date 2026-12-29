@@ -1,10 +1,10 @@
 //! Optional, content-addressed vector sidecar. Rows have implicit source
 //! offsets. Trust the caller's digest, never a digest read from the store.
-use super::qzi::Hints;
 use super::{
     Archive, BLOCK, Error, NamedTempFile, Path, Reads, Result, Window, Work, blake3, io_at,
     position, regular, to_hex,
 };
+use super::{pages, qzi::Hints};
 use crate::lexical::{Bm25, tokenize};
 use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
 use serde::Serialize;
@@ -18,6 +18,7 @@ use std::{
 const STEP: usize = 384;
 const BATCH: usize = 512;
 const PAGE: usize = 8192;
+const _: () = assert!(PAGE.is_multiple_of(BATCH));
 const WIDTH: usize = MAX_PASSAGE_BYTES;
 
 #[derive(Debug, Serialize)]
@@ -41,7 +42,7 @@ fn header(archive: &Archive, model: &dyn Embedder) -> Result<Vec<u8>> {
             "expected 4..1024 dimensions in groups of four".into(),
         ));
     }
-    let mut bytes = b"MPSEM001".to_vec();
+    let mut bytes = b"MPSEM002".to_vec();
     bytes.extend(archive.digest);
     bytes.extend(blake3(&serde_json::to_vec(info)?));
     Ok(bytes)
@@ -148,6 +149,9 @@ impl Archive {
             out.write_all(data).map_err(io_at(dir))
         };
         write(&header(archive, model)?)?;
+        let width = model.info().dims / 4;
+        let mut encoder = zstd::bulk::Compressor::new(1).map_err(io_at(dir))?;
+        let mut packed = Vec::with_capacity(PAGE * width);
         let mut window = Window::default();
         let mut empty_rows = 0;
         Reads::stripe(archive, &[], 0, false, |reads| {
@@ -160,11 +164,15 @@ impl Archive {
                 for offset in (0..(stop - first) * STEP).step_by(STEP) {
                     texts.push(text(&bytes[offset..bytes.len().min(offset + WIDTH)])?.1);
                 }
-                let mut packed = Vec::with_capacity(texts.len() * model.info().dims / 4);
                 for vector in documents(model, &texts)? {
                     empty_rows += usize::from(!quantize(&vector, &mut packed));
                 }
-                write(&packed)?;
+                if stop.is_multiple_of(PAGE) || stop == count {
+                    let frame = pages::encode(&mut encoder, &packed, width)?;
+                    write(&pages::length(frame.len())?)?;
+                    write(&frame)?;
+                    packed.clear();
+                }
             }
             Ok(())
         })?;
@@ -217,6 +225,8 @@ pub struct SemanticSearch {
     pub approximate: bool,
     pub rows: usize,
     pub candidates: usize,
+    /// Bytes consumed from the vector sidecar, including the header.
+    pub vector_read_bytes: u64,
     pub hits: Vec<SemanticHit>,
     pub work: Work,
 }
@@ -251,13 +261,43 @@ fn scores(query: &[f32]) -> Vec<[i32; 256]> {
         .collect()
 }
 
+struct Page {
+    first: usize,
+    bytes: Vec<u8>,
+    raw_len: usize,
+}
+
+type Best = BinaryHeap<(Reverse<i32>, usize)>;
+
+fn keep(best: &mut Best, key: (Reverse<i32>, usize)) {
+    if best.len() < DENSE {
+        best.push(key);
+    } else if key < best.peek().copied().expect("full heap") {
+        *best.peek_mut().expect("full heap") = key;
+    }
+}
+
 fn score_pages(
-    pages: impl IntoIterator<Item = (usize, Vec<u8>)>,
+    input: std::sync::mpsc::Receiver<Page>,
     table: &[[i32; 256]],
-    peaks: &mut [i32],
-) -> BinaryHeap<(Reverse<i32>, usize)> {
+    count: usize,
+) -> Result<(Best, Vec<i32>)> {
+    let mut peaks = vec![i32::MIN; count];
     let mut best = BinaryHeap::with_capacity(DENSE + 1);
-    for (first, page) in pages {
+    let mut scratch = Vec::new();
+    for Page {
+        first,
+        bytes,
+        raw_len,
+    } in input
+    {
+        let page = if bytes.len() == raw_len {
+            &bytes
+        } else {
+            scratch.resize(raw_len, 0);
+            pages::decode(&bytes, &mut scratch, table.len()).map_err(io_at("vector page"))?;
+            &scratch
+        };
         for (i, row) in page.chunks_exact(table.len()).enumerate() {
             if row.iter().all(|b| *b == 0) {
                 continue;
@@ -265,15 +305,10 @@ fn score_pages(
             let score: i32 = row.iter().zip(table).map(|(&b, t)| t[b as usize]).sum();
             let peak = &mut peaks[(first + i) * STEP / BLOCK];
             *peak = (*peak).max(score);
-            let key = (Reverse(score), first + i);
-            if best.len() < DENSE {
-                best.push(key);
-            } else if key < best.peek().copied().expect("full heap") {
-                *best.peek_mut().expect("full heap") = key;
-            }
+            keep(&mut best, (Reverse(score), first + i));
         }
     }
-    best
+    Ok((best, peaks))
 }
 
 impl<'a> SemanticIndex<'a> {
@@ -284,7 +319,10 @@ impl<'a> SemanticIndex<'a> {
         digest: [u8; 32],
         model: &'a dyn Embedder,
     ) -> Result<Self> {
-        let archive = Archive::open(dir, Some(catalog))?;
+        let mut archive = Archive::open(dir, Some(catalog))?;
+        // Leave room for the resident encoder and decoder scratch. The
+        // archive's chunk-size budget can still require serial decoding.
+        archive.worker_limit = archive.worker_limit.min(2);
         Ok(Self {
             header: header(&archive, model)?,
             archive,
@@ -305,55 +343,119 @@ impl<'a> SemanticIndex<'a> {
         Ok(self)
     }
 
-    fn shortlist(&self, query: &[f32], count: usize, peaks: &mut [i32]) -> Result<Vec<usize>> {
-        let expected = &self.header;
+    // MPSEM001 has no page lengths. Normalize both layouts to the same
+    // bounded input and authenticate the exact bytes sent to the scorers.
+    fn read_pages(
+        &self,
+        count: usize,
+        width: usize,
+        senders: &[std::sync::mpsc::SyncSender<Page>],
+    ) -> Result<u64> {
         let (mut file, size) = regular(&self.path)?;
-        let table = scores(query);
-        let width = table.len();
-        if size != (expected.len() + count * width) as u64 {
-            return Err(Error::Invalid("semantic index size mismatch".into()));
-        }
-        let mut data = vec![0; expected.len()];
+        let mut data = vec![0; self.header.len()];
         file.read_exact(&mut data).map_err(io_at(&self.path))?;
-        if &data != expected {
+        let packed = &data[..8] == b"MPSEM002";
+        if (!packed && &data[..8] != b"MPSEM001") || data[8..] != self.header[8..] {
             return Err(Error::Invalid(
                 "semantic index format, archive or embedder mismatch".into(),
             ));
         }
+        let raw = data.len() + count * width;
+        if (packed && size > (raw + 4 * count.div_ceil(PAGE)) as u64)
+            || (!packed && size != raw as u64)
+        {
+            return Err(Error::Invalid("semantic index size mismatch".into()));
+        }
         let mut digest = blake3::Hasher::new();
         digest.update(&data);
-        // Hash and score the same bytes. A rendezvous keeps at most two
-        // pages live, even when the reader outruns the scoring worker.
-        let best = std::thread::scope(|scope| -> Result<_> {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(0);
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, move || score_pages(rx, &table, peaks))
-                .map_err(io_at("vector scoring"))?;
-            let sent = (0..count).step_by(PAGE).try_for_each(|first| {
-                let mut page = vec![0; (count - first).min(PAGE) * width];
-                file.read_exact(&mut page).map_err(io_at(&self.path))?;
-                digest.update(&page);
-                tx.send((first, page))
-                    .map_err(|_| Error::Invalid("vector scoring stopped".into()))
-            });
-            // Close even on read failure, and join even on send failure.
-            // Otherwise scope would propagate the worker panic itself.
-            drop(tx);
-            let best = worker
-                .join()
-                .map_err(|_| Error::Invalid("vector scoring failed".into()))?;
-            sent?;
-            Ok(best)
-        })?;
-        if digest.finalize().as_bytes() != &self.digest {
-            return Err(Error::Invalid("semantic index checksum mismatch".into()));
+        let mut total = data.len();
+        for (page, first) in (0..count).step_by(PAGE).enumerate() {
+            let raw_len = (count - first).min(PAGE) * width;
+            let len = if packed {
+                let mut prefix = [0; 4];
+                file.read_exact(&mut prefix).map_err(io_at(&self.path))?;
+                digest.update(&prefix);
+                total += prefix.len();
+                u32::from_le_bytes(prefix) as usize
+            } else {
+                raw_len
+            };
+            if !(1..=raw_len).contains(&len) {
+                return Err(Error::Invalid("invalid vector page length".into()));
+            }
+            let mut bytes = vec![0; len];
+            file.read_exact(&mut bytes).map_err(io_at(&self.path))?;
+            digest.update(&bytes);
+            total += len;
+            senders[page % senders.len()]
+                .send(Page {
+                    first,
+                    bytes,
+                    raw_len,
+                })
+                .map_err(|_| Error::Invalid("vector scoring stopped".into()))?;
         }
+        if total as u64 != size || digest.finalize().as_bytes() != &self.digest {
+            return Err(Error::Invalid(
+                "semantic index size or checksum mismatch".into(),
+            ));
+        }
+        Ok(size)
+    }
+
+    fn shortlist(
+        &self,
+        query: &[f32],
+        count: usize,
+        peaks: &mut [i32],
+    ) -> Result<(Vec<usize>, u64)> {
+        let table = scores(query);
+        let n = peaks.len();
+        let lanes = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(count.div_ceil(PAGE));
+        // A global top-20 entry is always in its worker's local top 20.
+        // Merge with the original total order, including equal-score rows.
+        let (best, read) = std::thread::scope(|scope| -> Result<_> {
+            let mut senders = Vec::new();
+            let mut workers = Vec::new();
+            for _ in 0..lanes {
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                let table = &table;
+                workers.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || score_pages(rx, table, n))
+                        .map_err(io_at("vector scoring"))?,
+                );
+                senders.push(tx);
+            }
+            let read = self.read_pages(count, table.len(), &senders);
+            drop(senders);
+            // Join every worker even if another lane or the reader failed.
+            let results = workers
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect::<Vec<_>>();
+            let mut best = Best::with_capacity(DENSE + 1);
+            for result in results {
+                let (local, maxima) =
+                    result.map_err(|_| Error::Invalid("vector scoring failed".into()))??;
+                for key in local {
+                    keep(&mut best, key);
+                }
+                for (dst, score) in peaks.iter_mut().zip(maxima) {
+                    *dst = (*dst).max(score);
+                }
+            }
+            Ok((best, read?))
+        })?;
         let mut offsets = best
             .into_iter()
             .map(|(_, row)| row * STEP)
             .collect::<Vec<_>>();
         offsets.sort_unstable();
-        Ok(offsets)
+        Ok((offsets, read))
     }
 
     fn lexical_blocks(mut votes: Vec<f64>, mut selected: Vec<usize>, peaks: &[i32]) -> Vec<usize> {
@@ -397,26 +499,34 @@ impl<'a> SemanticIndex<'a> {
         let index = &self.archive.index;
         let n = peaks.len();
         let qzi = self.qzi.as_ref();
-        let (offsets, (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, || hints(index, qzi, n, query))
-                .map_err(io_at("archive lexical probe"))?;
-            let offsets = self.shortlist(&q[0], count, &mut peaks);
-            let hints = worker
-                .join()
-                .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
-            Ok((offsets?, hints?))
-        })?;
+        let ((offsets, vector_read_bytes), (votes, selected)) =
+            std::thread::scope(|scope| -> Result<_> {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, || hints(index, qzi, n, query))
+                    .map_err(io_at("archive lexical probe"))?;
+                let offsets = self.shortlist(&q[0], count, &mut peaks);
+                let hints = worker
+                    .join()
+                    .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
+                Ok((offsets?, hints?))
+            })?;
         let mut window = Window::default();
         let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
         blocks.extend(Self::lexical_blocks(votes, selected, &peaks));
         blocks.sort_unstable();
         blocks.dedup();
         let mut pages = Vec::new();
-        // Keep only one decode window across the ordered neighborhoods.
-        // Per-request parallel workers retain too much decoder scratch in
-        // long-lived processes with a resident model and wide QZT chunks.
-        Reads::stripe(&self.archive, &[], 0, false, |reads| {
+        // Plan precisely the blocks that span() verifies, including both
+        // context edges. Share one ordered window across overlapping jobs.
+        let mut required = Vec::new();
+        for &block in &blocks {
+            let start = block.saturating_sub(CONTEXT) / BLOCK * BLOCK;
+            let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
+            required.extend((start..end).step_by(BLOCK));
+        }
+        required.sort_unstable();
+        required.dedup();
+        Reads::stripe(&self.archive, &required, 0, true, |reads| {
             for &block in &blocks {
                 let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
                 pages.push(
@@ -438,6 +548,7 @@ impl<'a> SemanticIndex<'a> {
             approximate: true,
             rows: count,
             candidates,
+            vector_read_bytes,
             hits,
             work,
         })
