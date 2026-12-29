@@ -89,3 +89,17 @@ passage** covering the whole label. The maximum stays 480 bytes. Do not
 combine spans or give credit for the wider citation. Report both sets
 of ranks and retain misses. Any tuning using this panel requires another
 independent evaluation.
+
+## Scored passage replication
+
+The first scored holdout returned 36/40 scored hits and 37/40 citations
+for both `2435191` and `6fe9388`. Keep it intact and report it as
+development data after inspecting its misses. Freeze
+[scored-replication.tsv](scored-replication.tsv) with SHA-256
+`b7959ef1151b8afbc3c6a0f85b5bd3f6cca69cd05f59dd1ff8d282b293f75a24`
+before further retrieval changes. Use the same filters and English
+question procedure, starting three eighths into each stratum at
+floor(size × (8i + 3) / 320). Exclude all 207 prior labels' blocks.
+Keep the same baseline, scoring rule, latency, integrity, partial
+decoding and memory requirements. Run the frozen final candidate
+on all 40 new questions without tuning against this second panel.
