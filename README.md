@@ -121,6 +121,10 @@ first. Protect the index and scratch space like the original text.
 
 Save the returned `qzi_root_blake3` outside the store as `qzi_pin`.
 Only queries that specify the pin use QZI. Errors on that path stop the search.
+New builds compress both indexes independently. Existing pins still work.
+To migrate, repeat the index commands and switch to the new pins after
+verification. Allow space for both versions. `vector_read_bytes` reports
+the vector file bytes read for each question, including its header.
 
 ```sh
 "$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \

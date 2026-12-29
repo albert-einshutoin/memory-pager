@@ -103,6 +103,9 @@ MEMORY_PAGER_BIN="$mp" scripts/fetch-model.sh potion-base-8M "$MEMORY_PAGER_MODE
 
 返された `qzi_root_blake3` をストアの外に保管し、`qzi_pin` に設定します。
 検索でこの値を指定するとQZIを使います。読んだ索引に破損があれば検索を中止します。
+新規作成時はベクトル索引とQZIを個別に圧縮します。従来のハッシュも使えます。
+移行時は新旧両方の容量を確保し、各索引を再作成して検証後にハッシュを切り替えてください。
+検索結果の `vector_read_bytes` は、質問ごとにヘッダーを含めて読み込んだベクトル索引のバイト数です。
 
 ```sh
 "$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
