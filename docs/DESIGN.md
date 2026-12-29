@@ -76,6 +76,10 @@ page binds the original row IDs and vectors under a pinned directory.
 The query's centroid scores determine how many pages to read. In this
 mode, section scores narrow lexical reranking while preserving the
 dense shortlist. Sections share verified context at hard boundaries.
+An opening line can contribute a separate scored passage even inside
+an earlier citation if it adds half a grid step of new evidence
+or a majority of a shorter passage.
+Use passage coordinates to distinguish hits sharing a citation.
 Both layouts merge worker-local top lists and per-block maxima before
 the bounded QZT reads. Only the ordinary document store uses the ruri-specific CJK and evidence thresholds.
 

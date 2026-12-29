@@ -152,11 +152,15 @@ QZI is optional. Search reads the clustered file, checking each accessed
 page and retrieving evidence by the original row IDs. It can miss
 candidates. Omit `--routes-blake3` to score and verify the original index.
 The number of pages depends on the query. Existing clustered indexes
-work unchanged. On the [1.18 GB benchmark](docs/eval/archive.md#adaptive-selection),
-citation Recall@5 stayed at 38/40 while warm median latency fell 24.5%.
-On BEIR SciFact, document Recall@5 rose from 66.92% to 70.65% and
-warm median latency fell 39.9%. The clustered file is 22.3% larger
-than the original vector index.
+work unchanged. Distinct scored passages can share a wider citation.
+On a [new 40-question panel](docs/eval/archive.md#scored-passage-retrieval)
+over 1.18 GB of Wikipedia, both clustered versions covered 40/40
+labels within the scored 480-byte windows. On 167 earlier questions,
+coverage rose from 156 to 160. Wikipedia median latency fell in three
+paired runs, but p95 rose in two of them.
+BEIR SciFact document Recall@5 held at 70.65% while the warm median
+fell from 26.37 to 20.18 ms. The clustered file is 22.3% larger than
+the original vector index.
 
 ## Local semantic search
 
