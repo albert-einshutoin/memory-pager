@@ -776,7 +776,8 @@ impl<'a> SemanticIndex<'a> {
 
 // Context is for reading. In clustered search a separate line may
 // supply new evidence even when its entire text is already quoted.
-// Keep it if more than half of its scored bytes are new to this hit.
+// Keep a new half-stride of evidence. For a short final passage,
+// still require a majority of previously unscored bytes.
 fn duplicate(hit: &SemanticHit, span: &Range<u64>, opening: bool) -> bool {
     if hit.offset > span.start || hit.offset + (hit.length as u64) < span.end {
         return false;
@@ -785,7 +786,8 @@ fn duplicate(hit: &SemanticHit, span: &Range<u64>, opening: bool) -> bool {
     let covered = end
         .min(span.end)
         .saturating_sub(hit.passage_offset.max(span.start));
-    !opening || 2 * covered >= span.end - span.start
+    let length = span.end - span.start;
+    !opening || length - covered < (length / 2 + 1).min((STEP / 2) as u64)
 }
 
 // Rank sections before building overlapping passages.
@@ -965,11 +967,11 @@ fn matches(
     })
 }
 
-fn vote(votes: &mut [f64], matching: &[usize]) {
+fn vote(votes: &mut [f64], matching: &[usize], combine: fn(f64, f64) -> f64) {
     if !matching.is_empty() {
         let weight = ((votes.len() + 1) as f64 / matching.len() as f64).ln();
         for &row in matching {
-            votes[row] += weight;
+            votes[row] = combine(votes[row], weight);
         }
     }
 }
@@ -996,10 +998,31 @@ fn subjects(words: &[&str]) -> Vec<String> {
         }
     }
     names.retain(|name| (3..=96).contains(&name.len()));
-    names.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    // Short numeric subjects would otherwise be displaced by generated
+    // two-word titles on longer queries.
+    names.sort_unstable_by(|a, b| {
+        let priority = |name: &str| (name.bytes().all(|c| c.is_ascii_digit()), name.len());
+        priority(b).cmp(&priority(a)).then(a.cmp(b))
+    });
     names.dedup();
     names.truncate(24);
     names
+}
+
+#[test]
+fn rare_numeric_subject_survives_a_crowded_probe_budget() {
+    let words = "Which assembly approved draft 317 before another meeting about regional funding proposals began last spring"
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let names = subjects(&words);
+    assert_eq!(names.len(), 24);
+    assert!(names.iter().any(|name| name == "317"));
+
+    let mut marked = [0.; 8];
+    vote(&mut marked, &[0, 1, 2], f64::max);
+    vote(&mut marked, &[0, 3, 4], f64::max);
+    vote(&mut marked, &[5], f64::max);
+    assert_eq!(strongest(&marked, 1), [5]);
 }
 
 // Keep some single-word hints even if an incidental phrase dominates.
@@ -1080,25 +1103,31 @@ fn hints(
 
     let mut votes = vec![0.; count];
     for list in &lists[..titles] {
-        vote(&mut votes, list);
+        vote(&mut votes, list, std::ops::Add::add);
     }
     let mut selected = Vec::new();
     if titles < pairs {
         let mut marked = vec![0.; count];
+        // A block containing many incidental marked words should not
+        // crowd out a rare name. Reserve the subject slots using the most
+        // specific single match, with the rest of the query as context.
         for list in &lists[titles..pairs] {
-            vote(&mut marked, list);
+            vote(&mut marked, list, f64::max);
+        }
+        for (vote, title) in votes.iter_mut().zip(&mut marked) {
+            *vote += *title;
+            if *title > 0. {
+                *title += 0.25 * *vote;
+            }
         }
         selected = strongest(&marked, 4);
-        for (vote, title) in votes.iter_mut().zip(marked) {
-            *vote += title;
-        }
     }
     for &i in &selected {
         votes[i] = 0.;
     }
     selected.extend(strongest(&votes, 4));
     for list in &lists[pairs..] {
-        vote(&mut votes, list);
+        vote(&mut votes, list, std::ops::Add::add);
     }
     Ok((votes, selected))
 }

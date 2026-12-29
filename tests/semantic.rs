@@ -83,7 +83,7 @@ fn clustered_results_keep_distinct_scored_evidence_inside_one_citation() {
     let src = tmp.path().join("source");
     // The first scored passage includes the second paragraph's heading,
     // but its answer appears later. Both passages fit in one citation.
-    let first = format!("{:<255}\n", "**Amber** was proposed in June.");
+    let first = format!("{:<191}\n", "**Amber** was proposed in June.");
     let second = format!("Amber decision {} approved in July.", "岸".repeat(100));
     fs::write(&src, format!("{first}{second:<480}")).unwrap();
     let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
