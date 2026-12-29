@@ -33,3 +33,15 @@ against the same archive, model, questions, host and thread count.
 Require no increase in warm median or p95 latency over 120 requests
 per build, partial QZT decoding for every question and peak process
 RSS below 256 MiB. Keep the cold starts separate.
+
+## Replication after the first miss
+
+The first candidate reached 37/40. Keep that panel intact and include
+its results in future comparisons. Treat it as development data for
+all subsequent changes. Freeze a second, final 40-question panel
+(`replication.tsv`) before revising retrieval. Use the same sampling
+procedure, questions in English, evidence rule, speed, RSS and recall
+thresholds. Move each starting point to the first quarter of its stratum.
+Skip 64 KiB blocks containing any previous gold label. This advances
+question 17 to the next eligible block. Require 38/40 on the replication
+alone. Report the first panel separately even if the replication passes.
