@@ -69,9 +69,12 @@ For [semantic retrieval](eval/archive.md#semantic-retrieval),
 `Archive::index_semantic` builds an optional, content-addressed index
 from verified blocks. `SemanticIndex::open` needs the original catalog pin,
 the trusted index digest and the same encoder. Each search authenticates
-the compressed vector pages and verifies returned QZT ranges. The reader
-streams all rows, merges worker-local top lists and per-block maxima, and
-finishes vector scoring before the bounded QZT reads. Only the ordinary
+the vector pages it consumes and verifies returned QZT ranges. The reader
+streams all rows by default. With a separate [route pin](eval/archive.md#selective-vector-reads)
+it reads a separate file of vectors clustered by similarity. Each selected
+page binds the original row IDs and vectors under a pinned directory.
+Both layouts merge worker-local top lists and per-block maxima before
+the bounded QZT reads. Only the ordinary
 document store uses the ruri-specific CJK and evidence thresholds.
 
 `Archive::index_qzi` optionally adds a disk QZI with its own trusted

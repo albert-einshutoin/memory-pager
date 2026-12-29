@@ -1,14 +1,17 @@
-//! Optional, content-addressed vector sidecar. Rows have implicit source
-//! offsets. Trust the caller's digest, never a digest read from the store.
+//! Pinned vectors. Source-order pages have implicit row IDs. Clustered
+//! pages carry the original IDs so both layouts use one scorer.
 use super::{
     Archive, BLOCK, Error, NamedTempFile, Path, Reads, Result, Window, Work, blake3, io_at,
     position, regular, to_hex,
 };
-use super::{pages, qzi::Hints};
+use super::{Prefetch, pages, qzi::Hints};
 use crate::lexical::{Bm25, tokenize};
 use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
 use serde::Serialize;
 use std::io::{BufWriter, Read, Write};
+mod routes;
+pub use routes::RouteReceipt;
+use routes::Routes;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet},
@@ -154,7 +157,7 @@ impl Archive {
         let mut packed = Vec::with_capacity(PAGE * width);
         let mut window = Window::default();
         let mut empty_rows = 0;
-        Reads::stripe(archive, &[], 0, false, |reads| {
+        Reads::stripe(archive, &[], 0, Prefetch::Off, |reads| {
             for first in (0..count).step_by(BATCH) {
                 let stop = count.min(first + BATCH);
                 let start = first * STEP;
@@ -225,8 +228,14 @@ pub struct SemanticSearch {
     pub approximate: bool,
     pub rows: usize,
     pub candidates: usize,
-    /// Bytes consumed from the vector sidecar, including the header.
+    /// Vector bytes read for this query, excluding any one-time directory load.
     pub vector_read_bytes: u64,
+    pub vector_pages: usize,
+    pub vector_pages_read: usize,
+    /// Pinned directory loaded once when opening this session.
+    pub routes_open_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routes_blake3: Option<String>,
     pub hits: Vec<SemanticHit>,
     pub work: Work,
 }
@@ -239,6 +248,13 @@ pub struct SemanticIndex<'a> {
     digest: [u8; 32],
     header: Vec<u8>,
     qzi: Option<Hints>,
+    routes: Option<Routes>,
+}
+
+const LEVELS: [f32; 4] = [-3., -1., 1., 3.];
+
+fn score(row: &[u8], table: &[[i32; 256]]) -> i32 {
+    row.iter().zip(table).map(|(&b, t)| t[b as usize]).sum()
 }
 
 // Precompute four dot-product contributions per byte. Even for 1024
@@ -253,7 +269,7 @@ fn scores(query: &[f32]) -> Vec<[i32; 256]> {
             std::array::from_fn(|byte| {
                 let mut sum = 0.;
                 for (i, v) in group.iter().enumerate() {
-                    sum += v * [-3., -1., 1., 3.][(byte >> (i * 2)) & 3];
+                    sum += v * LEVELS[(byte >> (i * 2)) & 3];
                 }
                 (sum * 4096.).round() as i32
             })
@@ -262,9 +278,32 @@ fn scores(query: &[f32]) -> Vec<[i32; 256]> {
 }
 
 struct Page {
-    first: usize,
+    first: Option<usize>,
     bytes: Vec<u8>,
     raw_len: usize,
+}
+
+impl Page {
+    fn decode<'a>(&'a self, width: usize, scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+        if self.bytes.len() == self.raw_len {
+            return Ok(&self.bytes);
+        }
+        scratch.resize(self.raw_len, 0);
+        pages::decode(
+            &self.bytes,
+            scratch,
+            if self.first.is_some() { width } else { 0 },
+        )
+        .map_err(io_at("vector page"))?;
+        Ok(scratch)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PageReads {
+    bytes: u64,
+    pages: usize,
+    total: usize,
 }
 
 type Best = BinaryHeap<(Reverse<i32>, usize)>;
@@ -278,34 +317,38 @@ fn keep(best: &mut Best, key: (Reverse<i32>, usize)) {
 }
 
 fn score_pages(
-    input: std::sync::mpsc::Receiver<Page>,
+    input: impl Iterator<Item = Result<Page>>,
     table: &[[i32; 256]],
     count: usize,
+    row_count: usize,
 ) -> Result<(Best, Vec<i32>)> {
     let mut peaks = vec![i32::MIN; count];
     let mut best = BinaryHeap::with_capacity(DENSE + 1);
     let mut scratch = Vec::new();
-    for Page {
-        first,
-        bytes,
-        raw_len,
-    } in input
-    {
-        let page = if bytes.len() == raw_len {
-            &bytes
-        } else {
-            scratch.resize(raw_len, 0);
-            pages::decode(&bytes, &mut scratch, table.len()).map_err(io_at("vector page"))?;
-            &scratch
-        };
-        for (i, row) in page.chunks_exact(table.len()).enumerate() {
+    for input_page in input {
+        let input_page = input_page?;
+        let first = input_page.first;
+        let page = input_page.decode(table.len(), &mut scratch)?;
+        let stride = table.len() + if first.is_none() { 4 } else { 0 };
+        let mut previous = None;
+        for (i, record) in page.chunks_exact(stride).enumerate() {
+            let (id, row) = if let Some(start) = first {
+                (start + i, record)
+            } else {
+                let id = u32::from_le_bytes(record[..4].try_into().expect("row ID")) as usize;
+                if id >= row_count || previous.is_some_and(|last| last >= id) {
+                    return Err(Error::Invalid("invalid clustered vector row".into()));
+                }
+                previous = Some(id);
+                (id, &record[4..])
+            };
             if row.iter().all(|b| *b == 0) {
                 continue;
             }
-            let score: i32 = row.iter().zip(table).map(|(&b, t)| t[b as usize]).sum();
-            let peak = &mut peaks[(first + i) * STEP / BLOCK];
+            let score = score(row, table);
+            let peak = &mut peaks[id * STEP / BLOCK];
             *peak = (*peak).max(score);
-            keep(&mut best, (Reverse(score), first + i));
+            keep(&mut best, (Reverse(score), id));
         }
     }
     Ok((best, peaks))
@@ -330,27 +373,30 @@ impl<'a> SemanticIndex<'a> {
             path: dir.join(name(&digest)),
             digest,
             qzi: None,
+            routes: None,
         })
+    }
+
+    fn directory(&self) -> Result<&Path> {
+        self.path
+            .parent()
+            .ok_or_else(|| Error::Invalid("missing archive directory".into()))
     }
 
     /// Add lexical hints from a separately pinned QZI on this same archive.
     pub fn with_qzi(mut self, root: [u8; 32]) -> Result<Self> {
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| Error::Invalid("missing archive directory".into()))?;
-        self.qzi = Some(Hints::open(dir, &self.archive, root)?);
+        self.qzi = Some(Hints::open(self.directory()?, &self.archive, root)?);
         Ok(self)
     }
 
     // MPSEM001 has no page lengths. Normalize both layouts to the same
     // bounded input and authenticate the exact bytes sent to the scorers.
-    fn read_pages(
+    fn source_pages(
         &self,
         count: usize,
         width: usize,
-        senders: &[std::sync::mpsc::SyncSender<Page>],
-    ) -> Result<u64> {
+        mut visit: impl FnMut(Page) -> Result<()>,
+    ) -> Result<PageReads> {
         let (mut file, size) = regular(&self.path)?;
         let mut data = vec![0; self.header.len()];
         file.read_exact(&mut data).map_err(io_at(&self.path))?;
@@ -369,7 +415,7 @@ impl<'a> SemanticIndex<'a> {
         let mut digest = blake3::Hasher::new();
         digest.update(&data);
         let mut total = data.len();
-        for (page, first) in (0..count).step_by(PAGE).enumerate() {
+        for first in (0..count).step_by(PAGE) {
             let raw_len = (count - first).min(PAGE) * width;
             let len = if packed {
                 let mut prefix = [0; 4];
@@ -387,20 +433,23 @@ impl<'a> SemanticIndex<'a> {
             file.read_exact(&mut bytes).map_err(io_at(&self.path))?;
             digest.update(&bytes);
             total += len;
-            senders[page % senders.len()]
-                .send(Page {
-                    first,
-                    bytes,
-                    raw_len,
-                })
-                .map_err(|_| Error::Invalid("vector scoring stopped".into()))?;
+            visit(Page {
+                first: Some(first),
+                bytes,
+                raw_len,
+            })?;
         }
         if total as u64 != size || digest.finalize().as_bytes() != &self.digest {
             return Err(Error::Invalid(
                 "semantic index size or checksum mismatch".into(),
             ));
         }
-        Ok(size)
+        let n = count.div_ceil(PAGE);
+        Ok(PageReads {
+            bytes: size,
+            pages: n,
+            total: n,
+        })
     }
 
     fn shortlist(
@@ -408,30 +457,58 @@ impl<'a> SemanticIndex<'a> {
         query: &[f32],
         count: usize,
         peaks: &mut [i32],
-    ) -> Result<(Vec<usize>, u64)> {
+    ) -> Result<(Vec<usize>, PageReads)> {
         let table = scores(query);
         let n = peaks.len();
         let lanes = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(4)
             .min(count.div_ceil(PAGE));
+        let selection = self.routes.as_ref().map(|routes| {
+            let (ids, read) = routes.select(query);
+            (routes, ids, read)
+        });
         // A global top-20 entry is always in its worker's local top 20.
         // Merge with the original total order, including equal-score rows.
         let (best, read) = std::thread::scope(|scope| -> Result<_> {
-            let mut senders = Vec::new();
             let mut workers = Vec::new();
-            for _ in 0..lanes {
-                let (tx, rx) = std::sync::mpsc::sync_channel(0);
-                let table = &table;
-                workers.push(
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, move || score_pages(rx, table, n))
-                        .map_err(io_at("vector scoring"))?,
-                );
-                senders.push(tx);
-            }
-            let read = self.read_pages(count, table.len(), &senders);
-            drop(senders);
+            let table = &table;
+            let read = if let Some((routes, ids, read)) = &selection {
+                // Each worker owns an ordered slice of the selected offsets.
+                // A slow positional read cannot stall the other scorers.
+                for part in ids.chunks(ids.len().div_ceil(lanes)) {
+                    workers.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                score_pages(part.iter().map(|&id| routes.load(id)), table, n, count)
+                            })
+                            .map_err(io_at("vector scoring"))?,
+                    );
+                }
+                Ok(*read)
+            } else {
+                // Whole-file authentication requires one sequential reader.
+                let mut senders = Vec::new();
+                for _ in 0..lanes {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                    workers.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                score_pages(rx.into_iter().map(Ok), table, n, count)
+                            })
+                            .map_err(io_at("vector scoring"))?,
+                    );
+                    senders.push(tx);
+                }
+                let mut lane = 0;
+                self.source_pages(count, table.len(), |page| {
+                    senders[lane]
+                        .send(page)
+                        .map_err(|_| Error::Invalid("vector scoring stopped".into()))?;
+                    lane = (lane + 1) % senders.len();
+                    Ok(())
+                })
+            };
             // Join every worker even if another lane or the reader failed.
             let results = workers
                 .into_iter()
@@ -494,24 +571,37 @@ impl<'a> SemanticIndex<'a> {
         let size = position(self.archive.source_bytes())?;
         let count = rows(size);
         let mut peaks = vec![i32::MIN; super::blocks(self.archive.source_bytes())?];
-        // Probe the lexical indexes while streaming the vector file.
+        // Both layouts score independently of the lexical probe.
         // Join before decoding so only one QZT window is resident.
         let index = &self.archive.index;
         let n = peaks.len();
         let qzi = self.qzi.as_ref();
-        let ((offsets, vector_read_bytes), (votes, selected)) =
-            std::thread::scope(|scope| -> Result<_> {
-                let worker = std::thread::Builder::new()
-                    .spawn_scoped(scope, || hints(index, qzi, n, query))
-                    .map_err(io_at("archive lexical probe"))?;
-                let offsets = self.shortlist(&q[0], count, &mut peaks);
-                let hints = worker
-                    .join()
-                    .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
-                Ok((offsets?, hints?))
-            })?;
+        let ((offsets, read), (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || hints(index, qzi, n, query))
+                .map_err(io_at("archive lexical probe"))?;
+            let offsets = self.shortlist(&q[0], count, &mut peaks);
+            let hints = worker
+                .join()
+                .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
+            Ok((offsets?, hints?))
+        })?;
         let mut window = Window::default();
         let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
+        // A clustered page may contain most of a discussion but omit
+        // its introduction or conclusion across a source block boundary.
+        // Reuse duplicate slots for at most two adjacent source blocks.
+        if self.routes.is_some()
+            && let Some(block) = blocks
+                .chunk_by(|a, b| a == b)
+                .find(|group| group.len() > DENSE / 2)
+                .map(|group| group[0])
+        {
+            blocks.push(block.saturating_sub(BLOCK));
+            if block + BLOCK < size {
+                blocks.push(block + BLOCK);
+            }
+        }
         blocks.extend(Self::lexical_blocks(votes, selected, &peaks));
         blocks.sort_unstable();
         blocks.dedup();
@@ -526,17 +616,23 @@ impl<'a> SemanticIndex<'a> {
         }
         required.sort_unstable();
         required.dedup();
-        Reads::stripe(&self.archive, &required, 0, true, |reads| {
-            for &block in &blocks {
-                let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
-                pages.push(
-                    window
-                        .span(reads, block.saturating_sub(CONTEXT), end)?
-                        .to_vec(),
-                );
-            }
-            Ok(())
-        })?;
+        Reads::stripe(
+            &self.archive,
+            &required,
+            0,
+            Prefetch::Neighborhood,
+            |reads| {
+                for &block in &blocks {
+                    let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
+                    pages.push(
+                        window
+                            .span(reads, block.saturating_sub(CONTEXT), end)?
+                            .to_vec(),
+                    );
+                }
+                Ok(())
+            },
+        )?;
         let Window { work, .. } = window;
         drop(window.bytes);
         let (hits, candidates) = self.rerank(&blocks, &pages, &offsets, &q[0], query, limit)?;
@@ -548,7 +644,11 @@ impl<'a> SemanticIndex<'a> {
             approximate: true,
             rows: count,
             candidates,
-            vector_read_bytes,
+            vector_read_bytes: read.bytes,
+            vector_pages: read.total,
+            vector_pages_read: read.pages,
+            routes_open_bytes: self.routes.as_ref().map_or(0, |r| r.open_bytes),
+            routes_blake3: self.routes.as_ref().map(|r| to_hex(&r.pin)),
             hits,
             work,
         })
@@ -691,8 +791,12 @@ fn subject_requires_a_complete_ordered_phrase() {
     }
 }
 
-fn vote(index: &super::Index, qzi: Option<&Hints>, votes: &mut [f64], term: &str) -> Result<()> {
-    let count = votes.len();
+fn matches(
+    index: &super::Index,
+    qzi: Option<&Hints>,
+    count: usize,
+    term: &str,
+) -> Result<Vec<usize>> {
     // Four-byte signatures and collision-free trigrams have different
     // false positives. Intersect them at the owning start block. Three
     // ASCII bytes can only use QZI, long and two-scalar terms only bitmap.
@@ -701,12 +805,12 @@ fn vote(index: &super::Index, qzi: Option<&Hints>, votes: &mut [f64], term: &str
         .map(|h| h.blocks(term))
         .transpose()?;
     if possible.as_ref().is_some_and(Vec::is_empty) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let matching = if term.len() < 4 {
         let Some(ids) = possible else {
             // A single three-byte character is too short for either index.
-            return Ok(());
+            return Ok(Vec::new());
         };
         ids
     } else {
@@ -728,13 +832,20 @@ fn vote(index: &super::Index, qzi: Option<&Hints>, votes: &mut [f64], term: &str
         }
         matching
     };
-    if !matching.is_empty() && matching.len() <= count.div_ceil(2) {
-        let weight = ((count + 1) as f64 / matching.len() as f64).ln();
-        for row in matching {
+    Ok(if matching.len() > count.div_ceil(2) {
+        Vec::new()
+    } else {
+        matching
+    })
+}
+
+fn vote(votes: &mut [f64], matching: &[usize]) {
+    if !matching.is_empty() {
+        let weight = ((votes.len() + 1) as f64 / matching.len() as f64).ln();
+        for &row in matching {
             votes[row] += weight;
         }
     }
-    Ok(())
 }
 
 // Probe marked subjects before decoding so the article introducing a
@@ -773,13 +884,11 @@ fn hints(
     count: usize,
     query: &str,
 ) -> Result<(Vec<f64>, Vec<usize>)> {
-    let mut votes = vec![0.; count];
-    let mut selected = Vec::new();
     let words: Vec<_> = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    for (width, min_bytes) in [(1, if qzi.is_some() { 3 } else { 4 }), (2, 7)] {
+    let phrases = |width, min_bytes| {
         let mut terms: Vec<_> = words
             .windows(width)
             .map(|w| w.join(" "))
@@ -787,37 +896,83 @@ fn hints(
             .collect();
         terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         terms.dedup();
-        for term in terms.into_iter().take(16) {
-            vote(index, qzi, &mut votes, &term)?;
-        }
-        if width == 1 {
-            if qzi.is_some() {
-                // CJK questions often have no spaces between the relevant
-                // name and the question ending. Sample overlapping triples.
-                let chars: Vec<_> = query.chars().collect();
-                for triple in chars
-                    .windows(3)
-                    .filter(|w| w.iter().all(|&c| crate::lexical::cjk(c)))
-                    .take(16)
-                {
-                    vote(index, qzi, &mut votes, &triple.iter().collect::<String>())?;
-                }
-                let mut titles = vec![0.; count];
-                for name in subjects(&words) {
-                    for marker in MARKERS {
-                        vote(index, qzi, &mut titles, &format!("{marker}{name}{marker}"))?;
-                    }
-                }
-                selected = strongest(&titles, 4);
-                for (vote, title) in votes.iter_mut().zip(titles) {
-                    *vote += title;
-                }
+        terms.truncate(16);
+        terms
+    };
+    let mut terms = phrases(1, if qzi.is_some() { 3 } else { 4 });
+    if qzi.is_some() {
+        // A CJK name can run directly into a question ending.
+        let chars: Vec<_> = query.chars().collect();
+        terms.extend(
+            chars
+                .windows(3)
+                .filter(|w| w.iter().all(|&c| crate::lexical::cjk(c)))
+                .take(16)
+                .map(|triple| triple.iter().collect::<String>()),
+        );
+    }
+    let titles = terms.len();
+    if qzi.is_some() {
+        for name in subjects(&words) {
+            for marker in MARKERS {
+                terms.push(format!("{marker}{name}{marker}"));
             }
-            for &i in &selected {
-                votes[i] = 0.;
-            }
-            selected.extend(strongest(&votes, 4));
         }
+    }
+    let pairs = terms.len();
+    terms.extend(phrases(2, 7));
+
+    // These reads are independent of the vector layout. At most 96 lists
+    // of half the block count survive. Reduce in the original order to
+    // preserve floating-point scores, title priority and tie breaking.
+    // Bound concurrent QZI bucket buffers. A second probe lane shares
+    // the longer queries with the current lexical worker.
+    let mut lists = vec![Vec::new(); terms.len()];
+    let parallel =
+        terms.len() > 8 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let split = if parallel { terms.len() / 2 } else { 0 };
+    let probe = |terms: &[String], lists: &mut [Vec<usize>]| -> Result<()> {
+        for (term, list) in terms.iter().zip(lists) {
+            *list = matches(index, qzi, count, term)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let (left, right) = lists.split_at_mut(split);
+        if left.is_empty() {
+            return probe(&terms, right);
+        }
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, || probe(&terms[..split], left))
+            .map_err(io_at("archive lexical probe"))?;
+        let tail = probe(&terms[split..], right);
+        worker
+            .join()
+            .map_err(|_| Error::Invalid("lexical probe failed".into()))??;
+        tail
+    })?;
+
+    let mut votes = vec![0.; count];
+    for list in &lists[..titles] {
+        vote(&mut votes, list);
+    }
+    let mut selected = Vec::new();
+    if titles < pairs {
+        let mut marked = vec![0.; count];
+        for list in &lists[titles..pairs] {
+            vote(&mut marked, list);
+        }
+        selected = strongest(&marked, 4);
+        for (vote, title) in votes.iter_mut().zip(marked) {
+            *vote += title;
+        }
+    }
+    for &i in &selected {
+        votes[i] = 0.;
+    }
+    selected.extend(strongest(&votes, 4));
+    for list in &lists[pairs..] {
+        vote(&mut votes, list);
     }
     Ok((votes, selected))
 }

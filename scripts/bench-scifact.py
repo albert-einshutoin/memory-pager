@@ -1,0 +1,147 @@
+"""Local paired retrieval check on the original BEIR scifact.zip. Python 3.11+."""
+import argparse
+from bisect import bisect_right
+from contextlib import ExitStack
+import hashlib
+import json
+import math
+from pathlib import Path
+import runpy
+import statistics
+import subprocess
+import tempfile
+import time
+import zipfile
+
+require = runpy.run_path(str(Path(__file__).with_name("bench-archive.py")))["require"]
+SHA256 = "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165"
+
+
+def prepare(dataset, path):
+    with dataset.open("rb") as f:
+        require(hashlib.file_digest(f, "sha256").hexdigest() == SHA256, "wrong SciFact fixture")
+    starts, ids, gold = [], [], {}
+    with zipfile.ZipFile(dataset) as z:
+        with path.open("xb") as out, z.open("scifact/corpus.jsonl") as docs:
+            for doc in map(json.loads, docs):
+                starts.append(out.tell())
+                ids.append(doc["_id"])
+                out.write((doc["title"] + "\n" + doc["text"] + "\n\n").encode())
+            starts.append(out.tell())
+        with z.open("scifact/qrels/test.tsv") as labels:
+            next(labels)
+            for line in labels:
+                q, doc, score = line.decode().split()
+                require(int(score) == 1 and doc in ids, "invalid test judgment")
+                gold.setdefault(q, set()).add(doc)
+        with z.open("scifact/queries.jsonl") as queries:
+            cases = [(q["text"], gold[q["_id"]]) for q in map(json.loads, queries) if q["_id"] in gold]
+    require(len(set(ids)) == len(ids) == 5183 and len(cases) == len(gold) == 300
+            and sum(map(len, gold.values())) == 339, "incomplete test set")
+    return starts, ids, cases
+
+
+def documents(hits, starts, ids, source):
+    # Map each scored span to the document with the greatest byte overlap.
+    # The wider citation can include adjacent, unrelated abstracts.
+    ranked = []
+    for hit in hits:
+        lo = hit["offset"]
+        length = hit["length"]
+        a = hit["passage_offset"]
+        b = a + hit["passage_length"]
+        require(0 <= lo <= a < b <= lo + length <= starts[-1], "invalid citation")
+        source.seek(lo)
+        require(source.read(length) == hit["text"].encode(), "unverified citation")
+        candidates = range(bisect_right(starts, a) - 1, bisect_right(starts, b - 1))
+        i = max(candidates, key=lambda i: min(b, starts[i + 1]) - max(a, starts[i]))
+        if ids[i] not in ranked:
+            ranked.append(ids[i])
+    return ranked
+
+
+def metrics(results):
+    def dcg(matches):
+        return sum(1 / math.log2(i + 2) for i, hit in enumerate(matches[:10]) if hit)
+
+    recall, ndcg, latencies, reads = [], [], [], []
+    for ranked, gold, ms, size in results:
+        matches = [doc in gold for doc in ranked]
+        recall.append(sum(matches[:5]) / len(gold))
+        ndcg.append(dcg(matches) / dcg([True] * len(gold)))
+        latencies.append(ms)
+        reads.append(size)
+    return dict(queries=len(results), recall_at_5=statistics.mean(recall),
+                ndcg_at_10=statistics.mean(ndcg), median_ms=statistics.median(latencies),
+                p95_ms=sorted(latencies)[math.ceil(len(results) * .95) - 1],
+                median_vector_read_bytes=statistics.median(reads))
+
+
+def benchmark(binary, dataset, work):
+    source = work / "corpus.txt"
+    starts, ids, cases = prepare(dataset, source)
+    cmd = [binary, "--store", work / "archive"]
+
+    def build(*args):
+        return json.loads(subprocess.check_output([*cmd, "archive", *args]))
+
+    catalog = build("build", source)["catalog_blake3"]
+    cmd.extend(["--expected-catalog-blake3", catalog])
+    vectors = build("index-semantic")["index_blake3"]
+    root = build("index-qzi")["qzi_root_blake3"]
+    routes = build("index-routes", "--index-blake3", vectors)
+    pin = routes["routes_blake3"]
+    query = [*cmd, "archive", "semantic", "--index-blake3", vectors, "--qzi-root-blake3", root,
+             "--limit", "20"]
+    results = {None: [], pin: []}
+    budgets = {}
+    with ExitStack() as stack:
+        raw = stack.enter_context(source.open("rb"))
+        children = {key: stack.enter_context(subprocess.Popen(
+            query + (["--routes-blake3", key] if key else []),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)) for key in results}
+        try:
+            for i, (text, gold) in enumerate([cases[0], *cases]):
+                request = json.dumps(text).encode() + b"\n"
+                for key in (list(children) if i % 2 else reversed(children)):
+                    child = children[key]
+                    t0 = time.perf_counter_ns()
+                    child.stdin.write(request)
+                    child.stdin.flush()
+                    line = child.stdout.readline(256 * 1024)
+                    ms = (time.perf_counter_ns() - t0) / 1e6
+                    reply = json.loads(line)
+                    total = routes["pages"] if key else math.ceil(reply["rows"] / 8192)
+                    count = reply["vector_pages_read"]
+                    require(reply["catalog_blake3"] == catalog and reply["index_blake3"] == vectors
+                            and reply["qzi_root_blake3"] == root and reply.get("routes_blake3") == key
+                            and reply["routes_open_bytes"] == (routes["routes_open_bytes"] if key else 0)
+                            and reply["vector_pages"] == total
+                            and (0 < count < total if key else count == total), "wrong mode")
+                    require(budgets.setdefault(key, (total, count)) == (total, count), "changed page budget")
+                    ranked = documents(reply["hits"], starts, ids, raw)
+                    if i:
+                        results[key].append((ranked, gold, ms, reply["vector_read_bytes"]))
+            for child in children.values():
+                child.stdin.close()
+                require(not child.stdout.read(1) and child.wait() == 0, "search failed")
+        finally:
+            for child in children.values():
+                if child.poll() is None:
+                    child.kill()
+    def report(key):
+        total, count = budgets[key]
+        return dict(vector_pages=total, vector_pages_read=count, **metrics(results[key]))
+
+    return dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1],
+                routes=routes, full=report(None), selective=report(pin))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("dataset", type=Path)
+    parser.add_argument("work_dir", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=args.work_dir) as tmp:
+        print(json.dumps(benchmark(args.binary, args.dataset, Path(tmp)), indent=2))

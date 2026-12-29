@@ -12,11 +12,11 @@ mod pages;
 mod qzi;
 mod recovery;
 mod semantic;
-use decode::Reads;
+use decode::{Prefetch, Reads};
 use index::Index;
 pub use qzi::QziReceipt;
 use qzt::{QztFileReader, QztFileWriter};
-pub use semantic::{SemanticHit, SemanticIndex, SemanticReceipt, SemanticSearch};
+pub use semantic::{RouteReceipt, SemanticHit, SemanticIndex, SemanticReceipt, SemanticSearch};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -530,7 +530,11 @@ impl Archive {
                 self,
                 &offsets,
                 covered,
-                candidate_limit.is_none(),
+                if candidate_limit.is_none() {
+                    Prefetch::Literal
+                } else {
+                    Prefetch::Off
+                },
                 |reads| {
                     for &offset in &offsets {
                         if Some(result.blocks_checked) == candidate_limit {

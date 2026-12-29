@@ -124,12 +124,38 @@ Only queries that specify the pin use QZI. Errors on that path stop the search.
 New builds compress both indexes independently. Existing pins still work.
 To migrate, repeat the index commands and switch to the new pins after
 verification. Allow space for both versions. `vector_read_bytes` reports
-the vector file bytes read for each question, including its header.
+the vector file bytes read per question, including the original index
+header on full scans. The clustered reader reports its one-time directory
+read separately in `routes_open_bytes`.
 
 ```sh
 "$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
   archive semantic --index-blake3 "$semantic_pin" --qzi-root-blake3 "$qzi_pin" 'Which task completed?'
 ```
+
+### Read a subset of vector pages
+
+Build an optional [clustered vector index](docs/eval/archive.md#selective-vector-reads)
+from existing vectors without embedding the source again. Keep the
+returned `routes_blake3` outside the archive as `routes_pin`. Use the
+same encoder on both commands.
+
+```sh
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive index-routes --index-blake3 "$semantic_pin"
+"$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" \
+  archive semantic --index-blake3 "$semantic_pin" --routes-blake3 "$routes_pin" \
+  --qzi-root-blake3 "$qzi_pin" 'Which task completed?'
+```
+
+QZI is optional. Search reads the clustered file, checking each accessed
+page and retrieving evidence by the original row IDs. It can miss
+candidates. Omit `--routes-blake3` to score and verify the original index.
+On the [1.18 GB benchmark](docs/eval/archive.md#evaluating-selective-reads),
+median per-query vector reads fell 59.7% and warm median latency fell
+13.2% at 38/40 top-five citations. The clustered file is 22.3% larger.
+[BEIR SciFact](docs/eval/archive.md#public-document-retrieval-benchmark)
+document Recall@5 fell from 66.92% to 66.25% with little change in speed.
 
 ## Local semantic search
 
