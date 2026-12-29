@@ -73,9 +73,11 @@ the vector pages it consumes and verifies returned QZT ranges. The reader
 streams all rows by default. With a separate [route pin](eval/archive.md#selective-vector-reads)
 it reads a separate file of vectors clustered by similarity. Each selected
 page binds the original row IDs and vectors under a pinned directory.
+The query's centroid scores determine how many pages to read. In this
+mode, section scores narrow lexical reranking while preserving the
+dense shortlist. Sections share verified context at hard boundaries.
 Both layouts merge worker-local top lists and per-block maxima before
-the bounded QZT reads. Only the ordinary
-document store uses the ruri-specific CJK and evidence thresholds.
+the bounded QZT reads. Only the ordinary document store uses the ruri-specific CJK and evidence thresholds.
 
 `Archive::index_qzi` optionally adds a disk QZI with its own trusted
 directory digest. The directory binds both stored and decoded bucket bytes.

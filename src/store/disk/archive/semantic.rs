@@ -15,6 +15,7 @@ use routes::Routes;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet},
+    ops::Range,
     path::PathBuf,
 };
 
@@ -666,8 +667,14 @@ impl<'a> SemanticIndex<'a> {
         query: &str,
         limit: usize,
     ) -> Result<(Vec<SemanticHit>, usize)> {
+        let sections = if self.routes.is_some() {
+            Some(section_scores(query, blocks, pages)?)
+        } else {
+            None
+        };
         let mut texts = Vec::new();
         let mut ranges = Vec::new();
+        let mut relevance = Vec::new();
         let count = rows(position(self.archive.source_bytes())?);
         let mut shortlist = Vec::new();
         for (&block, bytes) in blocks.iter().zip(pages) {
@@ -684,7 +691,18 @@ impl<'a> SemanticIndex<'a> {
                 let extra = aligned(&bytes[offset - base..], end - offset).map(|n| offset + n);
                 for offset in std::iter::once(offset).chain(extra) {
                     let at = offset - base;
-                    let (trim, passage) = text(&bytes[at..(at + WIDTH).min(bytes.len())])?;
+                    let is_dense = dense.binary_search(&offset).is_ok();
+                    let len = WIDTH.min(bytes.len() - at);
+                    let mid = (offset + len / 2).min(block + BLOCK - 1);
+                    // Keep every dense candidate, including paraphrases
+                    // that share no terms with the question.
+                    let support = sections
+                        .as_ref()
+                        .map_or(Some(0.), |scores| section_at(scores, mid));
+                    if !is_dense && support.is_none() {
+                        continue;
+                    }
+                    let (trim, passage) = text(&bytes[at..at + len])?;
                     // Empty padding would skew both IDF and length normalization.
                     if passage.trim().is_empty() {
                         continue;
@@ -692,9 +710,10 @@ impl<'a> SemanticIndex<'a> {
                     let start = (at + trim).saturating_sub(CONTEXT);
                     let stop = (at + trim + passage.len() + CONTEXT).min(bytes.len());
                     let (skip, body) = text(&bytes[start..stop])?;
-                    if dense.binary_search(&offset).is_ok() {
+                    if is_dense {
                         shortlist.push(texts.len());
                     }
+                    relevance.push(BM25_WEIGHT * support.unwrap_or(0.));
                     texts.push(passage);
                     let line_start = offset == 0 || bytes[at - 1] == b'\n';
                     ranges.push((base + start + skip, body, offset + trim, line_start));
@@ -703,11 +722,10 @@ impl<'a> SemanticIndex<'a> {
         }
         let words = tokenize(query).collect::<Vec<_>>();
         let mut lexical = vec![0.; texts.len()];
-        let mut relevance = vec![0.; texts.len()];
         let mut local = Bm25::neighborhood(query, &texts);
         for (i, score) in &mut local {
             lexical[*i] = *score;
-            *score *= BM25_WEIGHT;
+            *score = *score * BM25_WEIGHT + relevance[*i];
             if ranges[*i].3 && subject(&words, texts[*i]) {
                 *score += 0.45;
             }
@@ -754,6 +772,100 @@ impl<'a> SemanticIndex<'a> {
         }
         Ok((hits, selected.len()))
     }
+}
+
+// Rank sections before building overlapping passages.
+// Limit both the size of a section and the number of tiny fragments, even
+// for arbitrary text without paragraph separators or with many blank lines.
+fn section_scores(
+    query: &str,
+    blocks: &[usize],
+    pages: &[Vec<u8>],
+) -> Result<Vec<(Range<usize>, f64)>> {
+    let mut spans = Vec::new();
+    let mut bodies = Vec::new();
+    for (&block, bytes) in blocks.iter().zip(pages) {
+        let base = block.saturating_sub(CONTEXT);
+        let mut start = block - base;
+        let stop = bytes.len().min(start + BLOCK);
+        let mut left = start.saturating_sub(WIDTH / 2);
+        while start < stop {
+            let cap = (start + 4 * WIDTH).min(stop);
+            let from = (start + STEP).min(cap);
+            let boundary = memchr::memmem::find(&bytes[from..cap], b"\n\n").map(|i| from + i + 2);
+            let end = boundary.unwrap_or(cap);
+            // Ownership stays disjoint. Score through an artificial cut so
+            // it cannot split a term in both sections. At the block end,
+            // even a passage starting on the last byte belongs here.
+            let right = if end == stop {
+                end + WIDTH
+            } else if boundary.is_some() {
+                end
+            } else {
+                end + WIDTH / 2
+            };
+            let (_, part) = text(&bytes[left..right.min(bytes.len())])?;
+            if !part.trim().is_empty() {
+                spans.push(base + start..base + end);
+                bodies.push(part);
+            }
+            left = if boundary.is_some() {
+                end
+            } else {
+                end.saturating_sub(WIDTH / 2)
+            };
+            start = end;
+        }
+    }
+    let mut best = Bm25::neighborhood(query, &bodies);
+    best.truncate(LOCAL);
+    best.sort_unstable_by_key(|(i, _)| *i);
+    Ok(best
+        .into_iter()
+        .map(|(i, score)| (spans[i].clone(), score))
+        .collect())
+}
+
+fn section_at(sections: &[(Range<usize>, f64)], position: usize) -> Option<f64> {
+    let pos = sections.partition_point(|(range, _)| range.end <= position);
+    let (range, score) = sections.get(pos)?;
+    range.contains(&position).then_some(*score)
+}
+
+#[test]
+fn section_scores_use_verified_source_coordinates() {
+    let mut first = vec![b' '; CONTEXT];
+    first.extend_from_slice("猫".repeat(150).as_bytes());
+    first.extend_from_slice(b"\n\ncobalt sample");
+    let second = "猫".repeat(700);
+    let scores = section_scores(
+        "cobalt",
+        &[BLOCK, 3 * BLOCK],
+        &[first, second.as_bytes().to_vec()],
+    )
+    .unwrap();
+    assert_eq!(scores.len(), 1);
+    assert_eq!(scores[0].0, BLOCK + 452..BLOCK + 465);
+    assert_eq!(section_at(&scores, BLOCK + 451), None);
+    assert!(section_at(&scores, BLOCK + 452).is_some());
+    assert_eq!(section_at(&scores, BLOCK + 465), None);
+}
+
+#[test]
+fn lexical_evidence_survives_section_and_block_cuts() {
+    for cut in [4 * WIDTH, BLOCK] {
+        let mut raw = vec![b' '; BLOCK + WIDTH + CONTEXT];
+        raw[cut - 3..cut + 3].copy_from_slice(b"cobalt");
+        let scores = section_scores("cobalt", &[0], &[raw]).unwrap();
+        assert!(section_at(&scores, cut - 1).is_some(), "before {cut}");
+        if cut < BLOCK {
+            assert!(section_at(&scores, cut).is_some(), "after {cut}");
+        }
+    }
+    let mut next = vec![b' '; CONTEXT + BLOCK];
+    next[CONTEXT - 3..CONTEXT + 3].copy_from_slice(b"cobalt");
+    let scores = section_scores("cobalt", &[BLOCK], &[next]).unwrap();
+    assert!(section_at(&scores, BLOCK).is_some());
 }
 
 const MARKERS: [&str; 2] = ["'''", "**"];

@@ -151,11 +151,12 @@ same encoder on both commands.
 QZI is optional. Search reads the clustered file, checking each accessed
 page and retrieving evidence by the original row IDs. It can miss
 candidates. Omit `--routes-blake3` to score and verify the original index.
-On the [1.18 GB benchmark](docs/eval/archive.md#evaluating-selective-reads),
-median per-query vector reads fell 59.7% and warm median latency fell
-13.2% at 38/40 top-five citations. The clustered file is 22.3% larger.
-[BEIR SciFact](docs/eval/archive.md#public-document-retrieval-benchmark)
-document Recall@5 fell from 66.92% to 66.25% with little change in speed.
+The number of pages depends on the query. Existing clustered indexes
+work unchanged. On the [1.18 GB benchmark](docs/eval/archive.md#adaptive-selection),
+citation Recall@5 stayed at 38/40 while warm median latency fell 24.5%.
+On BEIR SciFact, document Recall@5 rose from 66.92% to 70.65% and
+warm median latency fell 39.9%. The clustered file is 22.3% larger
+than the original vector index.
 
 ## Local semantic search
 

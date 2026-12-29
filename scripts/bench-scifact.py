@@ -94,7 +94,8 @@ def benchmark(binary, dataset, work):
     query = [*cmd, "archive", "semantic", "--index-blake3", vectors, "--qzi-root-blake3", root,
              "--limit", "20"]
     results = {None: [], pin: []}
-    budgets = {}
+    budgets = {None: [], pin: []}
+    totals = {}
     with ExitStack() as stack:
         raw = stack.enter_context(source.open("rb"))
         children = {key: stack.enter_context(subprocess.Popen(
@@ -115,12 +116,16 @@ def benchmark(binary, dataset, work):
                     count = reply["vector_pages_read"]
                     require(reply["catalog_blake3"] == catalog and reply["index_blake3"] == vectors
                             and reply["qzi_root_blake3"] == root and reply.get("routes_blake3") == key
+                            and reply["embedder"] == "potion-base-8M" and reply["approximate"]
+                            and 0 < len(reply["hits"]) <= 20
                             and reply["routes_open_bytes"] == (routes["routes_open_bytes"] if key else 0)
                             and reply["vector_pages"] == total
-                            and (0 < count < total if key else count == total), "wrong mode")
-                    require(budgets.setdefault(key, (total, count)) == (total, count), "changed page budget")
+                            and (math.ceil(total/3) <= count <= math.ceil(total/2) if key else count == total),
+                            "wrong mode or page budget")
+                    require(totals.setdefault(key, total) == total, "changed page count")
                     ranked = documents(reply["hits"], starts, ids, raw)
                     if i:
+                        budgets[key].append(count)
                         results[key].append((ranked, gold, ms, reply["vector_read_bytes"]))
             for child in children.values():
                 child.stdin.close()
@@ -129,12 +134,19 @@ def benchmark(binary, dataset, work):
             for child in children.values():
                 if child.poll() is None:
                     child.kill()
-    def report(key):
-        total, count = budgets[key]
-        return dict(vector_pages=total, vector_pages_read=count, **metrics(results[key]))
 
+    def report(key):
+        counts = budgets[key]
+        return dict(vector_pages=totals[key], min_pages_read=min(counts),
+                    median_pages_read=statistics.median(counts), max_pages_read=max(counts),
+                    **metrics(results[key]))
+
+    full, selective = report(None), report(pin)
+    passed = (selective["min_pages_read"] < selective["max_pages_read"]
+              and all(selective[key] > full[key] for key in ("recall_at_5", "ndcg_at_10"))
+              and all(selective[key] < full[key] for key in ("median_ms", "p95_ms", "median_vector_read_bytes")))
     return dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1],
-                routes=routes, full=report(None), selective=report(pin))
+                routes=routes, full=full, selective=selective, passed=passed)
 
 
 if __name__ == "__main__":
@@ -144,4 +156,7 @@ if __name__ == "__main__":
     parser.add_argument("work_dir", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.work_dir) as tmp:
-        print(json.dumps(benchmark(args.binary, args.dataset, Path(tmp)), indent=2))
+        result = benchmark(args.binary, args.dataset, Path(tmp))
+        print(json.dumps(result, indent=2))
+        if not result["passed"]:
+            raise SystemExit("adaptive retrieval target missed")

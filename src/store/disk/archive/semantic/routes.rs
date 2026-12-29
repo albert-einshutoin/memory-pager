@@ -245,6 +245,38 @@ pub(super) struct Routes {
     entries: Vec<Entry>,
 }
 
+// The authenticated directory is nonempty and scores are sorted best
+// first. Use the mean as a query-specific baseline. A peak well above it
+// raises the cutoff. Keep a third for recall and cap diffuse queries at
+// half, including when all centroids tie.
+fn page_budget(ranked: &[(usize, f32)]) -> usize {
+    let n = ranked.len();
+    let mean = ranked
+        .iter()
+        .map(|&(_, score)| f64::from(score))
+        .sum::<f64>()
+        / n as f64;
+    let cutoff = mean + (f64::from(ranked[0].1) - mean) / 12.;
+    ranked
+        .partition_point(|&(_, score)| f64::from(score) >= cutoff)
+        .clamp(n.div_ceil(3), n.div_ceil(2))
+}
+
+#[test]
+fn confidence_changes_the_page_budget_within_bounds() {
+    let pages =
+        |scores: &[f32]| page_budget(&scores.iter().copied().enumerate().collect::<Vec<_>>());
+    assert_eq!(pages(&[0.]), 1);
+    assert_eq!(pages(&[0.2; 13]), 7);
+    assert_eq!(pages(&[1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]), 4);
+    assert_eq!(
+        pages(&[
+            -0.1, -0.1, -0.2, -0.2, -0.3, -0.8, -0.8, -0.8, -0.8, -0.8, -0.8, -0.8
+        ]),
+        5
+    );
+}
+
 impl Routes {
     fn open(index: &SemanticIndex<'_>, pin: [u8; 32]) -> Result<Self> {
         let path = index.directory()?.join(name(&pin));
@@ -324,7 +356,7 @@ impl Routes {
             .map(|(i, e)| (i, crate::embed::cosine(query, &e.center)))
             .collect();
         ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let pages = total.div_ceil(3).max(16).min(total.div_ceil(2));
+        let pages = page_budget(&ranked);
         ranked.truncate(pages);
         let mut ids: Vec<_> = ranked.into_iter().map(|(i, _)| i).collect();
         ids.sort_unstable();
