@@ -77,7 +77,7 @@ def metrics(results):
                 median_vector_read_bytes=statistics.median(reads))
 
 
-def benchmark(binary, dataset, work):
+def benchmark(binary, dataset, work, compare=None):
     source = work / "corpus.txt"
     starts, ids, cases = prepare(dataset, source)
     cmd = [binary, "--store", work / "archive"]
@@ -93,18 +93,22 @@ def benchmark(binary, dataset, work):
     pin = routes["routes_blake3"]
     query = [*cmd, "archive", "semantic", "--index-blake3", vectors, "--qzi-root-blake3", root,
              "--limit", "20"]
-    results = {None: [], pin: []}
-    budgets = {None: [], pin: []}
+    commands = {"full": query, "selective": query + ["--routes-blake3", pin]}
+    if compare:
+        commands["previous"] = [compare, *commands["selective"][1:]]
+    results = {key: [] for key in commands}
+    budgets = {key: [] for key in commands}
     totals = {}
     with ExitStack() as stack:
         raw = stack.enter_context(source.open("rb"))
         children = {key: stack.enter_context(subprocess.Popen(
-            query + (["--routes-blake3", key] if key else []),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE)) for key in results}
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)) for key, command in commands.items()}
+        order = list(children)
         try:
             for i, (text, gold) in enumerate([cases[0], *cases]):
                 request = json.dumps(text).encode() + b"\n"
-                for key in (list(children) if i % 2 else reversed(children)):
+                for key in order:
+                    selective = key != "full"
                     child = children[key]
                     t0 = time.perf_counter_ns()
                     child.stdin.write(request)
@@ -112,21 +116,23 @@ def benchmark(binary, dataset, work):
                     line = child.stdout.readline(256 * 1024)
                     ms = (time.perf_counter_ns() - t0) / 1e6
                     reply = json.loads(line)
-                    total = routes["pages"] if key else math.ceil(reply["rows"] / 8192)
+                    total = routes["pages"] if selective else math.ceil(reply["rows"] / 8192)
                     count = reply["vector_pages_read"]
                     require(reply["catalog_blake3"] == catalog and reply["index_blake3"] == vectors
-                            and reply["qzi_root_blake3"] == root and reply.get("routes_blake3") == key
+                            and reply["qzi_root_blake3"] == root
+                            and reply.get("routes_blake3") == (pin if selective else None)
                             and reply["embedder"] == "potion-base-8M" and reply["approximate"]
                             and 0 < len(reply["hits"]) <= 20
-                            and reply["routes_open_bytes"] == (routes["routes_open_bytes"] if key else 0)
+                            and reply["routes_open_bytes"] == (routes["routes_open_bytes"] if selective else 0)
                             and reply["vector_pages"] == total
-                            and (math.ceil(total/3) <= count <= math.ceil(total/2) if key else count == total),
+                            and (math.ceil(total/3) <= count <= math.ceil(total/2) if selective else count == total),
                             "wrong mode or page budget")
                     require(totals.setdefault(key, total) == total, "changed page count")
                     ranked = documents(reply["hits"], starts, ids, raw)
                     if i:
                         budgets[key].append(count)
                         results[key].append((ranked, gold, ms, reply["vector_read_bytes"]))
+                order.append(order.pop(0))
             for child in children.values():
                 child.stdin.close()
                 require(not child.stdout.read(1) and child.wait() == 0, "search failed")
@@ -141,12 +147,16 @@ def benchmark(binary, dataset, work):
                     median_pages_read=statistics.median(counts), max_pages_read=max(counts),
                     **metrics(results[key]))
 
-    full, selective = report(None), report(pin)
+    full, selective = report("full"), report("selective")
     passed = (selective["min_pages_read"] < selective["max_pages_read"]
               and all(selective[key] > full[key] for key in ("recall_at_5", "ndcg_at_10"))
               and all(selective[key] < full[key] for key in ("median_ms", "p95_ms", "median_vector_read_bytes")))
-    return dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1],
-                routes=routes, full=full, selective=selective, passed=passed)
+    result = dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1],
+                  routes=routes, full=full, selective=selective)
+    if compare:
+        previous = result["previous"] = report("previous")
+        passed &= all(selective[key] <= previous[key] for key in ("median_ms", "p95_ms"))
+    return dict(**result, passed=passed)
 
 
 if __name__ == "__main__":
@@ -154,9 +164,10 @@ if __name__ == "__main__":
     parser.add_argument("binary")
     parser.add_argument("dataset", type=Path)
     parser.add_argument("work_dir", type=Path)
+    parser.add_argument("--compare", help="also time the previous clustered reader against the same store")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.work_dir) as tmp:
-        result = benchmark(args.binary, args.dataset, Path(tmp))
+        result = benchmark(args.binary, args.dataset, Path(tmp), args.compare)
         print(json.dumps(result, indent=2))
         if not result["passed"]:
             raise SystemExit("adaptive retrieval target missed")

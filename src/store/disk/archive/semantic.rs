@@ -748,11 +748,11 @@ impl<'a> SemanticIndex<'a> {
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut hits = Vec::<SemanticHit>::new();
         for (i, score, cosine) in ranked {
-            let (offset, body, passage, _) = ranges[i];
-            if hits.iter().any(|h| {
-                h.offset <= passage as u64
-                    && h.offset + h.length as u64 >= (passage + texts[i].len()) as u64
-            }) {
+            let (offset, body, passage, line_start) = ranges[i];
+            let start = passage as u64;
+            let span = start..start + texts[i].len() as u64;
+            let opening = sections.is_some() && line_start;
+            if hits.iter().any(|h| duplicate(h, &span, opening)) {
                 continue;
             }
             hits.push(SemanticHit {
@@ -772,6 +772,20 @@ impl<'a> SemanticIndex<'a> {
         }
         Ok((hits, selected.len()))
     }
+}
+
+// Context is for reading. In clustered search a separate line may
+// supply new evidence even when its entire text is already quoted.
+// Keep it if more than half of its scored bytes are new to this hit.
+fn duplicate(hit: &SemanticHit, span: &Range<u64>, opening: bool) -> bool {
+    if hit.offset > span.start || hit.offset + (hit.length as u64) < span.end {
+        return false;
+    }
+    let end = hit.passage_offset + hit.passage_length as u64;
+    let covered = end
+        .min(span.end)
+        .saturating_sub(hit.passage_offset.max(span.start));
+    !opening || 2 * covered >= span.end - span.start
 }
 
 // Rank sections before building overlapping passages.

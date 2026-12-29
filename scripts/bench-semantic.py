@@ -21,6 +21,7 @@ PANELS = {
     "independent": "45447940c4698f263e67f23b8f0e8f5dcac0673cfc9d99d631a0dedfbc67b694",
     "replication": "c16b63238bce2b2e5183ff6373b25eb30795cf49250f3b3ad175df7a84fc752b",
     "disk-qzi": "28d533f575376c6ff263dac3422865126bfe9163c4ca84bc9b250c7f21634209",
+    "scored": "119ec17e22092560875d732f73fcb4b27975a1ca50e18125b1ba42761cf0dbf8",
 }
 
 
@@ -62,8 +63,10 @@ def report(results):
     ranks, decoded = zip(*results)
     cited, scored = zip(*ranks)
     top5 = sum(bool(r) for r in cited)
+    scored_top5 = sum(bool(r) for r in scored)
     return dict(questions=len(results), top1=cited.count(1), top5=top5, recall_at_5=top5/len(cited),
-                scored_top5=sum(bool(r) for r in scored), ranks=cited,
+                scored_top5=scored_top5, scored_recall_at_5=scored_top5/len(scored),
+                ranks=cited, scored_ranks=scored,
                 mrr5=statistics.mean(1/r if r else 0 for r in cited),
                 median_decoded_bytes=statistics.median(decoded), max_decoded_bytes=max(decoded))
 
@@ -175,7 +178,8 @@ def run(args, source, sets, *binaries):
                 cfg.index = args.compare_index_blake3 or args.index
                 if not args.routes_blake3:
                     cfg.qzi_root_blake3 = args.compare_qzi_root_blake3
-                cfg.routes_blake3 = None
+                if args.panel != "scored":
+                    cfg.routes_blake3 = None
             clients.append(stack.enter_context(session(cfg, source, binary, sets, summary, cfg.qzi_root_blake3)))
         # Pair each question on the same host without overlapping work.
         # Balance first access to cached files across the two processes.
@@ -203,6 +207,8 @@ def benchmark(args, source):
         cases = load_cases(ROOT / f"{name}.tsv", digest)
         require(len(cases) == len({q for _, _, q in cases}) == 40, "incomplete panel")
         for start, end, _ in cases:
+            if name == "scored":
+                require(end - start <= 480, "label exceeds scored passage limit")
             blocks = set(range(start // 65536, (end - 1) // 65536 + 1))
             require(seen.isdisjoint(blocks), "shared gold block")
             seen.update(blocks)
@@ -221,6 +227,9 @@ def benchmark(args, source):
         passed &= candidate[panel]["top5"] >= baseline[panel]["top5"]
         passed &= candidate["min_pages_read"] < candidate["max_pages_read"]
         passed &= candidate["max_vector_read_bytes"] + candidate["routes_open_bytes"] < baseline["vector_bytes"]
+    if panel == "scored":
+        passed &= candidate[panel]["scored_top5"] * 100 >= 95 * len(cases)
+        passed &= candidate[panel]["scored_top5"] >= baseline[panel]["scored_top5"]
     return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 
 
@@ -229,7 +238,7 @@ if __name__ == "__main__":
     for arg in ("binary", "corpus", "store", "catalog", "index"):
         parser.add_argument(arg)
     parser.add_argument("--qzi-root-blake3", help="pin the candidate's optional disk QZI")
-    parser.add_argument("--routes-blake3", help="compare selective and full reads with the same QZI and vectors")
+    parser.add_argument("--routes-blake3", help="selective reads on both sides for scored, candidate only otherwise")
     parser.add_argument("--compare", metavar="BASELINE",
                         help="compare on a frozen panel (default: replication)")
     parser.add_argument("--compare-index-blake3", help="baseline vector pin for lossless comparison")
@@ -245,6 +254,8 @@ if __name__ == "__main__":
         parser.error("lossless comparison requires --compare and both sets of pins")
     if arguments.panel == "disk-qzi" and not arguments.qzi_root_blake3:
         parser.error("disk-qzi requires --qzi-root-blake3")
+    if arguments.panel == "scored" and not (arguments.qzi_root_blake3 and arguments.routes_blake3):
+        parser.error("scored requires --qzi-root-blake3 and --routes-blake3")
     if arguments.panel and not arguments.compare:
         parser.error("--panel requires --compare")
     with open(arguments.corpus, "rb") as corpus:
