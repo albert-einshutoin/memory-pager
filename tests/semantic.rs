@@ -77,6 +77,35 @@ fn cross_block_paraphrase_reads_only_selected_evidence() {
 }
 
 #[test]
+fn clustered_results_keep_distinct_scored_evidence_inside_one_citation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("archive");
+    let src = tmp.path().join("source");
+    // The first scored passage includes the second paragraph's heading,
+    // but its answer appears later. Both passages fit in one citation.
+    let first = format!("{:<191}\n", "**Amber** was proposed in June.");
+    let second = format!("Amber decision {} approved in July.", "岸".repeat(100));
+    fs::write(&src, format!("{first}{second:<480}")).unwrap();
+    let pin = evidence::from_hex(&Archive::build(&src, &dir).unwrap().catalog_digest()).unwrap();
+    let model = model();
+    let receipt = Archive::index_semantic(&dir, pin, &model).unwrap();
+    let digest = evidence::from_hex(&receipt.index_blake3).unwrap();
+    let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    let routes = evidence::from_hex(&index.index_routes().unwrap().routes_blake3).unwrap();
+    let result = index
+        .with_routes(routes)
+        .unwrap()
+        .search("Amber", 5)
+        .unwrap();
+    let hits = result.hits;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].passage_offset, 0);
+    assert_eq!(hits[0].text, hits[1].text);
+    assert_eq!(hits[1].passage_offset, first.len() as u64);
+    assert!(hits[1].passage_length >= second.len());
+}
+
+#[test]
 fn routes_seek_past_unselected_pages_and_authenticate_selected_frames() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("archive");

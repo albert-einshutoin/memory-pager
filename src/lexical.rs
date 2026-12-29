@@ -18,6 +18,10 @@ pub(crate) fn cjk(c: char) -> bool {
 
 /// Lowercase words and overlapping bigrams within CJK runs.
 pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
+    token_slices(text).map(str::to_lowercase)
+}
+
+fn token_slices(text: &str) -> impl Iterator<Item = &str> {
     let mut chars = text.char_indices().peekable();
     std::iter::from_fn(move || {
         loop {
@@ -27,7 +31,7 @@ pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
             }
             if cjk(c) {
                 if let Some(&(_, next)) = chars.peek().filter(|(_, n)| cjk(*n)) {
-                    return Some(format!("{c}{next}"));
+                    return Some(&text[start..start + c.len_utf8() + next.len_utf8()]);
                 }
                 if text[..start].ends_with(cjk) {
                     continue;
@@ -39,7 +43,7 @@ pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
                 {}
             }
             let end = chars.peek().map_or(text.len(), |(i, _)| *i);
-            return Some(text[start..end].to_lowercase());
+            return Some(&text[start..end]);
         }
     })
 }
@@ -187,13 +191,32 @@ impl<'a> Bm25<'a> {
     // document lengths for BM25 without indexing unrelated vocabulary.
     pub(crate) fn neighborhood(query: &str, passages: &[&str]) -> Vec<(usize, f64)> {
         let mut postings: HashMap<_, Vec<(usize, u32)>> = tokenize(query)
-            .map(|word| (Cow::Owned(word), Vec::new()))
+            .map(|word| (Cow::<str>::Owned(word), Vec::new()))
             .collect();
         let mut lengths = vec![0.; passages.len()];
+        // ASCII case folding preserves length. Filter impossible lookups
+        // by initial and length before folding millions of source bytes.
+        // Length collisions still go through exact string comparison.
+        let mut lengths_by_initial = [0u64; 128];
+        for term in postings.keys().filter(|term| term.is_ascii()) {
+            lengths_by_initial[usize::from(term.as_bytes()[0])] |= 1 << (term.len() % 64);
+        }
+        let mut word = String::new();
         for (i, text) in passages.iter().enumerate() {
-            for term in tokenize(text) {
+            for term in token_slices(text) {
                 lengths[i] += 1.;
-                if let Some(list) = postings.get_mut(term.as_str()) {
+                if term.is_ascii() {
+                    let first = usize::from(term.as_bytes()[0].to_ascii_lowercase());
+                    if lengths_by_initial[first] & (1 << (term.len() % 64)) == 0 {
+                        continue;
+                    }
+                    word.clear();
+                    word.push_str(term);
+                    word.make_ascii_lowercase();
+                } else {
+                    word = term.to_lowercase();
+                }
+                if let Some(list) = postings.get_mut(word.as_str()) {
                     if let Some((_, n)) = list.last_mut().filter(|(row, _)| *row == i) {
                         *n += 1;
                     } else {
@@ -323,6 +346,17 @@ mod tests {
     fn tokenizes_lowercase_alnum() {
         let tokens: Vec<_> = tokenize("Disk-full ERROR on node_7!").collect();
         assert_eq!(tokens, ["disk", "full", "error", "on", "node", "7"]);
+    }
+
+    #[test]
+    fn neighborhood_matches_indexed_scores_across_scripts() {
+        let docs = ["CAR car 車庫には猫", "ΟΔΟΣ İSTANBUL 車庫", "", "other 車"];
+        let counts = docs.map(|text| counts(tokenize(text)));
+        let query = "Car 車庫 猫 ΟΔΟΣ İSTANBUL";
+        assert_eq!(
+            Bm25::neighborhood(query, &docs),
+            Bm25::new(&counts).rank(query)
+        );
     }
 
     #[test]

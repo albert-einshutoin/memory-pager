@@ -104,8 +104,12 @@ still defaults to ruri-v3-130m.
   shared token (at least three bytes), 0.11 per distinct shared adjacent
   pair (at least six token bytes) and 0.22 if a line starts the passage
   and its first four tokens include a qualifying shared token. A passage
-  fully covered by a higher-ranked citation is skipped. The score is a
-  heuristic. A high score cannot certify an answer.
+  fully covered by a higher-ranked citation is normally skipped. In
+  clustered search, a line opening can survive when enough of its
+  scored bytes fall outside each such hit's scored passage. Require
+  192 new bytes (half a grid step) or a strict majority for a short
+  passage, whichever is smaller. Distinct passages can share a citation.
+  This filter preserves score order. A high score cannot certify an answer.
 - `passage_offset` and `passage_length` identify the scored text.
   `offset`, `length`, `blake3` and `text` describe the larger verified
   citation with up to 768 bytes on each side. Re-read that range with
@@ -238,9 +242,13 @@ migrated and the migration check has verified matching results.
 With QZI the minimum word length is three bytes. The additional probes
 cover up to 16 consecutive CJK triples and 24 possible subjects marked
 with Markdown or wikitext strong emphasis. Subjects come from title-cased
-words or adjacent pairs and runs of capitalized or numeric words, sorted
-longest first within 3–96 bytes. Up to four of the 16 lexical slots go to
-subject votes, then up to four to remaining single-word and subject votes.
+words or adjacent pairs and runs of capitalized or numeric words within
+3–96 bytes. Prefer ASCII numbers before sorting by decreasing byte
+length and then lexical order. Both vector layouts use the strongest
+single marked match per block to avoid stacking incidental subjects.
+For the first four lexical slots, rank blocks with subject matches by
+their strongest match plus one quarter of the combined word and subject
+votes. Up to four more slots go to remaining combined votes.
 Pairs and vector rank inform the remaining selections. All 20 dense
 candidates remain eligible. Quoted bytes still require QZT and catalog
 block verification. The approximate rank can improve or regress by query.
@@ -782,7 +790,8 @@ python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
 
 The commands below run the current adaptive selector. The fixed-budget
 results in this section and the SciFact section describe `0c20fdb`.
-See [adaptive selection](#adaptive-selection) for the new measurements.
+See [adaptive selection](#adaptive-selection) for `2435191` and
+[scored passage retrieval](#scored-passage-retrieval) for the latest comparison.
 
 Use the same Wikipedia archive, vectors, QZI and encoder in both
 sessions. Record `routes_blake3` as `ROUTES` after constructing the
@@ -919,7 +928,8 @@ These are descriptive results without a statistical significance claim.
 
 ### Adaptive selection
 
-Use the two commands above for [Wikipedia](#evaluating-selective-reads)
+These measurements used `2435191`. Use the two commands above
+for [Wikipedia](#evaluating-selective-reads)
 and [SciFact](#public-document-retrieval-benchmark) with the same
 release binary on each side. Both scripts check that page counts vary
 and stay within the declared bounds. The Wikipedia script also checks
@@ -994,6 +1004,128 @@ These timings are local observations. The comparison covers the entire
 adaptive path including section selection, scoring and page reads.
 Both evaluation sets were used in earlier work. These measurements
 provide regression evidence without establishing quality on new data.
+
+### Scored passage retrieval
+
+We fixed [40 new questions](../../eval/archive/scored.tsv) and their
+labels in `78dd4e7` before changing retrieval, then froze `6fe9388`
+before the first search on that panel. After the miss, we froze
+[another 40 questions](../../eval/archive/scored-replication.tsv) in
+`3415829` before further changes and fixed `4750f8f` before searching
+the second panel. The
+[sampling protocol](../../eval/archive/independent.md#scored-passage-holdout)
+uses 40 different strata and excludes every 64 KiB block containing a
+label from an earlier panel (167 and 207 previous questions respectively).
+We wrote the English questions from the same Wikipedia snapshot.
+The test measures held-out passages
+on a known corpus with literal clues. It cannot establish performance
+on a new collection or guarantee population recall.
+
+Use the previous release binary (`2435191`) as `BASE` and the candidate
+as `mp`. Both use the same pins, model, page selection and passage
+limits. We ran Rust 1.96.0 with Accelerate on macOS arm64, local Potion
+weights, disk QZI and warm filesystem caches.
+
+```sh
+export RAYON_NUM_THREADS=6
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$BASE" --panel scored-replication
+python3 -B scripts/bench-scifact.py "$mp" "$SCIFACT_ZIP" "$WORK" --compare "$BASE"
+```
+
+The Wikipedia test uses two clustered readers. Each answer must be
+contained in a **single** top-five scored span of at most 480 bytes.
+The labels range from 118 to 428 bytes on the first panel and 92 to 476
+on the second. `scored_ranks` gives the first covering rank per question
+and zero for misses. The separate citation
+metric allows up to 2,016 bytes. We check quotations against the raw
+stream outside the timer, require partial QZT decoding, and check peak
+process RSS against 256 MiB. Timings cover the whole JSON request and
+response. Each reader gets three fresh starts and three warm rounds
+of 40 requests, alternating which reader goes first.
+
+The first run with `--panel scored` missed the target. Both versions
+covered 36/40 scored labels (missing 2, 8, 13 and 34) and 37/40
+citations. Warm median / p95 fell from 221.36 / 290.55 ms to
+213.19 / 274.28 ms. The first SciFact run kept 70.65% document Recall@5
+and 0.6452 nDCG@10, with median / p95 falling from 33.77 / 45.22 ms
+to 26.08 / 34.50 ms compared with the previous clustered reader.
+
+On the earlier 167 development questions, the first candidate's scored
+hits rose from 156 to 159. Both versions returned 159 citation hits.
+No previous success was lost. The additional scored hits were
+question 17 in `questions.tsv`
+and questions 2 and 32 in `disk-qzi.tsv`. The three older 40-question
+panels reached 39, 39 and 38 scored hits in chronological order.
+Two experiments boosting line openings each reached 158 scored hits
+and lost one citation. The first candidate kept the original scores
+and changed which nearby passages survived. The transient BM25 scorer
+filters impossible ASCII lookups by initial and length while counting
+every token for normalization.
+
+A preliminary 47-question timing check overlapped a build. Its median
+fell from 261.64 to 251.36 ms but p95 rose from 550.48 to 618.13 ms.
+The held-out comparison ran separately after compilation. Compare
+timings within each run because host load varies.
+
+Further development included the first 40-question holdout. Three
+misses were outside the selected blocks. One opening was scored second
+but suppressed by an overlapping passage. The revised reader favored
+rare marked names, reserved space for numeric subjects, and kept
+openings adding a half-stride of new evidence. It recovered questions
+2 and 34. That first panel now has 38/40 scored and citation hits.
+On the original 167 questions it reached 160 scored and 161 citation
+hits, with no lost hits relative to `2435191`. The consecutive older
+40-question panels reached 39, 40 and 39 scored hits. An experiment
+expanding adjacent blocks even without a dense majority added
+16,774,485 decoded bytes over the 207 questions with no aggregate
+recall improvement. We kept the original expansion policy.
+
+#### Independent replication
+
+Both the previous and final clustered readers covered all 40 labels
+at rank one in the **scored text**. This clears 95% but provides no
+evidence of higher recall than the previous reader on the new panel.
+The measured gains in coverage apply to development questions.
+Both readers fetched 1,043–1,419 of 3,128 vector pages per request
+(median 63,494,711.5 bytes). Median decoded QZT bytes increased from
+106,940,962.5 to 108,307,429.5. The final reader decoded at most
+142,585,755 of 1,181,167,547 bytes per question.
+
+The first paired run missed the p95 target. We scheduled two further
+runs with unchanged binaries, pins and questions to check variability.
+The table includes every run. Each row contains 120 warm requests
+per reader. The gate checks both warm median and p95 on that run.
+
+| Run | Previous median / p95 (ms) | Final median / p95 (ms) | Peak warm RSS, previous / final (MiB) | Gate |
+| --- | ---: | ---: | ---: | --- |
+| 1 | 193.92 / 272.72 | 188.25 / 309.63 | 147.50 / 148.64 | Miss |
+| 2 | 427.02 / 1015.99 | 405.49 / 904.84 | 142.78 / 147.50 | Pass |
+| 3 | 190.60 / 287.90 | 182.76 / 293.75 | 143.48 / 149.59 | Miss |
+
+The median improved in all three runs. The p95 rose by 13.5% and
+2.0% in runs 1 and 3. Only run 2 passed both timing gates. Load varied
+substantially during these measurements. This leaves the p95 requirement
+unresolved. The repeated runs use the same 40 labels and provide no
+additional independent quality samples.
+
+#### SciFact comparison with the previous clustered reader
+
+With `--compare`, three processes share the newly built archive and
+rotate the first reader after every query. The same 300 test queries
+and document mapping apply. The script checks the original full-scan
+comparison and requires no increase in warm median or p95 over the
+previous clustered reader.
+
+| Reader | Recall@5 | nDCG@10 | Median / p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Full scan, final build | 66.92% | 0.5983 | 30.99 / 40.93 |
+| Clustered, previous | 70.65% | 0.6452 | 26.37 / 34.18 |
+| Clustered, final | 70.65% | 0.6452 | 20.18 / 25.96 |
+
+The final clustered median was 23.5% lower and p95 was 24.0% lower
+than the previous clustered reader. Both document metrics were
+unchanged. This is a regression benchmark on a known public test set.
 
 ## Shared batch decoding on 1.18 GB
 
