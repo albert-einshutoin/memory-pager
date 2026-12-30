@@ -80,6 +80,9 @@ struct SemanticArgs {
     /// Pin the directory from index-routes to search a subset of vector pages.
     #[arg(long)]
     routes_blake3: Option<String>,
+    /// Apply a second routing level above 32 pages. Approximate.
+    #[arg(long, requires = "routes_blake3")]
+    hierarchical: bool,
     /// Trusted directory digest returned by archive index-qzi.
     #[arg(long)]
     qzi_root_blake3: Option<String>,
@@ -101,6 +104,9 @@ impl SemanticArgs {
         }
         if let Some(routes) = self.routes_blake3 {
             index = index.with_routes(from_hex(&routes)?)?;
+        }
+        if self.hierarchical {
+            index = index.hierarchical()?;
         }
         let emit = |q: &str| write_json(&index.search(q, self.limit)?);
         if let Some(query) = self.query {

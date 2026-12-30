@@ -233,6 +233,8 @@ pub struct SemanticSearch {
     pub vector_read_bytes: u64,
     pub vector_pages: usize,
     pub vector_pages_read: usize,
+    /// Leaf centers compared after the optional coarse selection.
+    pub vector_pages_considered: usize,
     /// Pinned directory loaded once when opening this session.
     pub routes_open_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,6 +305,7 @@ impl Page {
 #[derive(Clone, Copy)]
 struct PageReads {
     bytes: u64,
+    considered: usize,
     pages: usize,
     total: usize,
 }
@@ -448,6 +451,7 @@ impl<'a> SemanticIndex<'a> {
         let n = count.div_ceil(PAGE);
         Ok(PageReads {
             bytes: size,
+            considered: n,
             pages: n,
             total: n,
         })
@@ -648,6 +652,7 @@ impl<'a> SemanticIndex<'a> {
             vector_read_bytes: read.bytes,
             vector_pages: read.total,
             vector_pages_read: read.pages,
+            vector_pages_considered: read.considered,
             routes_open_bytes: self.routes.as_ref().map_or(0, |r| r.open_bytes),
             routes_blake3: self.routes.as_ref().map(|r| to_hex(&r.pin)),
             hits,

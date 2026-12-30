@@ -83,6 +83,8 @@ def session(args, source, binary, sets, summary, root):
         summary["qzi_bytes"] = (Path(args.store) / f"trigrams-{root}.qzi").stat().st_size
     if args.routes_blake3:
         command.extend(["--routes-blake3", args.routes_blake3])
+        if args.hierarchical:
+            command.append("--hierarchical")
         summary["routes_blake3"] = args.routes_blake3
         path = Path(args.store) / f"routes-{args.routes_blake3}.bin"
         summary["routes_bytes"] = path.stat().st_size
@@ -123,7 +125,10 @@ def session(args, source, binary, sets, summary, root):
                 require(reply["routes_open_bytes"] == summary["routes_open_bytes"]
                         and reply["vector_pages"] == pages and 0 < reply["vector_pages_read"] < pages
                         and 0 < reply["vector_read_bytes"] < summary["vector_bytes"], "invalid selective reads")
-                require(math.ceil(pages / 3) <= reply["vector_pages_read"] <= math.ceil(pages / 2),
+                considered = reply["vector_pages_considered"] if args.hierarchical else pages
+                if args.hierarchical:
+                    require(0 < considered <= math.ceil(pages * .52), "hierarchy did not prune enough pages")
+                require(math.ceil(considered / 3) <= reply["vector_pages_read"] <= math.ceil(considered / 2),
                         "out of bounds page budget")
                 if timed:
                     budgets.append(reply["vector_pages_read"])
@@ -141,7 +146,7 @@ def session(args, source, binary, sets, summary, root):
                 if binary == args.binary or read is not None:
                     require(read == summary["vector_bytes"], "incorrect vector byte count")
                 del reply["index_blake3"], reply["qzi_root_blake3"]
-                for key in ("vector_pages", "vector_pages_read", "routes_open_bytes"):
+                for key in ("vector_pages", "vector_pages_read", "vector_pages_considered", "routes_open_bytes"):
                     reply.pop(key, None)
                 return reply
 
@@ -182,6 +187,7 @@ def run(args, source, sets, *binaries):
         for binary, summary in zip(binaries, summaries, strict=True):
             cfg = copy(args)
             if len(binaries) == 2 and not clients:
+                cfg.hierarchical = False
                 cfg.index = args.compare_index_blake3 or args.index
                 if not args.routes_blake3:
                     cfg.qzi_root_blake3 = args.compare_qzi_root_blake3
@@ -242,6 +248,8 @@ def benchmark(args, source):
         passed &= candidate["active_bytes"] <= 801_379_076 and candidate["store_bytes"] <= 955_939_470
         passed &= candidate["median_vector_read_bytes"] <= baseline["median_vector_read_bytes"]
         passed &= candidate["max_vector_read_bytes"] <= baseline["max_vector_read_bytes"]
+        if args.hierarchical:
+            passed &= candidate["median_vector_read_bytes"] <= 0.70 * baseline["median_vector_read_bytes"]
     return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 
 
@@ -256,7 +264,10 @@ if __name__ == "__main__":
     parser.add_argument("--compare-index-blake3", help="baseline vector pin for lossless comparison")
     parser.add_argument("--compare-qzi-root-blake3", help="baseline QZI pin for lossless comparison")
     parser.add_argument("--panel", choices=PANELS, help="select a frozen panel with --compare")
+    parser.add_argument("--hierarchical", action="store_true", help="require 30% lower median vector reads against clustered baseline")
     arguments = parser.parse_args()
+    if arguments.hierarchical and arguments.panel not in SCORED_PANELS:
+        parser.error("--hierarchical requires a paired scored panel")
     arguments.compare_routes = bool(arguments.routes_blake3 and arguments.compare)
     if arguments.routes_blake3 and (arguments.compare_index_blake3 or arguments.compare_qzi_root_blake3):
         parser.error("routing comparisons require the same indexes on both sides")
