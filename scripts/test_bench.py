@@ -20,11 +20,26 @@ class RegressionGate(unittest.TestCase):
         missed = dict(lower, scored=dict(questions=40, scored_top5=37))
         self.assertFalse(gate(missed, missed, "scored", False))
 
+    def test_hierarchy_comparison_rejects_lost_evidence_and_worst_cases(self):
+        gate = runpy.run_path(str(Path(__file__).with_name("bench-semantic.py")))["decode_gate"]
+        old = dict(scored=dict(median_decoded_bytes=80, max_decoded_bytes=100, total_decoded_bytes=160,
+                               ranks=[1, 0], scored_ranks=[3, 0]), warm=dict(max_ms=10))
+        new = dict(scored=dict(old["scored"], median_decoded_bytes=70, max_decoded_bytes=90, total_decoded_bytes=140),
+                   warm=dict(max_ms=9))
+        self.assertTrue(gate(new, old, "scored"))
+        self.assertFalse(gate(dict(new, warm=old["warm"]), old, "scored"))
+        self.assertFalse(gate(dict(new, scored=dict(new["scored"], ranks=[2, 0])), old, "scored"))
+        for key in ("median_decoded_bytes", "max_decoded_bytes", "total_decoded_bytes", "ranks", "scored_ranks"):
+            value = [0, 1] if "ranks" in key else old["scored"][key]
+            self.assertFalse(gate(dict(new, scored={**new["scored"], key: value}), old, "scored"))
+
     def test_each_scifact_regression_fails_even_with_other_improvements(self):
         compare = runpy.run_path(str(Path(__file__).with_name("bench-scifact.py")))["no_regression"]
-        base = dict(recall_at_5=.70, ndcg_at_10=.64, median_ms=20, p95_ms=26, median_vector_read_bytes=600)
+        base = dict(recall_at_5=.70, ndcg_at_10=.64, median_ms=20, p95_ms=26, max_ms=40,
+                    median_vector_read_bytes=600, median_decoded_bytes=80, max_decoded_bytes=100, total_decoded_bytes=160)
         self.assertTrue(compare(base, base))
-        better = dict(recall_at_5=.75, ndcg_at_10=.70, median_ms=18, p95_ms=21, median_vector_read_bytes=300)
+        better = dict(recall_at_5=.75, ndcg_at_10=.70, median_ms=18, p95_ms=21, max_ms=35,
+                      median_vector_read_bytes=300, median_decoded_bytes=70, max_decoded_bytes=90, total_decoded_bytes=140)
         self.assertTrue(compare(better, base))
         for key, value in base.items():
             with self.subTest(metric=key):
