@@ -77,6 +77,11 @@ def metrics(results):
                 median_vector_read_bytes=statistics.median(reads))
 
 
+def no_regression(current, previous):
+    return (all(current[k] >= previous[k] for k in ("recall_at_5", "ndcg_at_10"))
+            and all(current[k] <= previous[k] for k in ("median_ms", "p95_ms", "median_vector_read_bytes")))
+
+
 def benchmark(binary, dataset, work, compare=None):
     source = work / "corpus.txt"
     starts, ids, cases = prepare(dataset, source)
@@ -151,11 +156,14 @@ def benchmark(binary, dataset, work, compare=None):
     passed = (selective["min_pages_read"] < selective["max_pages_read"]
               and all(selective[key] > full[key] for key in ("recall_at_5", "ndcg_at_10"))
               and all(selective[key] < full[key] for key in ("median_ms", "p95_ms", "median_vector_read_bytes")))
-    result = dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1],
+    # PR #30 fixture, including both vector layouts and the complete disk QZI.
+    stored = sum(path.stat().st_size for path in (work / "archive").iterdir() if path.is_file())
+    passed &= stored <= 8_597_220
+    result = dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1], store_bytes=stored,
                   routes=routes, full=full, selective=selective)
     if compare:
         previous = result["previous"] = report("previous")
-        passed &= all(selective[key] <= previous[key] for key in ("median_ms", "p95_ms"))
+        passed &= no_regression(selective, previous)
     return dict(**result, passed=passed)
 
 

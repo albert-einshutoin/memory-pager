@@ -93,6 +93,11 @@ def session(args, source, binary, sets, summary, root):
         summary["routes_open_bytes"] = 76 + pages * (40 + 256 * 4)
     reads, budgets = [], []
     summary["vector_bytes"] = (Path(args.store) / f"semantic-{args.index}.bin").stat().st_size
+    base = sum((Path(args.store) / name).stat().st_size
+               for name in ("catalog.json", "blocks.bin", "evidence.qzt"))
+    summary["active_bytes"] = (base + summary.get("qzi_bytes", 0)
+                               + summary.get("routes_bytes", summary["vector_bytes"]))
+    summary["store_bytes"] = sum(p.stat().st_size for p in Path(args.store).iterdir() if p.is_file())
     cold, latencies, expected, results = [], [], {}, {}
     probe = next(iter(sets.values()))[0]
     for _ in range(3):
@@ -232,6 +237,11 @@ def benchmark(args, source):
     if panel in SCORED_PANELS:
         passed &= candidate[panel]["scored_top5"] * 100 >= 95 * len(cases)
         passed &= candidate[panel]["scored_top5"] >= baseline[panel]["scored_top5"]
+        # Compare against the measured PR #30 disk footprint, even when
+        # the two readers share one freshly built set of indexes.
+        passed &= candidate["active_bytes"] <= 801_379_076 and candidate["store_bytes"] <= 955_939_470
+        passed &= candidate["median_vector_read_bytes"] <= baseline["median_vector_read_bytes"]
+        passed &= candidate["max_vector_read_bytes"] <= baseline["max_vector_read_bytes"]
     return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
 
 
