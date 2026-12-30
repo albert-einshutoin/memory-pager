@@ -127,7 +127,11 @@ in a dedicated environment with `python -m pip install 'mcp==1.30.0'`.
 Configure the client to run that environment's Python with the same script
 and absolute host-selected paths, replacing `--query QUESTION` with `--mcp`.
 The tools are `find_evidence(query)`, `verify_evidence(evidence)` and
-`compare_sources(documents)`.
+`compare_sources(documents)`. Each advertises an output schema and returns
+the same catalog-pinned JSON envelope in `structuredContent` and text.
+From a checkout, run `python -B scripts/check-mcp.py "$mp"` in the SDK
+environment to check discovery, concurrent calls, quotation verification
+and rejection of stale sessions against a disposable collection.
 Only connect trusted local clients authorized to read the entire store.
 A client can forward quotations to external services. No telemetry,
 model weights, SDK or external agent credentials are bundled.
