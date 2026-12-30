@@ -38,9 +38,30 @@ fn pinned_collection_preserves_revisions_and_exhaustive_order() {
     assert_eq!(updated.verify(&refs[0]).unwrap(), (b"aaaa".to_vec(), false));
     assert_eq!(updated.search_all("aaaa", |_| Ok(())).unwrap(), 0);
     assert_eq!(updated.search_all("latest", |_| Ok(())).unwrap(), 2);
+    let info = updated.describe();
+    let versions = info["revisions"].as_array().unwrap();
+    assert_ne!(
+        versions[0]["archive"]["revision"],
+        versions[1]["archive"]["revision"]
+    );
+    assert_eq!(
+        versions[0]["archive"]["directory"],
+        versions[1]["archive"]["directory"]
+    );
     let fourth = pin(&Collection::delete(&root, third, "b").unwrap());
     let live = Collection::open(&root, fourth).unwrap();
     assert_eq!(live.search_all("latest", |_| Ok(())).unwrap(), 1);
+    let hit = live.reader(None).search("latest", 1, false).unwrap();
+    let reference: Reference = serde_json::from_value(hit["hits"][0]["evidence"].clone()).unwrap();
+    let dst = tmp.path().join("rotated");
+    let rotated = Collection::open(&dst, pin(&live.rotate(&dst).unwrap())).unwrap();
+    assert_eq!(
+        rotated.verify(&reference).unwrap(),
+        (b"latest".to_vec(), true)
+    );
+    assert!(rotated.verify(&refs[0]).is_err());
+    assert!(!live.verify(&refs[0]).unwrap().1);
+    assert!(live.rotate(&dst).is_err());
     refs[0].blake3[0] ^= 1;
     assert!(live.verify(&refs[0]).is_err());
     assert!(live.reader(None).search("latest", 1, true).is_err());
@@ -66,7 +87,16 @@ fn semantic_collection_checks_pins_and_citations() {
     }
     let part = &collection.describe()["revisions"][0]["archive"];
     let dir = root.join(part["directory"].as_str().unwrap());
+    assert!(!fs::read_dir(&dir).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("semantic-")
+    }));
     fs::write(dir.join("catalog.json"), "{}").unwrap();
+    let destination = tmp.path().join("bad-rotation");
+    assert!(collection.rotate(&destination).is_err());
+    assert!(!destination.join("catalog.json").exists());
     assert!(
         collection
             .reader(Some(&model))

@@ -2,7 +2,7 @@
 //! the resident Store. Each large original stays in an immutable Archive.
 use super::{
     Catalog, Embedder, Error, EvidenceStore, INDEX_FORMAT_VERSION, Publication, Result, Store,
-    archive::{Archive, SemanticIndex},
+    archive::{Archive, SemanticIndex, recovery::digest},
     check_hash,
     evidence::{self, from_hex},
     io_at, now, pack_documents, read_catalog,
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -29,6 +30,11 @@ struct Vectors {
 #[serde(deny_unknown_fields)]
 struct Part {
     revision: String,
+    recorded_at: u64,
+    #[serde(with = "crate::evidence::hex32")]
+    blocks: [u8; 32],
+    #[serde(with = "crate::evidence::hex32")]
+    files: [u8; 32],
     directory: String,
     bytes: u64,
     catalog: String,
@@ -42,6 +48,51 @@ fn valid_key(key: &str) -> bool {
 }
 
 impl Part {
+    // Seal the exact file set. A rotation rechecks the bytes it actually
+    // wrote, including pages that an approximate lookup would not touch.
+    fn inventory(&self, dir: &Path, copy: Option<&Path>) -> Result<[u8; 32]> {
+        let mut names = vec![
+            super::INDEX_FILE.to_owned(),
+            super::QZT_FILE.to_owned(),
+            super::archive::INDEX.to_owned(),
+        ];
+        if let Some(v) = &self.vectors {
+            from_hex::<32>(&v.routes)?;
+            from_hex::<32>(&v.qzi)?;
+            names.push(format!("routes-{}.bin", v.routes));
+            names.push(format!("trigrams-{}.qzi", v.qzi));
+        }
+        let mut hashes = Vec::new();
+        for name in names {
+            let path = dir.join(&name);
+            if !fs::symlink_metadata(&path).map_err(io_at(&path))?.is_file() {
+                return Err(Error::Invalid("expected regular collection member".into()));
+            }
+            let file = fs::File::open(&path).map_err(io_at(&path))?;
+            let hash = if let Some(target) = copy {
+                let output = target.join(&name);
+                let mut out = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&output)
+                    .map_err(io_at(&output))?;
+                io::copy(&mut file.take((4_u64 << 30) + 1), &mut out).map_err(io_at(&output))?;
+                out.sync_all().map_err(io_at(&output))?;
+                digest(&out)?
+            } else {
+                digest(&file)?
+            };
+            if (name == super::QZT_FILE && hash != from_hex(&self.qzt)?)
+                || (name == super::INDEX_FILE && hash != from_hex(&self.catalog)?)
+            {
+                return Err(Error::Invalid("collection member digest mismatch".into()));
+            }
+            hashes.extend(hash);
+        }
+        Ok(evidence::blake3(&hashes))
+    }
+
     fn path(&self, root: &Path) -> Result<PathBuf> {
         if !valid_key(&self.directory) || !valid_key(&self.revision) {
             return Err(Error::Invalid("invalid archive revision".into()));
@@ -100,7 +151,6 @@ struct Revision {
     doc_id: String,
     part: Part,
     current: bool,
-    recorded_at: u64,
     withdrawn_at: Option<u64>,
 }
 
@@ -157,7 +207,6 @@ impl Collection {
                     doc_id: id.clone(),
                     part,
                     current: catalog.owner(id, at) == Some(i),
-                    recorded_at: layer.recorded_at,
                     withdrawn_at: withdrawn_at.copied(),
                 });
             }
@@ -197,7 +246,7 @@ impl Collection {
             .iter()
             .map(|r| {
                 json!({
-                    "doc_id":r.doc_id, "current":r.current, "recorded_at":r.recorded_at,
+                    "doc_id":r.doc_id, "current":r.current, "recorded_at":r.part.recorded_at,
                     "withdrawn_at":r.withdrawn_at, "archive":r.part
                 })
             })
@@ -218,11 +267,13 @@ impl Collection {
             return Err(Error::Invalid("invalid collection document id".into()));
         }
         let mut tx = Publication::new(root, pin.is_none())?;
+        let mut revisions = vec![];
         let mut catalog = if let Some(pin) = pin {
             let previous = Self::open(root, pin)?;
             if previous.embedder() != model.map(|m| m.info().name.as_str()) {
                 return Err(Error::Invalid("collection model mismatch".into()));
             }
+            revisions = previous.revisions;
             previous.store.evidence.catalog
         } else {
             let mut catalog = Catalog::new(None);
@@ -248,17 +299,37 @@ impl Collection {
             .ok_or_else(|| Error::Invalid("invalid generated revision".into()))?
             .to_owned();
         let (archive, qzt) = Archive::build_with_digest(input, dir)?;
-        let vectors = model
-            .map(|m| Vectors::build(dir, archive.pin(), m))
-            .transpose()?;
-        let part = Part {
-            directory: revision.clone(),
-            revision,
-            catalog: archive.catalog_digest(),
-            bytes: archive.source_bytes(),
-            qzt: evidence::to_hex(&qzt),
-            vectors,
+        let duplicate = revisions
+            .into_iter()
+            .map(|r| r.part)
+            .find(|p| p.bytes == archive.source_bytes() && p.blocks == archive.block_identity());
+        let reused = duplicate.is_some();
+        let part = if let Some(mut old) = duplicate {
+            if old.inventory(&old.path(root)?, None)? != old.files {
+                return Err(Error::Invalid("damaged shared archive".into()));
+            }
+            old.revision = revision;
+            old.recorded_at = now()?;
+            old
+        } else {
+            let vectors = model
+                .map(|m| Vectors::build(dir, archive.pin(), m))
+                .transpose()?;
+            let mut part = Part {
+                directory: revision.clone(),
+                revision,
+                recorded_at: now()?,
+                catalog: archive.catalog_digest(),
+                bytes: archive.source_bytes(),
+                qzt: evidence::to_hex(&qzt),
+                vectors,
+                blocks: archive.block_identity(),
+                files: [0; 32],
+            };
+            part.files = part.inventory(dir, None)?;
+            part
         };
+        drop(archive);
         let descriptor = serde_json::to_string(&part)?;
         let data = pack_documents(
             [(id, descriptor.as_str())].into_iter(),
@@ -267,7 +338,49 @@ impl Collection {
         catalog.append(&mut tx, &data, None, None, replace)?;
         // After catalog rename even a directory sync error can mean the
         // generation is live. Never let a temporary guard delete it.
-        let _published = stage.keep();
+        if !reused {
+            let _published = stage.keep();
+        }
+        Ok(catalog.commit(tx)?.catalog_digest())
+    }
+
+    /// Publish live revisions to an empty destination. Original history and
+    /// its pins stay available in the source. Active references stay stable.
+    pub fn rotate(&self, destination: &Path) -> Result<String> {
+        let mut tx = Publication::new(destination, true)?;
+        let mut copied = std::collections::HashSet::new();
+        let mut descriptors = Vec::new();
+        for r in self.revisions.iter().filter(|r| r.current) {
+            let part = &r.part;
+            if copied.insert(&part.directory) {
+                let source = part.path(self.store.dir())?;
+                let target = destination.join(&part.directory);
+                fs::create_dir(&target).map_err(io_at(&target))?;
+                if part.inventory(&source, Some(&target))? != part.files {
+                    return Err(Error::Invalid("collection copy mismatch".into()));
+                }
+                #[cfg(unix)]
+                fs::File::open(&target)
+                    .and_then(|d| d.sync_all())
+                    .map_err(io_at(&target))?;
+                part.archive(destination)?;
+            }
+            descriptors.push((&r.doc_id, serde_json::to_string(part)?));
+        }
+        if descriptors.is_empty() {
+            return Err(Error::Invalid("no live archives to rotate".into()));
+        }
+        descriptors.sort_by_key(|(id, _)| *id);
+        let data = pack_documents(
+            descriptors
+                .iter()
+                .map(|(id, part)| (id.as_str(), part.as_str())),
+            0,
+        )?;
+        let mut catalog = Catalog::new(None);
+        catalog.format = FORMAT.into();
+        catalog.append(&mut tx, &data, None, None, false)?;
+        self.check_current()?;
         Ok(catalog.commit(tx)?.catalog_digest())
     }
 
@@ -335,6 +448,14 @@ impl Vectors {
         let routes = SemanticIndex::open(dir, pin, from_hex(&vector.index_blake3)?, model)?
             .index_routes()?;
         let qzi = Archive::index_qzi(dir, pin)?;
+        // This directory is still private to the new, unpublished revision.
+        // The verified route file is self-contained. Retain the vector pin.
+        let source = dir.join(format!("semantic-{}.bin", vector.index_blake3));
+        fs::remove_file(&source).map_err(io_at(&source))?;
+        #[cfg(unix)]
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io_at(dir))?;
         Ok(Self {
             embedder: model.info().name.clone(),
             index: vector.index_blake3,

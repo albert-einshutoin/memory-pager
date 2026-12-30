@@ -23,6 +23,8 @@ pub(super) enum Action {
     Delete { id: String },
     /// List versions and the pins needed for recovery.
     Info,
+    /// Copy current revisions into one fresh catalog layer, retaining the source.
+    Rotate { destination: PathBuf },
     /// Search live revisions. Use --all for every exact occurrence.
     Search {
         query: String,
@@ -87,6 +89,7 @@ pub(super) fn run(
         }
         Action::Delete { id } => receipt(Collection::delete(dir, pin, &id)?),
         Action::Info => write_json(&open()?.describe()),
+        Action::Rotate { destination } => receipt(open()?.rotate(&destination)?),
         Action::Search {
             query,
             limit,

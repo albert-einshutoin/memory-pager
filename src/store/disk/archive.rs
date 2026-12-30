@@ -10,7 +10,7 @@ mod decode;
 mod index;
 mod pages;
 mod qzi;
-mod recovery;
+pub(super) mod recovery;
 mod semantic;
 use decode::{Prefetch, Reads};
 use index::Index;
@@ -391,6 +391,9 @@ impl Archive {
     }
     pub(super) fn pin(&self) -> [u8; 32] {
         self.digest
+    }
+    pub(super) fn block_identity(&self) -> [u8; 32] {
+        self.manifest.hashes
     }
     pub fn source_bytes(&self) -> u64 {
         self.manifest.bytes
