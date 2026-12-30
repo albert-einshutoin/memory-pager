@@ -602,6 +602,37 @@ fn tight_budget_reverifies_a_sentence_from_a_second_source() {
 }
 
 #[test]
+fn focused_budget_never_detaches_a_qualification_from_its_claim() {
+    let root = tempdir().unwrap();
+    let docs = root.path().join("docs");
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join("one"), "前提変更の理由。").unwrap();
+    for (i, warning) in [
+        "記録がない。",
+        "承認は撤回。",
+        "NOT approved.",
+        "Approval revoked.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(
+            docs.join("two"),
+            format!("前提変更は延期。{}。{warning}", "あ".repeat(80)),
+        )
+        .unwrap();
+        let store = Store::ingest(&docs, &root.path().join(i.to_string()), None).unwrap();
+        let tight = selected(&store, "前提変更の記録", 150, Selection::Focused);
+        assert!(tight.possible_record_gap);
+        assert!(!tight.context.render().contains("延期"));
+        assert_eq!(tight.context.skipped_over_budget(), 1);
+        let full = selected(&store, "前提変更の記録", 600, Selection::Focused);
+        assert!(full.context.render().contains(warning));
+        assert!(full.possible_record_gap);
+    }
+}
+
+#[test]
 fn explicit_migration_requires_a_matching_v2_anchor() {
     let temp = tempdir().unwrap();
     let input = temp.path().join("note");

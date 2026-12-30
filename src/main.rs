@@ -836,12 +836,10 @@ fn contexts(
                     "# multiple lines match; add a timestamp, host or id to isolate an event"
                 );
             }
-            if context
-                .snippets()
-                .iter()
-                .any(memory_pager::Snippet::possible_record_gap)
-            {
-                eprintln!("# possible gap in the record; check the cited wording");
+            if result.possible_record_gap {
+                eprintln!(
+                    "# possible gap in the record; review full sources including omitted candidates"
+                );
             }
             print!("{}", context.render());
             eprintln!(

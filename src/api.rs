@@ -1,6 +1,6 @@
 //! Read-only, pinned JSON Lines API. A protocol or integrity error ends the session.
 use super::CliResult;
-use memory_pager::{Assembly, EvidenceRef, Snippet, Status, Store};
+use memory_pager::{Assembly, EvidenceRef, Status, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
@@ -58,7 +58,7 @@ pub(super) fn context(result: &Assembly, digest: &str) -> CliResult<Value> {
         Status::Ambiguous => "disambiguate",
         Status::InsufficientBudget => "increase_budget",
         Status::CandidateLimit => "refine_query",
-        Status::Evidence if snippets.iter().any(Snippet::possible_record_gap) => "check_record_gap",
+        Status::Evidence if result.possible_record_gap => "check_record_gap",
         Status::Evidence if result.candidates_capped => "partial_results",
         Status::Evidence => "review_sources",
     }

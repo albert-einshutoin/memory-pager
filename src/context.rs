@@ -70,6 +70,10 @@ impl Snippet {
     /// Recover a second source under tight budgets, without cutting a sentence
     /// or using an unrelated short sentence merely because it fits.
     fn excerpt(&self, query: &str) -> Option<Self> {
+        // A later sentence may retract the very claim chosen by term overlap.
+        if self.possible_record_gap() {
+            return None;
+        }
         let terms: HashSet<_> = crate::lexical::tokenize(query).collect();
         let mut start = 0;
         let (shared, offset, text) = self
@@ -229,6 +233,8 @@ pub struct Assembly {
     pub selection: Selection,
     pub candidates_capped: bool,
     pub skipped_weak: usize,
+    /// Includes verified candidates omitted by selection or budget.
+    pub possible_record_gap: bool,
     /// Number supported before budget/selection and deduplication.
     pub supported_candidates: Option<usize>,
     /// Multiple verified bodies may share even a literal phrase.
@@ -426,6 +432,7 @@ pub fn assemble_selected(
         mut verifications,
     } = prepare(store, query, ranker, options.max_candidates, selection)?;
     let ambiguous = !lazy && crate::store::ambiguous_lines(query, &rows);
+    let mut possible_record_gap = rows.iter().any(|(hit, _)| hit.possible_record_gap);
     let skipped_weak = verifications.saturating_sub(rows.len());
     let supported_candidates = (!lazy).then_some(rows.len());
     let literal_candidates = (!lazy).then(|| rows.iter().filter(|(h, _)| h.literal).count());
@@ -452,6 +459,7 @@ pub fn assemble_selected(
             verifications += 1;
             text = verified_text(&mut verifier, &hit.evidence)?;
             hit.inspect(query, &text);
+            possible_record_gap |= hit.possible_record_gap;
             if !hit.literal
                 && crate::lexical::identifier(query)
                 && !matches!(ranker, Ranker::Semantic(_))
@@ -511,6 +519,7 @@ pub fn assemble_selected(
         verifications,
         candidates_capped: capped,
         skipped_weak,
+        possible_record_gap,
         supported_candidates,
         literal_candidates,
     })

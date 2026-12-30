@@ -142,7 +142,7 @@ pub struct Hit {
     pub lexical_score: Option<f64>,
     pub semantic_score: Option<f64>,
     pub literal: bool,
-    /// The source explicitly mentions a possible gap, not a positive answer.
+    /// A possible gap, negation or qualification requires reading the source.
     pub possible_record_gap: bool,
     pub recorded_at: u64,
     pub expires_at: Option<u64>,
@@ -151,20 +151,51 @@ pub struct Hit {
 impl Hit {
     pub(crate) fn inspect(&mut self, query: &str, text: &str) {
         self.literal = text.contains(query);
-        self.possible_record_gap = [
-            "記録がない",
-            "記録にはない",
-            "記録していない",
-            "残っていない",
-            "未記録",
-            "記録なし",
-            "not recorded",
-            "no record of",
-            "not documented",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker));
+        self.possible_record_gap = needs_review(text);
     }
+}
+
+/// Conservative cues for keeping qualifications with their claims.
+pub(crate) fn needs_review(text: &str) -> bool {
+    [
+        "ない",
+        "なかった",
+        "ません",
+        "未記録",
+        "記録なし",
+        "未確認",
+        "否定",
+        "撤回",
+        "取消",
+        "取り消",
+        "却下",
+        "無効",
+        "ただし",
+        "但し",
+        "例外",
+        "条件付き",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+        || text
+            .split(|c: char| !c.is_alphabetic() && c != '\'')
+            .any(|word| {
+                matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "not"
+                        | "no"
+                        | "never"
+                        | "withdrawn"
+                        | "revoked"
+                        | "retracted"
+                        | "denied"
+                        | "unless"
+                        | "except"
+                        | "however"
+                        | "unrecorded"
+                        | "unconfirmed"
+                ) || word.to_ascii_lowercase().ends_with("n't")
+            })
 }
 
 /// Distinct lines can match all query terms in order, with different
