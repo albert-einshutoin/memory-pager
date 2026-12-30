@@ -65,6 +65,7 @@ that the requested information was never recorded.
 | `increase_budget` | A candidate did not fit. Increase the budget if possible. |
 | `refine_query`, `partial_results` | Do not infer completeness. Narrow the search or adjust candidate limits. |
 | `check_record_gap` | Inspect the wording for missing evidence. This heuristic can miss gaps. |
+| `review_relevance` | Review a semantic candidate before using it. Byte verification establishes the quotation only. |
 | `review_sources` | Check relevance, date, scope and qualifications before answering. |
 
 Always check `candidates_capped` independently of guidance. `resolve` uses
@@ -77,6 +78,38 @@ Only full agreement yields `current`. A whitespace change can trigger a
 conflict. No semantic contradiction detection or automatic winner is
 implied. The equivalent CLI command is `resolve ID [OTHER_ID ...]`.
 
+## Archive collection sessions
+
+After the [collection walkthrough](../README.md#search-across-revisions-of-large-files),
+use the current root and digest. A separate schema distinguishes revision
+references from the v3 document references above.
+
+```sh
+printf '%s\n' \
+  '{"schema":"memory-pager/collection/v1","request":{"op":"context","query":"approval"}}' \
+  '{"schema":"memory-pager/collection/v1","request":{"op":"resolve","documents":["vote"]}}' |
+  "$mp" --store "$root" --expected-catalog-blake3 "$pin" collection api --budget-bytes 8192
+```
+
+The same line limits, error handling and pin checks apply. The host can set
+1–65,536 bytes for the rendered UTF-8 context. A literal-only collection
+looks up exact phrases of 4–4,096 bytes, adding up to 240 bytes on each
+side trimmed to character boundaries. With vectors, questions of up to
+4,096 bytes containing a letter or number use approximate semantic retrieval.
+The resident process keeps the model, descriptors and one semantic directory.
+Additional archives are queried sequentially. `--hierarchical` requires
+vectors. Do not infer completeness from a top-five context. Use the
+exhaustive CLI for all literal occurrences.
+
+Copy `result.snippets[i].evidence` intact into `request.evidence` for
+`op: "verify"`. It includes `doc_id`, `revision`, `offset`, `length` and
+`blake3`. This API rechecks up to 8,192 bytes and returns text, verification
+and current state. `resolve` compares complete live block identities across
+1–64 selected IDs and includes revision and withdrawal timestamps.
+Check both `possible_record_gap` and `candidates_capped` independently of
+guidance. A warning may come from an omitted candidate. Inspect complete
+sources before relying on a quotation.
+
 ## Python and optional MCP
 
 ```sh
@@ -84,14 +117,17 @@ python3 examples/agent.py --binary "$mp" --store "$work/notes" --pin "$pin" \
   --query 'キャッシュの複製遅延は何秒だった？'
 ```
 
-This example uses the Python standard library and starts one local CLI
-per call with a 2,000-byte rendered budget and 120-second timeout. Use the
-persistent protocol above for repeated model queries. For optional MCP
+This example uses the Python standard library and reuses one local CLI
+per session. It serializes exchanges and stops the child on a timeout
+of 120 seconds, an oversized reply or a protocol failure. The rendered
+budget is 2,000 bytes for v3. Add `--collection` with the collection path
+and pin for an 8,192-byte budget. For optional MCP
 stdio, install the [Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 in a dedicated environment with `python -m pip install 'mcp==1.30.0'`.
 Configure the client to run that environment's Python with the same script
 and absolute host-selected paths, replacing `--query QUESTION` with `--mcp`.
-The tools are `find_evidence(query)` and `compare_sources(documents)`.
+The tools are `find_evidence(query)`, `verify_evidence(evidence)` and
+`compare_sources(documents)`.
 Only connect trusted local clients authorized to read the entire store.
 A client can forward quotations to external services. No telemetry,
 model weights, SDK or external agent credentials are bundled.

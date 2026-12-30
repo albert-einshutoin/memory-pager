@@ -29,6 +29,49 @@ uses a small file. Keep the whole archive directory together.
   backup of the source and both trusted digests. Never mix
   this catalog with the ranked document store.
 
+## Collection and hierarchical regression checks
+
+Use an isolated work directory and the Wikipedia file identified below.
+For the semantic comparisons, use the same dual-layout archive and
+environment as the [scored passage test](#scored-passage-retrieval),
+with `BASE` built from `fb918e2`. These are repeat measurements on known
+questions. Earlier results on this page describe the versions named in
+those sections and do not establish the performance of hierarchical search.
+
+```sh
+python3 -B scripts/test_bench.py
+python3 -B scripts/bench-collection.py "$mp" "$CORPUS" "$WORK"
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$BASE" \
+  --panel scored-replication --hierarchical
+python3 -B scripts/bench-scifact.py "$mp" "$SCIFACT_ZIP" "$WORK" --compare "$BASE" --hierarchical
+```
+
+The collection test streams the SHA-256 checked source, adds it to a small
+literal collection, compares every occurrence of a common term, appends
+a marker to a private copy and replaces the document. It checks current
+and historical evidence, storage after adding a duplicate, withdrawal
+and rotation. It measures each CLI process under the 256 MiB peak RSS
+limit. Allow several GiB for temporary versions, reference data and a
+fresh destination. The source and previous archive are untouched.
+
+`archive semantic --hierarchical` requires `--routes-blake3`. Above 32
+pages, the reader partitions authenticated page centers in memory into
+groups of up to 32. It scores all group centers and considers the closest
+half of the groups, then applies adaptive selection within that set.
+`vector_pages_considered` counts individual centers scored. Only
+`vector_pages_read` payloads are read. The directory still opens in full.
+This option can miss passages. Smaller indexes retain single-level routing.
+
+The paired Wikipedia check requires at least 95% citation and scored
+Recall@5 with neither below baseline, faster warm median and p95, and
+no increase in maximum vector bytes read. Hierarchical search must reduce
+median vector bytes by at least 30%. Active and total archive footprints
+must stay within 801,379,076 and 955,939,470 bytes respectively. SciFact
+checks its 32-page boundary, quality, median and p95, median vector reads
+and a total footprint of at most 8,597,220 bytes including both layouts.
+Inspect the JSON and require a zero exit code from every command.
+
 ## Semantic retrieval
 
 Start with the [archive question walkthrough](../../README.md#ask-a-question-about-an-archive).
