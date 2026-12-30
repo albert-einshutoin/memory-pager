@@ -205,6 +205,20 @@ def run(args, source, sets, *binaries):
     return summaries
 
 
+def scored_gate(candidate, baseline, panel, hierarchical):
+    # Both readers share the same files. Compare sizes with the measured
+    # PR #30 footprint so that a larger repack cannot pass by construction.
+    group = candidate[panel]
+    return (group["scored_top5"] * 100 >= 95 * group["questions"]
+            and group["scored_top5"] >= baseline[panel]["scored_top5"]
+            and candidate["active_bytes"] <= 801_379_076
+            and candidate["store_bytes"] <= 955_939_470
+            and candidate["median_vector_read_bytes"] <= baseline["median_vector_read_bytes"]
+            and candidate["max_vector_read_bytes"] <= baseline["max_vector_read_bytes"]
+            and (not hierarchical or 10 * candidate["median_vector_read_bytes"]
+                 <= 7 * baseline["median_vector_read_bytes"]))
+
+
 def benchmark(args, source):
     previous = dict(development=load_cases(ROOT / "questions.tsv"),
                     validation=load_cases(ROOT / "heldout.tsv"),
@@ -241,16 +255,9 @@ def benchmark(args, source):
         passed &= candidate["min_pages_read"] < candidate["max_pages_read"]
         passed &= candidate["max_vector_read_bytes"] + candidate["routes_open_bytes"] < baseline["vector_bytes"]
     if panel in SCORED_PANELS:
-        passed &= candidate[panel]["scored_top5"] * 100 >= 95 * len(cases)
-        passed &= candidate[panel]["scored_top5"] >= baseline[panel]["scored_top5"]
-        # Compare against the measured PR #30 disk footprint, even when
-        # the two readers share one freshly built set of indexes.
-        passed &= candidate["active_bytes"] <= 801_379_076 and candidate["store_bytes"] <= 955_939_470
-        passed &= candidate["median_vector_read_bytes"] <= baseline["median_vector_read_bytes"]
-        passed &= candidate["max_vector_read_bytes"] <= baseline["max_vector_read_bytes"]
-        if args.hierarchical:
-            passed &= candidate["median_vector_read_bytes"] <= 0.70 * baseline["median_vector_read_bytes"]
-    return dict(panel_sha256=digest, baseline=baseline, candidate=candidate, passed=passed)
+        passed &= scored_gate(candidate, baseline, panel, args.hierarchical)
+    return dict(panel_sha256=digest, hierarchical=args.hierarchical, baseline=baseline,
+                candidate=candidate, passed=passed)
 
 
 if __name__ == "__main__":
