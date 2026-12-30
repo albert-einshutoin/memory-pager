@@ -4,6 +4,7 @@ use super::{
     Error, LEVELS, NamedTempFile, Page, PageReads, Result, SemanticIndex, Serialize, blake3, io_at,
     pages, position, regular, rows, score, scores, to_hex,
 };
+use crate::embed::{cosine, normalize};
 use crate::store::archive::{Source, check_hash, recovery};
 use qzt::ReadAt;
 use std::io::Write;
@@ -228,6 +229,84 @@ impl SemanticIndex<'_> {
         self.routes = Some(Routes::open(&self, pin)?);
         Ok(self)
     }
+
+    /// Build an optional second level from authenticated page centers only.
+    pub fn hierarchical(mut self) -> Result<Self> {
+        let routes = self
+            .routes
+            .as_mut()
+            .ok_or_else(|| Error::Invalid("hierarchy requires routes".into()))?;
+        if routes.entries.len() > GROUP_SIZE {
+            let mut ids: Vec<_> = (0..routes.entries.len()).collect();
+            routes.groups.clear();
+            partition(&routes.entries, &mut ids, &mut routes.groups);
+        }
+        Ok(self)
+    }
+}
+
+const GROUP_SIZE: usize = 32;
+struct Group {
+    center: Vec<f32>,
+    pages: Vec<usize>,
+}
+
+// Bisect by projection onto an axis between distinct page centers.
+// Median splits bound both depth and leaf size even if every center ties.
+fn partition(entries: &[Entry], ids: &mut [usize], groups: &mut Vec<Group>) {
+    let first = &entries[ids[0]].center;
+    if ids.len() <= GROUP_SIZE {
+        let mut sum = vec![0.; first.len()];
+        for &i in ids.iter() {
+            for (v, x) in sum.iter_mut().zip(&entries[i].center) {
+                *v += x;
+            }
+        }
+        normalize(&mut sum);
+        groups.push(Group {
+            center: sum,
+            pages: ids.to_vec(),
+        });
+        return;
+    }
+    let other = ids
+        .iter()
+        .map(|&i| &entries[i].center)
+        .min_by(|a, b| cosine(first, a).total_cmp(&cosine(first, b)))
+        .expect("nonempty group");
+    let axis: Vec<_> = first.iter().zip(other).map(|(a, b)| a - b).collect();
+    let mut scores: Vec<_> = ids
+        .iter()
+        .map(|&i| (i, cosine(&entries[i].center, &axis)))
+        .collect();
+    rank(&mut scores);
+    for (dst, (id, _)) in ids.iter_mut().zip(scores) {
+        *dst = id;
+    }
+    let (lo, hi) = ids.split_at_mut(ids.len() / 2);
+    partition(entries, lo, groups);
+    partition(entries, hi, groups);
+}
+
+fn rank(scores: &mut [(usize, f32)]) {
+    scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
+fn candidates(groups: &[Group], total: usize, query: &[f32]) -> Vec<usize> {
+    if groups.is_empty() {
+        return (0..total).collect();
+    }
+    let mut scores: Vec<_> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (i, cosine(query, &g.center)))
+        .collect();
+    rank(&mut scores);
+    scores
+        .into_iter()
+        .take(groups.len().div_ceil(2))
+        .flat_map(|(i, _)| groups[i].pages.iter().copied())
+        .collect()
 }
 
 struct Entry {
@@ -243,6 +322,7 @@ pub(super) struct Routes {
     pub open_bytes: usize,
     file: Source,
     entries: Vec<Entry>,
+    groups: Vec<Group>,
 }
 
 // The authenticated directory is nonempty and scores are sorted best
@@ -263,6 +343,37 @@ fn page_budget(ranked: &[(usize, f32)]) -> usize {
 }
 
 #[test]
+fn hierarchy_partitions_tied_pages_once_and_routes_by_subject() {
+    let entries: Vec<_> = (0..128)
+        .map(|i| Entry {
+            offset: 0,
+            len: 1,
+            raw_len: 1,
+            digest: [0; 32],
+            center: if i % 2 == 0 {
+                vec![1., 0.]
+            } else {
+                vec![0., 1.]
+            },
+        })
+        .collect();
+    let mut ids: Vec<_> = (0..entries.len()).collect();
+    let mut groups = Vec::new();
+    partition(&entries, &mut ids, &mut groups);
+    let mut all: Vec<_> = groups
+        .iter()
+        .flat_map(|g| g.pages.iter().copied())
+        .collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..128).collect::<Vec<_>>());
+    for (query, parity) in [([1., 0.], 0), ([0., 1.], 1)] {
+        let picked = candidates(&groups, entries.len(), &query);
+        assert_eq!(picked.len(), 64);
+        assert!(picked.iter().all(|i| i % 2 == parity));
+    }
+}
+
+#[test]
 fn confidence_changes_the_page_budget_within_bounds() {
     let pages =
         |scores: &[f32]| page_budget(&scores.iter().copied().enumerate().collect::<Vec<_>>());
@@ -278,6 +389,10 @@ fn confidence_changes_the_page_budget_within_bounds() {
 }
 
 impl Routes {
+    pub(super) fn is_hierarchical(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
     fn open(index: &SemanticIndex<'_>, pin: [u8; 32]) -> Result<Self> {
         let path = index.directory()?.join(name(&pin));
         let count = rows(position(index.archive.source_bytes())?);
@@ -344,18 +459,18 @@ impl Routes {
             open_bytes,
             file,
             entries,
+            groups: Vec::new(),
         })
     }
 
     pub fn select(&self, query: &[f32]) -> (Vec<usize>, PageReads) {
         let total = self.entries.len();
-        let mut ranked: Vec<_> = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (i, crate::embed::cosine(query, &e.center)))
+        let mut ranked: Vec<_> = candidates(&self.groups, total, query)
+            .into_iter()
+            .map(|i| (i, cosine(query, &self.entries[i].center)))
             .collect();
-        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let considered = ranked.len();
+        rank(&mut ranked);
         let pages = page_budget(&ranked);
         ranked.truncate(pages);
         let mut ids: Vec<_> = ranked.into_iter().map(|(i, _)| i).collect();
@@ -365,6 +480,7 @@ impl Routes {
             ids,
             PageReads {
                 bytes,
+                considered,
                 pages,
                 total,
             },

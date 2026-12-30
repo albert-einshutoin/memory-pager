@@ -1,6 +1,6 @@
 //! Read-only, pinned JSON Lines API. A protocol or integrity error ends the session.
 use super::CliResult;
-use memory_pager::{Assembly, EvidenceRef, Snippet, Status, Store};
+use memory_pager::{Assembly, EvidenceRef, Status, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
@@ -58,7 +58,10 @@ pub(super) fn context(result: &Assembly, digest: &str) -> CliResult<Value> {
         Status::Ambiguous => "disambiguate",
         Status::InsufficientBudget => "increase_budget",
         Status::CandidateLimit => "refine_query",
-        Status::Evidence if snippets.iter().any(Snippet::possible_record_gap) => "check_record_gap",
+        Status::Evidence | Status::SemanticCandidate if result.possible_record_gap => {
+            "check_record_gap"
+        }
+        Status::SemanticCandidate => "review_relevance",
         Status::Evidence if result.candidates_capped => "partial_results",
         Status::Evidence => "review_sources",
     }
@@ -87,6 +90,13 @@ fn respond(
 }
 
 pub(super) fn serve(store: &Store, search: impl Fn(&str) -> CliResult<Value>) -> CliResult<()> {
+    lines(SCHEMA, |line| respond(store, line, &search))
+}
+
+pub(super) fn lines(
+    schema: &str,
+    mut respond: impl FnMut(&[u8]) -> CliResult<Value>,
+) -> CliResult<()> {
     const LIMIT: u64 = 65536;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -100,13 +110,13 @@ pub(super) fn serve(store: &Store, search: impl Fn(&str) -> CliResult<Value>) ->
         let response = if n as u64 > LIMIT {
             Err("API input line exceeds 64 KiB".into())
         } else {
-            respond(store, &line, &search)
+            respond(&line)
         };
         match &response {
             Ok(value) => serde_json::to_writer(&mut output, value)?,
             Err(error) => serde_json::to_writer(
                 &mut output,
-                &json!({"schema":SCHEMA,"error":error.to_string()}),
+                &json!({"schema":schema,"error":error.to_string()}),
             )?,
         }
         writeln!(output)?;

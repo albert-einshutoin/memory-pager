@@ -1,5 +1,6 @@
 //! `memory-pager` CLI: ingest -> query -> context.
 mod api;
+mod collection;
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -79,6 +80,9 @@ struct SemanticArgs {
     /// Pin the directory from index-routes to search a subset of vector pages.
     #[arg(long)]
     routes_blake3: Option<String>,
+    /// Apply a second routing level above 32 pages. Approximate.
+    #[arg(long, requires = "routes_blake3")]
+    hierarchical: bool,
     /// Trusted directory digest returned by archive index-qzi.
     #[arg(long)]
     qzi_root_blake3: Option<String>,
@@ -100,6 +104,9 @@ impl SemanticArgs {
         }
         if let Some(routes) = self.routes_blake3 {
             index = index.with_routes(from_hex(&routes)?)?;
+        }
+        if self.hierarchical {
+            index = index.hierarchical()?;
         }
         let emit = |q: &str| write_json(&index.search(q, self.limit)?);
         if let Some(query) = self.query {
@@ -220,7 +227,7 @@ struct Cli {
     /// (see scripts/fetch-model.sh). Nothing is downloaded at run time.
     #[arg(long, global = true, env = "MEMORY_PAGER_MODELS")]
     models_dir: Option<PathBuf>,
-    /// Require this trusted BLAKE3 of the input catalog for reads, record or reindex.
+    /// Require this trusted BLAKE3 of the input catalog, including under the writer lock.
     #[arg(long, global = true)]
     expected_catalog_blake3: Option<String>,
     #[command(subcommand)]
@@ -326,6 +333,11 @@ enum Command {
     Batch(ContextArgs),
     /// Serve read-only v1 JSON Lines over stdin/stdout. Requires a catalog pin.
     Api(ContextArgs),
+    /// Version large documents as independently indexed QZT archives.
+    Collection {
+        #[command(subcommand)]
+        action: collection::Action,
+    },
     /// Stream, search or partially restore a large immutable UTF-8 file.
     Archive {
         #[command(subcommand)]
@@ -518,6 +530,10 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
         && !matches!(
             cli.command,
             Command::Info
+                | Command::Collection { .. }
+                | Command::Add(_)
+                | Command::Update(_)
+                | Command::Delete { .. }
                 | Command::Record
                 | Command::History { .. }
                 | Command::Compact { .. }
@@ -542,9 +558,37 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 }
         )
     {
-        return Err("--expected-catalog-blake3 only applies to reads, record, reindex and derived archive indexes".into());
+        return Err("--expected-catalog-blake3 requires an existing catalog".into());
     }
     Ok(pin)
+}
+
+impl Change {
+    fn apply(
+        &self,
+        dir: &Path,
+        pin: Option<[u8; 32]>,
+        models: Option<&Path>,
+        replace: bool,
+    ) -> memory_pager::Result<Store> {
+        // Bind the write to the exact snapshot used for model selection.
+        let snapshot = Store::open_pinned(dir, pin)?;
+        let (_, model) = query_embedder(&snapshot, None, &self.expected, models)?;
+        let observed = from_hex(&snapshot.catalog_digest())?;
+        drop(snapshot);
+        Store::change(
+            dir,
+            Some(observed),
+            model.as_deref(),
+            memory_pager::store::DocumentChange {
+                input: &self.input,
+                replace,
+                doc_id: self.doc_id.as_deref(),
+                expires_at: self.expires_at,
+                exclude: &self.exclude,
+            },
+        )
+    }
 }
 
 fn run(cli: Cli) -> CliResult<()> {
@@ -598,23 +642,11 @@ fn run(cli: Cli) -> CliResult<()> {
             );
         }
         Command::Add(change) | Command::Update(change) => {
-            let (_, model) = query_embedder(&open()?, None, &change.expected, models)?;
-            print_summary(
-                "indexed",
-                &Store::add(
-                    dir,
-                    &change.input,
-                    model.as_deref(),
-                    replace,
-                    change.doc_id.as_deref(),
-                    change.expires_at,
-                    &change.exclude,
-                )?,
-            );
+            print_summary("indexed", &change.apply(dir, pin, models, replace)?);
         }
         Command::Delete { doc_id } => print_summary(
             "active after logical deletion:",
-            &Store::delete(dir, &doc_id)?,
+            &Store::delete_pinned(dir, &doc_id, pin)?,
         ),
         Command::Backup { destination } => {
             EvidenceStore::open_pinned(dir, pin)?.backup(&destination)?;
@@ -646,6 +678,7 @@ fn run(cli: Cli) -> CliResult<()> {
             contexts(&open()?, &options, models, Input::Api)?;
         }
         Command::Archive { action } => archive(dir, action, pin, models)?,
+        Command::Collection { action } => collection::run(dir, action, pin, models)?,
     }
     Ok(())
 }
@@ -836,12 +869,10 @@ fn contexts(
                     "# multiple lines match; add a timestamp, host or id to isolate an event"
                 );
             }
-            if context
-                .snippets()
-                .iter()
-                .any(memory_pager::Snippet::possible_record_gap)
-            {
-                eprintln!("# possible gap in the record; check the cited wording");
+            if result.possible_record_gap {
+                eprintln!(
+                    "# possible gap in the record; review full sources including omitted candidates"
+                );
             }
             print!("{}", context.render());
             eprintln!(

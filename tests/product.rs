@@ -195,6 +195,54 @@ fn prefix_is_monotone_and_deduplication_keeps_citations_across_layers() {
 }
 
 #[test]
+fn stale_writes_fail_and_readding_keeps_withdrawal_history() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    let file = tmp.path().join("note");
+    fs::write(&file, "first").unwrap();
+    let first = Store::ingest(&file, &dir, None).unwrap();
+    let pin = from_hex(&first.catalog_digest()).unwrap();
+    let removed = Store::delete_pinned(&dir, "note", Some(pin)).unwrap();
+    let removed_at =
+        removed.resolve(&["note".into()]).unwrap()["sources"][0]["withdrawn_at"].clone();
+    assert!(removed_at.is_number());
+    fs::write(&file, "second").unwrap();
+    let added = Store::add(&dir, &file, None, false, None, None, &[]).unwrap();
+    for args in [
+        vec!["delete", "note"],
+        vec!["update", file.to_str().unwrap(), "--doc-id", "note"],
+        vec!["add", file.to_str().unwrap()],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+            .arg("--store")
+            .arg(&dir)
+            .args(["--expected-catalog-blake3", &first.catalog_digest()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("catalog"));
+    }
+    assert!(Store::delete_pinned(&dir, "note", Some(pin)).is_err());
+    assert_eq!(
+        Store::open(&dir).unwrap().catalog_digest(),
+        added.catalog_digest()
+    );
+    let rebuilt = Store::reindex(&dir, None).unwrap();
+    let result = rebuilt.resolve(&["note".into()]).unwrap();
+    let versions = &result["sources"][0]["revisions"];
+    assert_eq!(versions[0]["state"], "current");
+    assert_eq!(versions[1]["state"], "withdrawn");
+    assert_eq!(versions[1]["withdrawn_at"], removed_at);
+    assert_eq!(
+        rebuilt
+            .verify(&first.document_ref("note").unwrap())
+            .unwrap(),
+        b"first"
+    );
+}
+
+#[test]
 fn revisions_tombstones_and_restore_keep_exact_originals() {
     let temp = tempdir().unwrap();
     let root = temp.path();
@@ -596,9 +644,52 @@ fn tight_budget_reverifies_a_sentence_from_a_second_source() {
     let result = selected(&store, "前提変更の記録", 150, Selection::Focused);
     let s = &result.context.snippets()[1];
     assert_eq!(s.text(), "前提変更は延期。");
+    assert!(result.possible_record_gap && s.possible_record_gap());
+    assert!(
+        result
+            .context
+            .render()
+            .contains("[excerpt, check full source]")
+    );
     assert_eq!(store.verify(s.evidence()).unwrap(), s.text().as_bytes());
     assert_eq!(result.verifications, 3);
     assert!(result.context.render().len() <= 150);
+}
+
+#[test]
+fn focused_budget_never_detaches_a_qualification_from_its_claim() {
+    let root = tempdir().unwrap();
+    let docs = root.path().join("docs");
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join("one"), "前提変更の理由。").unwrap();
+    for (i, warning) in [
+        "記録がない。",
+        "承認は撤回。",
+        "合意の有無は不明。",
+        "後日、決定を取り下げた。",
+        "同意は得られず。",
+        "NOT approved.",
+        "Approval revoked.",
+        "Approval was rescinded.",
+        "They didn’t agree.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(
+            docs.join("two"),
+            format!("前提変更は延期。{}。{warning}", "あ".repeat(80)),
+        )
+        .unwrap();
+        let store = Store::ingest(&docs, &root.path().join(i.to_string()), None).unwrap();
+        let tight = selected(&store, "前提変更の記録", 150, Selection::Focused);
+        assert!(tight.possible_record_gap);
+        assert!(!tight.context.render().contains("延期"));
+        assert_eq!(tight.context.skipped_over_budget(), 1);
+        let full = selected(&store, "前提変更の記録", 600, Selection::Focused);
+        assert!(full.context.render().contains(warning));
+        assert!(full.possible_record_gap);
+    }
 }
 
 #[test]

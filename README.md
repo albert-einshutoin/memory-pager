@@ -37,6 +37,36 @@ Look for the original Japanese note containing **41 秒** and a source header.
 Use a fresh store for each ingest. To install the portable CLI from source, use
 `cargo install --locked --path . --bin memory-pager`. It includes local inference.
 
+## Search across revisions of large files
+
+Use a fresh collection directory for a set of UTF-8 files, each between
+1 byte and 2 GiB. This example uses `jq` and the variables above.
+
+```sh
+root="$work/collection"
+printf 'approval not recorded\n' > "$work/vote.txt"
+pin=$("$mp" --store "$root" collection create vote "$work/vote.txt" | jq -er .catalog_blake3)
+"$mp" --store "$root" --expected-catalog-blake3 "$pin" collection search approval |
+  jq -e '.hits[0].evidence' > "$work/ref.json"
+printf 'approval withdrawn\n' > "$work/vote.txt"
+pin=$("$mp" --store "$root" --expected-catalog-blake3 "$pin" collection update vote "$work/vote.txt" | jq -er .catalog_blake3)
+"$mp" --store "$root" --expected-catalog-blake3 "$pin" collection verify < "$work/ref.json"
+```
+
+Expect `verified:true` and `current:false` for the earlier citation. Keep
+each new catalog digest in trusted storage outside the collection. Use
+`collection add ID FILE` to add a document and `collection delete ID` to
+withdraw one. `collection search --all TEXT` streams every live occurrence.
+Check the exit status and final count. `collection rotate FRESH_DIRECTORY`
+copies active revisions only. Keep the old directory and its last pin to
+verify historical references.
+
+For semantic retrieval, supply local weights and pass `--embedder potion-base-8M`
+at creation, then `--semantic` at search time. The extra `--hierarchical`
+flag opts into experimental approximate routing. See
+[collection limits](docs/DESIGN.md#versioned-archive-collections) and
+[persistent API and MCP](docs/agent-api.md#archive-collection-sessions).
+
 ## Search a large file without loading it all
 
 Use `archive` for an immutable UTF-8 file up to 2 GiB. The input is streamed

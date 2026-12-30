@@ -1,6 +1,6 @@
 //! Immutable evidence layers, a durable catalog and disposable indexes.
 mod disk;
-pub use disk::{Call, History, Lookup, Message, Record, Replay};
+pub use disk::{Call, DocumentChange, History, Lookup, Message, Record, Replay};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use crate::evidence::{self, EvidenceRef, checksum_from, to_hex};
 use crate::lexical::{self, Bm25};
 use crate::segment;
 
-pub use disk::archive;
+pub use disk::{archive, collection};
 
 /// Evidence container file name inside a store directory.
 pub const QZT_FILE: &str = "evidence.qzt";
@@ -59,6 +59,12 @@ pub enum Ranker<'a> {
     /// Reciprocal rank fusion with CJK and log ordering. Identifier fragments
     /// must match literally within the lexical candidate window.
     Hybrid(&'a dyn Embedder),
+}
+
+impl Ranker<'_> {
+    pub(crate) fn potion_only(self) -> bool {
+        matches!(self, Self::Semantic(e) if e.info().name == embed::registry::POTION)
+    }
 }
 
 /// Identity of the `.qzt` file the index was built from.
@@ -142,7 +148,7 @@ pub struct Hit {
     pub lexical_score: Option<f64>,
     pub semantic_score: Option<f64>,
     pub literal: bool,
-    /// The source explicitly mentions a possible gap, not a positive answer.
+    /// A possible gap, negation or qualification requires reading the source.
     pub possible_record_gap: bool,
     pub recorded_at: u64,
     pub expires_at: Option<u64>,
@@ -151,20 +157,66 @@ pub struct Hit {
 impl Hit {
     pub(crate) fn inspect(&mut self, query: &str, text: &str) {
         self.literal = text.contains(query);
-        self.possible_record_gap = [
-            "記録がない",
-            "記録にはない",
-            "記録していない",
-            "残っていない",
-            "未記録",
-            "記録なし",
-            "not recorded",
-            "no record of",
-            "not documented",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker));
+        self.possible_record_gap = needs_review(text);
     }
+}
+
+/// Conservative cues for keeping qualifications with their claims.
+pub(crate) fn needs_review(text: &str) -> bool {
+    [
+        "ない",
+        "なかった",
+        "ません",
+        "未記録",
+        "記録なし",
+        "未確認",
+        "未承認",
+        "不明",
+        "不足",
+        "反対",
+        "得られず",
+        "取り下げ",
+        "取下げ",
+        "否定",
+        "撤回",
+        "取消",
+        "取り消",
+        "却下",
+        "無効",
+        "ただし",
+        "但し",
+        "例外",
+        "条件付き",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+        || text
+            .split(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’'))
+            .any(|word| {
+                let word = word.to_ascii_lowercase();
+                matches!(
+                    word.as_str(),
+                    "not"
+                        | "no"
+                        | "never"
+                        | "withdrawn"
+                        | "revoked"
+                        | "retracted"
+                        | "rescinded"
+                        | "unknown"
+                        | "missing"
+                        | "insufficient"
+                        | "without"
+                        | "disagreed"
+                        | "denied"
+                        | "unless"
+                        | "except"
+                        | "however"
+                        | "unrecorded"
+                        | "unconfirmed"
+                ) || word.ends_with("n't")
+                    || word.ends_with("n’t")
+            })
 }
 
 /// Distinct lines can match all query terms in order, with different
@@ -465,6 +517,11 @@ impl Store {
         let candidates = self.retrieve(query, limit.max(64), ranker, focused)?;
         let status = if ambiguous_lines(query, &candidates.rows) {
             crate::Status::Ambiguous
+        } else if !candidates.rows.is_empty()
+            && ranker.potion_only()
+            && !candidates.rows.iter().take(limit).any(|(h, _)| h.literal)
+        {
+            crate::Status::SemanticCandidate
         } else if !candidates.rows.is_empty() {
             crate::Status::Evidence
         } else if candidates.capped {
@@ -553,7 +610,10 @@ impl Store {
                         .collect::<HashSet<_>>()
                         .len()
                         >= min_shared;
-                if !(semantic || overlap) {
+                // Potion has no calibrated support threshold. Like Archive,
+                // expose positive cosine matches as candidates for review.
+                let candidate = ranker.potion_only() && hit.semantic_score.is_some_and(|s| s > 0.);
+                if !(semantic || overlap || candidate) {
                     continue;
                 }
             }

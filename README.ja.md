@@ -22,6 +22,34 @@ work=$(mktemp -d)
 
 「41 秒」を含む日本語メモと出典が表示されます。`query --json` の `hits[0].evidence` を JSON ファイルとして保存すると、`verify ref.json` で原本と再照合できます。短縮表示だけでは再検証できません。
 
+## 大きな原文を版ごとに検索する
+
+複数ファイルを更新しながら使う場合は、新しい専用ディレクトリで
+`collection` を使います。各ファイルは 1 バイト〜2 GiB の UTF-8 が対象です。
+下の例では `jq` を使って、更新前に保存した引用を更新後に再検証します。
+
+```sh
+root="$work/collection"
+printf 'approval not recorded\n' > "$work/vote.txt"
+pin=$("$mp" --store "$root" collection create vote "$work/vote.txt" | jq -er .catalog_blake3)
+"$mp" --store "$root" --expected-catalog-blake3 "$pin" collection search approval |
+  jq -e '.hits[0].evidence' > "$work/ref.json"
+printf 'approval withdrawn\n' > "$work/vote.txt"
+pin=$("$mp" --store "$root" --expected-catalog-blake3 "$pin" collection update vote "$work/vote.txt" | jq -er .catalog_blake3)
+"$mp" --store "$root" --expected-catalog-blake3 "$pin" collection verify < "$work/ref.json"
+```
+
+旧版の引用は `verified:true`、`current:false` です。書き込みごとに返る
+`catalog_blake3` は、信頼できる場所に別途保管してください。同様に
+`collection add ID FILE` で追加、`collection delete ID` で論理削除できます。
+`collection search --all 語句` は現行版の全一致を順次返します。終了コードと
+最終行の総数を確認してください。`collection rotate 新規ディレクトリ` は現行版だけを
+別に保存します。旧版の再検証には元のディレクトリとそのハッシュが必要です。
+
+意味検索を使う場合はモデルを用意し、作成時に `--embedder potion-base-8M`、
+検索時に `--semantic` を指定します。追加の `--hierarchical` は実験的な近似検索です。
+[常駐APIとMCP](docs/agent-api.md#archive-collection-sessions)からも使えます。
+
 ## 大きなファイルを検索して一部だけ復元する
 
 最大 2 GiB の UTF-8 ファイルを、全体をメモリに載せずに QZT と検索索引へ変換できます。

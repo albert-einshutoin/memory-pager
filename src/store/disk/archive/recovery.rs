@@ -43,7 +43,7 @@ fn rebuild(source: &QztFileReader<Source>, index: &mut File) -> Result<[u8; 32]>
     index_stream(original, size, index, |_| Ok(()))
 }
 
-pub(super) fn digest(mut file: &File) -> Result<[u8; 32]> {
+pub(in crate::store::disk) fn digest(mut file: &File) -> Result<[u8; 32]> {
     let path = QZT_FILE;
     let size = file.metadata().map_err(io_at(path))?.len();
     if size > MAX_BYTES * 2 {

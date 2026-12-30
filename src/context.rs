@@ -42,6 +42,15 @@ pub struct Snippet {
 }
 
 impl Snippet {
+    fn whole(hit: Hit, text: String) -> Self {
+        Self {
+            hit,
+            text,
+            other_sources: vec![],
+            excerpt_of: None,
+        }
+    }
+
     /// The ref the text was verified against.
     pub fn evidence(&self) -> &EvidenceRef {
         &self.hit.evidence
@@ -70,6 +79,10 @@ impl Snippet {
     /// Recover a second source under tight budgets, without cutting a sentence
     /// or using an unrelated short sentence merely because it fits.
     fn excerpt(&self, query: &str) -> Option<Self> {
+        // A later sentence may retract the very claim chosen by term overlap.
+        if self.possible_record_gap() {
+            return None;
+        }
         let terms: HashSet<_> = crate::lexical::tokenize(query).collect();
         let mut start = 0;
         let (shared, offset, text) = self
@@ -93,6 +106,9 @@ impl Snippet {
         hit.evidence.length = text.len() as u64;
         hit.evidence.blake3 = crate::evidence::blake3(text.as_bytes());
         hit.inspect(query, text);
+        // Even a seemingly affirmative excerpt may omit a condition in
+        // wording we don't recognize. Keep the parent ref and warn callers.
+        hit.possible_record_gap = true;
         Some(Self {
             hit,
             text: text.into(),
@@ -104,8 +120,13 @@ impl Snippet {
     /// Rendered form: a header line naming the ref, then the exact text.
     pub fn render(&self, position: usize) -> String {
         let newline = if self.text.ends_with('\n') { "" } else { "\n" };
+        let notice = if self.excerpt_of.is_some() {
+            " [excerpt, check full source]"
+        } else {
+            ""
+        };
         format!(
-            "--- [{position}] {}\n{}{newline}",
+            "--- [{position}] {}{notice}\n{}{newline}",
             self.hit.evidence.label(),
             self.text
         )
@@ -198,6 +219,8 @@ pub enum Selection {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Evidence,
+    /// Verified text retrieved by an uncalibrated semantic score alone.
+    SemanticCandidate,
     Ambiguous,
     Unknown,
     InsufficientBudget,
@@ -229,6 +252,8 @@ pub struct Assembly {
     pub selection: Selection,
     pub candidates_capped: bool,
     pub skipped_weak: usize,
+    /// Includes verified candidates omitted by selection or budget.
+    pub possible_record_gap: bool,
     /// Number supported before budget/selection and deduplication.
     pub supported_candidates: Option<usize>,
     /// Multiple verified bodies may share even a literal phrase.
@@ -386,9 +411,14 @@ impl Context {
         Ok(None)
     }
 
-    fn status(&self, capped: bool, ambiguous: bool) -> Status {
+    fn status(&self, capped: bool, ambiguous: bool, ranker: Ranker<'_>) -> Status {
         if ambiguous && !self.snippets.is_empty() {
             Status::Ambiguous
+        } else if ranker.potion_only()
+            && !self.snippets.is_empty()
+            && !self.snippets.iter().any(|s| s.hit.literal)
+        {
+            Status::SemanticCandidate
         } else if !self.snippets.is_empty() {
             Status::Evidence
         } else if self.skipped_over_budget > 0 {
@@ -426,6 +456,7 @@ pub fn assemble_selected(
         mut verifications,
     } = prepare(store, query, ranker, options.max_candidates, selection)?;
     let ambiguous = !lazy && crate::store::ambiguous_lines(query, &rows);
+    let mut possible_record_gap = rows.iter().any(|(hit, _)| hit.possible_record_gap);
     let skipped_weak = verifications.saturating_sub(rows.len());
     let supported_candidates = (!lazy).then_some(rows.len());
     let literal_candidates = (!lazy).then(|| rows.iter().filter(|(h, _)| h.literal).count());
@@ -452,6 +483,7 @@ pub fn assemble_selected(
             verifications += 1;
             text = verified_text(&mut verifier, &hit.evidence)?;
             hit.inspect(query, &text);
+            possible_record_gap |= hit.possible_record_gap;
             if !hit.literal
                 && crate::lexical::identifier(query)
                 && !matches!(ranker, Ranker::Semantic(_))
@@ -460,12 +492,7 @@ pub fn assemble_selected(
             }
         }
         let stop = lazy && hit.literal;
-        let snippet = Snippet {
-            hit,
-            text,
-            other_sources: vec![],
-            excerpt_of: None,
-        };
+        let snippet = Snippet::whole(hit, text);
         let Some((snippet, total)) = context.fit_candidate(snippet, counter, selection)? else {
             context.skipped_over_budget += 1;
             if selection == Selection::Prefix {
@@ -476,6 +503,7 @@ pub fn assemble_selected(
         };
         if snippet.excerpt_of.is_some() {
             verifier.verify(snippet.evidence())?;
+            possible_record_gap = true;
             verifications += 1;
             if context.duplicate(snippet.evidence(), true) {
                 context.skipped_duplicate += 1;
@@ -502,7 +530,7 @@ pub fn assemble_selected(
         context.used_tokens = total;
     }
     fit_to_budget(&mut context, counter)?;
-    let status = context.status(capped, ambiguous);
+    let status = context.status(capped, ambiguous, ranker);
     Ok(Assembly {
         context,
         stop_reason: reason,
@@ -511,6 +539,7 @@ pub fn assemble_selected(
         verifications,
         candidates_capped: capped,
         skipped_weak,
+        possible_record_gap,
         supported_candidates,
         literal_candidates,
     })

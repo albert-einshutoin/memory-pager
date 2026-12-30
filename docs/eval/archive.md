@@ -29,6 +29,94 @@ uses a small file. Keep the whole archive directory together.
   backup of the source and both trusted digests. Never mix
   this catalog with the ranked document store.
 
+## Collection and hierarchical regression checks
+
+Use an isolated work directory and the Wikipedia file identified below.
+For the semantic comparisons, use the same dual-layout archive and
+environment as the [scored passage test](#scored-passage-retrieval),
+with `BASE` built from `fb918e2`. These are repeat measurements on known
+questions. Earlier results on this page describe the versions named in
+those sections and do not establish the performance of hierarchical search.
+
+```sh
+python3 -B scripts/test_bench.py
+python3 -B scripts/bench-collection.py "$mp" "$CORPUS" "$WORK"
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$BASE" \
+  --panel scored-replication --hierarchical
+python3 -B scripts/bench-scifact.py "$mp" "$SCIFACT_ZIP" "$WORK" --compare "$BASE" --hierarchical
+```
+
+The collection test streams the SHA-256 checked source, adds it to a small
+literal collection, compares every occurrence of a common term, appends
+a marker to a private copy and replaces the document. It checks current
+and historical evidence, storage after adding a duplicate, withdrawal
+and rotation. It measures each CLI process under the 256 MiB peak RSS
+limit. Allow several GiB for temporary versions, reference data and a
+fresh destination. The source and previous archive are untouched.
+
+`archive semantic --hierarchical` requires `--routes-blake3`. Above 32
+pages, the reader partitions authenticated page centers in memory into
+groups of up to 32. It scores all group centers and considers the closest
+half of the groups, then applies adaptive selection within that set.
+`vector_pages_considered` counts individual centers scored. Only
+`vector_pages_read` payloads are read. The directory still opens in full.
+This option can miss passages. Smaller indexes retain single-level routing.
+
+The paired Wikipedia check requires at least 95% citation and scored
+Recall@5 with neither below baseline, faster warm median and p95, and
+no increase in maximum vector bytes read. Hierarchical search must reduce
+median vector bytes by at least 30%. Active and total archive footprints
+must stay within 801,379,076 and 955,939,470 bytes respectively. SciFact
+checks its 32-page boundary, quality, median and p95, median vector reads
+and a total footprint of at most 8,597,220 bytes including both layouts.
+Inspect the JSON and require a zero exit code from every command.
+
+### PR #31 regression results
+
+On Apple Silicon with an `e4a0bec` release build, Accelerate, six Rayon threads and
+`potion-base-8M`, we compared `fb918e2` with `--hierarchical` on the
+same pinned Wikipedia archive (1,181,167,547 source bytes, 3,128 routed
+pages). For the second panel repeat the command above with
+`--panel scored`. Each panel used 40 known questions and three interleaved
+warm rounds per reader. We inspected misses while developing the change,
+so neither panel is a fresh holdout. Citation and scored-passage Recall@5
+agreed in each row.
+
+| Wikipedia panel | Reader | Top-5 successes | Median / p95 (ms) | Median vector bytes | Median QZT bytes decoded |
+| --- | --- | ---: | ---: | ---: | ---: |
+| scored-replication | previous | 40/40 | 154.53 / 187.94 | 63,494,711.5 | 108,307,429.5 |
+| scored-replication | hierarchical | 40/40 | 131.29 / 162.87 | 31,299,313.5 | 137,659,538.5 |
+| scored | previous | 38/40 | 142.98 / 167.65 | 62,571,986 | 104,845,924 |
+| scored | hierarchical | 38/40 | 121.67 / 153.55 | 31,343,657 | 135,562,468.5 |
+
+The first hierarchical run dropped one scored hit and missed the p95
+target. Reusing overlapping candidate slots recovered the hit. A second
+panel exposed another miss involving an apostrophe. Preserving separators
+for all searches reduced SciFact Recall@5 to 69.92%, so literal pairs
+are limited to coarse pruning. The final reader halves median vector
+reads, with a trade-off on the replication panel of 27.1% more median
+QZT decoding and a higher worst observed warm latency (322.50 ms vs
+221.72 ms). Peak warm child RSS across the panels was 192,741,376 bytes.
+The active and dual-layout sizes were unchanged at the limits above.
+
+The 5,183-document SciFact comparison kept all 32 page centers and
+read 11–16 vector pages. This checks the small-index boundary. The index
+occupied 8,597,220 bytes. The differences in timing between the two
+selective readers are small and can vary with host load.
+
+| SciFact, 300 queries | Recall@5 | nDCG@10 | Median / p95 (ms) | Median vector bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Full scan | 66.92% | 0.59826 | 26.27 / 31.20 | 1,065,156 |
+| Previous selective | 70.65% | 0.64524 | 17.16 / 20.18 | 577,653.5 |
+| Selective, hierarchy requested | 70.65% | 0.64524 | 17.03 / 20.03 | 577,653.5 |
+
+The literal collection returned all 9,143 offsets of `identity` in order.
+Peak child RSS was 81,084,416 bytes. Adding a duplicate of the revised
+file cost 3,772 bytes. Rotation wrote a 560,207,366-byte live collection
+from 1,120,267,739 bytes including history. The old collection retained
+the historical evidence.
+
 ## Semantic retrieval
 
 Start with the [archive question walkthrough](../../README.md#ask-a-question-about-an-archive).
@@ -71,19 +159,24 @@ still defaults to ruri-v3-130m.
   one page in the reader. They merge by score and then by source order.
   `vector_read_bytes` counts bytes read from the file including framing.
   OS cache hits count too. Up to two additional workers probe the
-  authenticated lexical indexes for up to 16 more blocks. Each probe
+  authenticated lexical indexes for 16 more slots, plus any duplicate
+  slots reclaimed during hierarchical search. Each probe
   contributes at most half the archive block count rounded up. At most
   96 such lists are reduced in the original term order to preserve scores
   and ties. All workers finish before QZT decoding. Without disk QZI, probes use the longest 16 distinct alphanumeric runs of at least four
-  bytes and the longest 16 distinct adjacent pairs joined with a space
-  of at least seven bytes total. These case-sensitive hints can collide.
+  bytes and the longest 16 distinct adjacent pairs of at least seven
+  bytes total. With or without QZI, pairs use a space between words
+  unless the hierarchy prunes pages. In that case literal pairs retain
+  the original separators, including apostrophes and hyphens, to recover
+  distinctive names. These case-sensitive hints can collide.
   A probe matching more than half the blocks (rounded up) has no vote.
   Up to four slots go to rare word matches. Remaining slots combine
   inverse block frequency votes for words and pairs with a bonus for
   high vector rank.
 - One forward decode window verifies the selected blocks and their
-  context. The archive reader can prefetch with up to two decoders for
-  at least 32 required blocks, subject to the chunk memory budget.
+  context. With at least 32 required blocks, the reader can prefetch
+  with up to two decoders, or four when the hierarchy prunes pages.
+  Both limits are subject to the chunk memory budget and available CPUs.
   Semantic prefetch knows all the required blocks in advance. For
   multi-job plans it trims each QZT output range to the first and last
   required bytes within the job. This saves copies while preserving
@@ -157,10 +250,13 @@ file the same protection as the original vectors.
   slice of the selected pages. Each worker authenticates the stored frame
   before scoring. Check original row IDs for range and strict order
   within the page. Use those IDs to recover source offsets and break ties.
-  The same scorer keeps the top 20 dense rows and lexical hints still
-  nominate up to 16 blocks. When a majority of the 20 rows comes from
+  The same scorer keeps the top 20 dense rows and reserves 16 slots
+  for lexical hints. When a majority of the 20 rows comes from
   one block, include its immediate neighbors to capture a discussion
-  spanning a boundary. The duplicate slots keep this within 36 blocks.
+  spanning a boundary. When the hierarchy prunes pages, count each
+  dense source block and its selected neighbors just once. Skip lexical
+  hints already covered by those blocks and fill the remaining slots
+  by lexical vote, up to 36 distinct source blocks in total.
 - Before scoring overlapping passages in clustered mode, rank disjoint
   sections of the verified blocks by BM25. Within each 64 KiB block, end
   a section at the first double LF starting at or after byte 384, up to

@@ -32,6 +32,16 @@ id. Directory updates require all ids to exist. A missing input file never
 implies deletion. Add rejects active ids. A later add can reintroduce a
 previously hidden id. Use add and update separately.
 
+`--expected-catalog-blake3` on add, update and delete binds a change to
+one snapshot under the writer lock. The CLI also rechecks the snapshot
+used to select the model for add and update. Rust callers can use
+`Store::change` with a digest and `Store::delete_pinned`. When adding a
+withdrawn ID again, the old layer records its withdrawal time in the
+optional `withdrawn` map. Existing v3 stores acquire that field on the
+first such write. Earlier readers with strict schemas may reject that
+catalog, so upgrade all readers before reusing withdrawn IDs. Withdrawals
+already lost by earlier writers cannot be inferred.
+
 Directory traversal skips symlinks, dot names, exact excluded basenames,
 common key and credential names, and the destination. Direct symlink inputs
 are rejected. Non-UTF-8 data is an error. Use a private source tree that is
@@ -89,6 +99,44 @@ directory digest. The directory binds both stored and decoded bucket bytes.
 and QZT binding before enabling trigram hints. Index hits only guide
 candidate selection. The same verification and ranking code handles
 all selected blocks. See [disk QZI](eval/archive.md#disk-qzi).
+
+### Versioned archive collections
+
+`memory_pager::store::collection::Collection` uses a distinct
+`memory-pager-collection-v1` catalog. Its v3 Store layers contain sealed
+archive descriptors of at most 4,096 bytes each. The large text lives in
+independent Archive directories. Keep the entire tree private, including
+old revisions. Only trusted, stable local inputs are supported. The same
+sensitive filename rules as single-file Store ingest apply. QZT checks
+UTF-8 when writing. A collection requires one consistent encoder identity
+or literal-only mode. There is no implicit conversion of an existing store.
+
+- Creation requires a fresh directory. Writes after creation require the
+  current pin and publish the catalog last. Keep the receipt outside the
+  directory. Use `collection info` for archive pins and revision history.
+  The upper bounds are 256 layers and 4,096 descriptor records including
+  history, subject to the Store byte and index limits. Rotate before
+  reaching a limit. Expiry is unavailable for collection documents.
+- A changed document gets a new archive. Unchanged documents keep their
+  indexes. An exact duplicate still incurs temporary compression, then
+  shares a validated archive based on its length and the ordered hashes
+  of its 64 KiB source blocks. Each revision keeps a distinct identifier.
+  Semantic builds keep QZI and clustered vectors and discard the redundant
+  source-order vector file before publication. A change inside a document
+  rebuilds that document in full.
+- Search visits live archives one at a time. Literal search returns bounded
+  hits in catalog traversal order, then byte order within a document.
+  `--all` streams exact matches including overlaps. Discard partial output
+  on failure or a missing or mismatched final summary. Semantic search
+  merges bounded per-archive hits by score. Scores depend on local term
+  statistics and do not measure comparable relevance probabilities.
+- `collection rotate DEST` locks the source and copies one physical archive
+  per distinct live content to a fresh destination. It checks the complete
+  file digests and publishes one descriptor layer. Active references survive.
+  Rotation requires space for both trees. Only the original tree retains
+  old references and withdrawals. A failed publication can leave unpublished
+  directories. Check the last committed catalog and backup before cleanup.
+  There is no automatic erasure or in-place garbage collection.
 
 ## 4. Store and evidence
 
@@ -281,6 +329,8 @@ embedding inputs exceeding the registered token limit fail with diagnostics.
   registered ruri candidate with cosine at least 0.82 and within 0.025
   of the best in the window. These heuristic cutoffs have limited local
   evidence. They are not probabilities or portable calibration.
+  Explicit Potion semantic mode preserves positive cosine matches and
+  marks nonliteral-only results as `semantic_candidate` for review.
 - For a single ASCII line of at most 480 bytes with no digits and at least
   two whitespace-separated fields containing letters, lexical and hybrid
   retrieval also look for a log message. In a capped window, keep the
@@ -312,6 +362,11 @@ embedding inputs exceeding the registered token limit fail with diagnostics.
 exposes all options. Focused keeps up to three supported bodies and prefers
 literal bodies once one fits. If another document cannot fit, focused may
 select a whole terminated sentence or line sharing at least two query terms.
+Recognized negations, withdrawals and record gaps disable this shortening.
+Every excerpt carries a visible warning and sets `possible_record_gap`.
+The assembly also warns about flagged candidates skipped during packing.
+These checks are heuristic and cannot detect every qualification across
+passage boundaries or outside the verified candidate set.
 Its exact subrange is verified again and `excerpt_of` identifies the passage
 scored. Check the surrounding source for qualifications. Identical bodies
 are shown once with verified `other_sources`. Overlap is container-local.

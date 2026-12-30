@@ -77,7 +77,12 @@ def metrics(results):
                 median_vector_read_bytes=statistics.median(reads))
 
 
-def benchmark(binary, dataset, work, compare=None):
+def no_regression(current, previous):
+    return (all(current[k] >= previous[k] for k in ("recall_at_5", "ndcg_at_10"))
+            and all(current[k] <= previous[k] for k in ("median_ms", "p95_ms", "median_vector_read_bytes")))
+
+
+def benchmark(binary, dataset, work, compare=None, hierarchical=False):
     source = work / "corpus.txt"
     starts, ids, cases = prepare(dataset, source)
     cmd = [binary, "--store", work / "archive"]
@@ -96,6 +101,8 @@ def benchmark(binary, dataset, work, compare=None):
     commands = {"full": query, "selective": query + ["--routes-blake3", pin]}
     if compare:
         commands["previous"] = [compare, *commands["selective"][1:]]
+    if hierarchical:
+        commands["selective"].append("--hierarchical")
     results = {key: [] for key in commands}
     budgets = {key: [] for key in commands}
     totals = {}
@@ -118,6 +125,9 @@ def benchmark(binary, dataset, work, compare=None):
                     reply = json.loads(line)
                     total = routes["pages"] if selective else math.ceil(reply["rows"] / 8192)
                     count = reply["vector_pages_read"]
+                    if hierarchical and key == "selective":
+                        require(total <= 32 and reply["vector_pages_considered"] == total,
+                                "the small SciFact index should keep all leaf centers")
                     require(reply["catalog_blake3"] == catalog and reply["index_blake3"] == vectors
                             and reply["qzi_root_blake3"] == root
                             and reply.get("routes_blake3") == (pin if selective else None)
@@ -151,11 +161,15 @@ def benchmark(binary, dataset, work, compare=None):
     passed = (selective["min_pages_read"] < selective["max_pages_read"]
               and all(selective[key] > full[key] for key in ("recall_at_5", "ndcg_at_10"))
               and all(selective[key] < full[key] for key in ("median_ms", "p95_ms", "median_vector_read_bytes")))
-    result = dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1],
+    # PR #30 fixture, including both vector layouts and the complete disk QZI.
+    stored = sum(path.stat().st_size for path in (work / "archive").iterdir() if path.is_file())
+    passed &= stored <= 8_597_220
+    result = dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1], store_bytes=stored,
+                  hierarchical=hierarchical,
                   routes=routes, full=full, selective=selective)
     if compare:
         previous = result["previous"] = report("previous")
-        passed &= all(selective[key] <= previous[key] for key in ("median_ms", "p95_ms"))
+        passed &= no_regression(selective, previous)
     return dict(**result, passed=passed)
 
 
@@ -165,9 +179,10 @@ if __name__ == "__main__":
     parser.add_argument("dataset", type=Path)
     parser.add_argument("work_dir", type=Path)
     parser.add_argument("--compare", help="also time the previous clustered reader against the same store")
+    parser.add_argument("--hierarchical", action="store_true", help="exercise the small-index boundary")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.work_dir) as tmp:
-        result = benchmark(args.binary, args.dataset, Path(tmp), args.compare)
+        result = benchmark(args.binary, args.dataset, Path(tmp), args.compare, args.hierarchical)
         print(json.dumps(result, indent=2))
         if not result["passed"]:
             raise SystemExit("adaptive retrieval target missed")
