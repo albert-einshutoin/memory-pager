@@ -644,6 +644,13 @@ fn tight_budget_reverifies_a_sentence_from_a_second_source() {
     let result = selected(&store, "前提変更の記録", 150, Selection::Focused);
     let s = &result.context.snippets()[1];
     assert_eq!(s.text(), "前提変更は延期。");
+    assert!(result.possible_record_gap && s.possible_record_gap());
+    assert!(
+        result
+            .context
+            .render()
+            .contains("[excerpt, check full source]")
+    );
     assert_eq!(store.verify(s.evidence()).unwrap(), s.text().as_bytes());
     assert_eq!(result.verifications, 3);
     assert!(result.context.render().len() <= 150);
@@ -658,8 +665,13 @@ fn focused_budget_never_detaches_a_qualification_from_its_claim() {
     for (i, warning) in [
         "記録がない。",
         "承認は撤回。",
+        "合意の有無は不明。",
+        "後日、決定を取り下げた。",
+        "同意は得られず。",
         "NOT approved.",
         "Approval revoked.",
+        "Approval was rescinded.",
+        "They didn’t agree.",
     ]
     .iter()
     .enumerate()

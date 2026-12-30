@@ -64,6 +64,21 @@ fn agent_reuses_one_snapshot_and_stops_on_publication() {
 }
 
 #[test]
+fn collection_rejects_sensitive_or_invalid_sources_before_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("collection");
+    for name in [".env", "credentials.json", "private.KEY"] {
+        let file = tmp.path().join(name);
+        fs::write(&file, "test").unwrap();
+        assert!(Collection::put(&root, None, "ordinary", &file, false, None).is_err());
+    }
+    let file = tmp.path().join("bytes");
+    fs::write(&file, [0xff]).unwrap();
+    assert!(Collection::put(&root, None, "bad", &file, false, None).is_err());
+    assert!(!root.join("catalog.json").exists());
+}
+
+#[test]
 fn pinned_collection_preserves_revisions_and_exhaustive_order() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("collection");
@@ -109,6 +124,19 @@ fn pinned_collection_preserves_revisions_and_exhaustive_order() {
     let reference: Reference = serde_json::from_value(hit["hits"][0]["evidence"].clone()).unwrap();
     let dst = tmp.path().join("rotated");
     let rotated = Collection::open(&dst, pin(&live.rotate(&dst).unwrap())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let info = rotated.describe();
+        let part = dst.join(
+            info["revisions"][0]["archive"]["directory"]
+                .as_str()
+                .unwrap(),
+        );
+        for path in [part.join("evidence.qzt"), part.join("blocks.bin"), part] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
     assert_eq!(
         rotated.verify(&reference).unwrap(),
         (b"latest".to_vec(), true)
@@ -122,6 +150,22 @@ fn pinned_collection_preserves_revisions_and_exhaustive_order() {
 }
 
 #[test]
+fn agent_keeps_warnings_from_sources_outside_the_top_five() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("collection");
+    let file = tmp.path().join("input");
+    fs::write(&file, "Decision withdrawn").unwrap();
+    let first = pin(&Collection::put(&root, None, "a", &file, false, None).unwrap());
+    fs::write(&file, "Decision ".repeat(5)).unwrap();
+    let second = pin(&Collection::put(&root, Some(first), "b", &file, false, None).unwrap());
+    let current = Collection::open(&root, second).unwrap();
+    let answer = current.reader(None).context("Decision", 8192).unwrap();
+    assert_eq!(answer["candidates_capped"], true);
+    assert_eq!(answer["possible_record_gap"], true);
+    assert_eq!(answer["guidance"], "check_record_gap");
+}
+
+#[test]
 fn semantic_collection_checks_pins_and_citations() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("collection");
@@ -129,6 +173,30 @@ fn semantic_collection_checks_pins_and_citations() {
     let model = HashEmbedder::new();
     fs::write(&file, "worker finished\n").unwrap();
     let first = pin(&Collection::put(&root, None, "log", &file, false, Some(&model)).unwrap());
+    let incompatible = HashEmbedder::with_dims(128);
+    assert!(
+        Collection::put(
+            &root,
+            Some(first),
+            "other",
+            &file,
+            false,
+            Some(&incompatible)
+        )
+        .is_err()
+    );
+    fs::write(&file, "different").unwrap();
+    assert!(
+        Collection::put(
+            &root,
+            Some(first),
+            "other",
+            &file,
+            false,
+            Some(&incompatible)
+        )
+        .is_err()
+    );
     let collection = Collection::open(&root, first).unwrap();
     let mut reader = collection.reader(Some(&model));
     for _ in 0..2 {

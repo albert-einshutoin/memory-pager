@@ -1,7 +1,8 @@
 //! A Store of verified archive descriptors. Only these small documents enter
 //! the resident Store. Each large original stays in an immutable Archive.
 use super::{
-    Catalog, Embedder, Error, EvidenceStore, INDEX_FORMAT_VERSION, Publication, Result, Store,
+    Catalog, Embedder, EmbedderInfo, Error, EvidenceStore, INDEX_FORMAT_VERSION, Publication,
+    Result, Store,
     archive::{Archive, SemanticIndex, recovery::digest},
     check_hash,
     evidence::{self, from_hex},
@@ -16,11 +17,12 @@ use std::{
 };
 
 const FORMAT: &str = "memory-pager-collection-v1";
+const MAX_DESCRIPTOR: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Vectors {
-    embedder: String,
+    embedder: EmbedderInfo,
     index: String,
     routes: String,
     qzi: String,
@@ -71,7 +73,10 @@ impl Part {
             let file = fs::File::open(&path).map_err(io_at(&path))?;
             let hash = if let Some(target) = copy {
                 let output = target.join(&name);
-                let mut out = fs::OpenOptions::new()
+                let mut options = fs::OpenOptions::new();
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                let mut out = options
                     .read(true)
                     .write(true)
                     .create_new(true)
@@ -106,8 +111,8 @@ impl Part {
 
     fn archive(&self, root: &Path) -> Result<Archive> {
         let archive = Archive::open(&self.path(root)?, Some(from_hex(&self.catalog)?))?;
-        if archive.source_bytes() != self.bytes {
-            return Err(Error::Invalid("archive size changed".into()));
+        if archive.source_bytes() != self.bytes || archive.block_identity() != self.blocks {
+            return Err(Error::Invalid("archive content identity changed".into()));
         }
         Ok(archive)
     }
@@ -181,7 +186,10 @@ impl Collection {
         for (i, layer) in catalog.layers.iter().enumerate().rev() {
             for doc in &layer.documents {
                 let id = &doc.doc_id;
-                super::bound(usize::try_from(doc.length).unwrap_or(usize::MAX), 4096)?;
+                super::bound(
+                    usize::try_from(doc.length).unwrap_or(usize::MAX),
+                    MAX_DESCRIPTOR,
+                )?;
                 let reference = evidence::EvidenceRef {
                     container_id: layer.evidence.container_id,
                     doc_id: id.clone(),
@@ -216,7 +224,7 @@ impl Collection {
         if result
             .revisions
             .iter()
-            .any(|r| r.part.vectors.as_ref().map(|v| v.embedder.as_str()) != result.embedder())
+            .any(|r| r.part.vectors.as_ref().map(|v| &v.embedder) != result.embedder_info())
         {
             return Err(Error::Invalid("mixed collection models".into()));
         }
@@ -231,13 +239,13 @@ impl Collection {
         self.store.check_current()
     }
 
-    pub fn embedder(&self) -> Option<&str> {
+    pub fn embedder_info(&self) -> Option<&EmbedderInfo> {
         self.revisions
             .first()?
             .part
             .vectors
             .as_ref()
-            .map(|v| v.embedder.as_str())
+            .map(|v| &v.embedder)
     }
 
     pub fn describe(&self) -> Value {
@@ -266,11 +274,18 @@ impl Collection {
         if id.trim().is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
             return Err(Error::Invalid("invalid collection document id".into()));
         }
+        let name = input
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::NotUtf8 { path: input.into() })?;
+        if crate::store::sensitive(name) {
+            return Err(Error::Invalid("sensitive filename".into()));
+        }
         let mut tx = Publication::new(root, pin.is_none())?;
         let mut revisions = vec![];
         let mut catalog = if let Some(pin) = pin {
             let previous = Self::open(root, pin)?;
-            if previous.embedder() != model.map(|m| m.info().name.as_str()) {
+            if previous.embedder_info() != model.map(Embedder::info) {
                 return Err(Error::Invalid("collection model mismatch".into()));
             }
             revisions = previous.revisions;
@@ -331,10 +346,8 @@ impl Collection {
         };
         drop(archive);
         let descriptor = serde_json::to_string(&part)?;
-        let data = pack_documents(
-            [(id, descriptor.as_str())].into_iter(),
-            catalog.layers.len(),
-        )?;
+        super::bound(descriptor.len(), MAX_DESCRIPTOR)?;
+        let data = pack_documents([(id, descriptor.as_str())], catalog.layers.len())?;
         catalog.append(&mut tx, &data, None, None, replace)?;
         // After catalog rename even a directory sync error can mean the
         // generation is live. Never let a temporary guard delete it.
@@ -347,6 +360,8 @@ impl Collection {
     /// Publish live revisions to an empty destination. Original history and
     /// its pins stay available in the source. Active references stay stable.
     pub fn rotate(&self, destination: &Path) -> Result<String> {
+        let _source_lock = super::lock(self.store.dir(), false)?;
+        self.check_current()?;
         let mut tx = Publication::new(destination, true)?;
         let mut copied = std::collections::HashSet::new();
         let mut descriptors = Vec::new();
@@ -355,7 +370,10 @@ impl Collection {
             if copied.insert(&part.directory) {
                 let source = part.path(self.store.dir())?;
                 let target = destination.join(&part.directory);
-                fs::create_dir(&target).map_err(io_at(&target))?;
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.create(&target).map_err(io_at(&target))?;
                 if part.inventory(&source, Some(&target))? != part.files {
                     return Err(Error::Invalid("collection copy mismatch".into()));
                 }
@@ -458,7 +476,7 @@ impl Vectors {
             .and_then(|d| d.sync_all())
             .map_err(io_at(dir))?;
         Ok(Self {
-            embedder: model.info().name.clone(),
+            embedder: model.info().clone(),
             index: vector.index_blake3,
             routes: routes.routes_blake3,
             qzi: qzi.qzi_root_blake3,
@@ -513,6 +531,7 @@ impl Reader<'_> {
             return Err(Error::NoEmbeddings);
         }
         self.hierarchical = true;
+        self.cache = None;
         Ok(self)
     }
 
@@ -548,6 +567,7 @@ impl Reader<'_> {
         }
         let mut hits = Vec::new();
         let mut capped = false;
+        let mut gap = false;
         let mut vector_bytes = 0;
         let mut decoded = 0;
         let mut checked = 0;
@@ -611,12 +631,13 @@ impl Reader<'_> {
                     });
                 }
             }
+            gap |= hits.iter().any(|h| h.possible_record_gap);
             capped |= hits.len() > limit;
             hits.truncate(limit);
         }
         self.collection.check_current()?;
         if let Some(budget) = budget {
-            return Ok(pack_context(hits, budget, semantic, capped));
+            return Ok(pack_context(hits, budget, semantic, capped, gap));
         }
         let status = if hits.is_empty() {
             if capped { "candidate_limit" } else { "unknown" }
@@ -627,18 +648,23 @@ impl Reader<'_> {
         };
         Ok(
             json!({"status":status,"approximate":semantic,"hits":hits,"candidates_capped":capped,
-            "catalog_blake3":self.collection.catalog_digest(), "archives_checked":checked,
+            "catalog_blake3":self.collection.catalog_digest(), "archives_checked":checked, "possible_record_gap":gap,
             "vector_read_bytes":vector_bytes,"decoded_bytes":decoded}),
         )
     }
 }
 
-fn pack_context(hits: Vec<Quotation>, budget: usize, semantic: bool, capped: bool) -> Value {
+fn pack_context(
+    hits: Vec<Quotation>,
+    budget: usize,
+    semantic: bool,
+    capped: bool,
+    gap: bool,
+) -> Value {
     let mut rendered = String::new();
     let mut snippets = Vec::new();
     let mut skipped = 0;
     let mut seen = std::collections::HashSet::new();
-    let gap = hits.iter().any(|h| h.possible_record_gap);
     for h in hits {
         let r = &h.evidence;
         if !seen.insert((r.revision.clone(), r.offset, r.length)) {

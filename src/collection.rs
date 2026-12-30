@@ -56,6 +56,21 @@ fn receipt(pin: String) -> CliResult<()> {
     write_json(&json!({"catalog_blake3":pin}))
 }
 
+fn stream(collection: &Collection, query: &str) -> CliResult<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let hits = collection.search_all(query, |reference| {
+        serde_json::to_writer(&mut out, &reference)?;
+        writeln!(out)
+    })?;
+    writeln!(
+        out,
+        "{}",
+        json!({"summary":{"hits":hits,"catalog_blake3":collection.catalog_digest()}})
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
 pub(super) fn run(
     dir: &Path,
     action: Action,
@@ -82,11 +97,17 @@ pub(super) fn run(
     }
     let pin = pin.ok_or("collection requires --expected-catalog-blake3")?;
     let open = || Collection::open(dir, pin);
+    let load_model = |collection: &Collection| {
+        load(
+            collection.embedder_info().map(|info| info.name.as_str()),
+            models,
+        )
+    };
     let replace = matches!(action, Action::Update { .. });
     match action {
         Action::Create { .. } => unreachable!(),
         Action::Add { id, input } | Action::Update { id, input } => {
-            let model = load(open()?.embedder(), models)?;
+            let model = load_model(&open()?)?;
             receipt(Collection::put(
                 dir,
                 Some(pin),
@@ -103,7 +124,7 @@ pub(super) fn run(
             hierarchical,
         } => {
             let collection = open()?;
-            let model = load(collection.embedder(), models)?;
+            let model = load_model(&collection)?;
             serve(&collection, model.as_deref(), budget_bytes, hierarchical)
         }
         Action::Rotate { destination } => receipt(open()?.rotate(&destination)?),
@@ -116,21 +137,10 @@ pub(super) fn run(
         } => {
             let collection = open()?;
             if all {
-                let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-                let hits = collection.search_all(&query, |reference| {
-                    serde_json::to_writer(&mut out, &reference)?;
-                    writeln!(out)
-                })?;
-                writeln!(
-                    out,
-                    "{}",
-                    json!({"summary":{"hits":hits,"catalog_blake3":collection.catalog_digest()}})
-                )?;
-                out.flush()?;
-                return Ok(());
+                return stream(&collection, &query);
             }
             let model = if semantic {
-                load(collection.embedder(), models)?
+                load_model(&collection)?
             } else {
                 None
             };

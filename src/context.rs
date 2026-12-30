@@ -42,6 +42,15 @@ pub struct Snippet {
 }
 
 impl Snippet {
+    fn whole(hit: Hit, text: String) -> Self {
+        Self {
+            hit,
+            text,
+            other_sources: vec![],
+            excerpt_of: None,
+        }
+    }
+
     /// The ref the text was verified against.
     pub fn evidence(&self) -> &EvidenceRef {
         &self.hit.evidence
@@ -97,6 +106,9 @@ impl Snippet {
         hit.evidence.length = text.len() as u64;
         hit.evidence.blake3 = crate::evidence::blake3(text.as_bytes());
         hit.inspect(query, text);
+        // Even a seemingly affirmative excerpt may omit a condition in
+        // wording we don't recognize. Keep the parent ref and warn callers.
+        hit.possible_record_gap = true;
         Some(Self {
             hit,
             text: text.into(),
@@ -108,8 +120,13 @@ impl Snippet {
     /// Rendered form: a header line naming the ref, then the exact text.
     pub fn render(&self, position: usize) -> String {
         let newline = if self.text.ends_with('\n') { "" } else { "\n" };
+        let notice = if self.excerpt_of.is_some() {
+            " [excerpt, check full source]"
+        } else {
+            ""
+        };
         format!(
-            "--- [{position}] {}\n{}{newline}",
+            "--- [{position}] {}{notice}\n{}{newline}",
             self.hit.evidence.label(),
             self.text
         )
@@ -394,9 +411,14 @@ impl Context {
         Ok(None)
     }
 
-    fn status(&self, capped: bool, ambiguous: bool) -> Status {
+    fn status(&self, capped: bool, ambiguous: bool, ranker: Ranker<'_>) -> Status {
         if ambiguous && !self.snippets.is_empty() {
             Status::Ambiguous
+        } else if ranker.potion_only()
+            && !self.snippets.is_empty()
+            && !self.snippets.iter().any(|s| s.hit.literal)
+        {
+            Status::SemanticCandidate
         } else if !self.snippets.is_empty() {
             Status::Evidence
         } else if self.skipped_over_budget > 0 {
@@ -470,12 +492,7 @@ pub fn assemble_selected(
             }
         }
         let stop = lazy && hit.literal;
-        let snippet = Snippet {
-            hit,
-            text,
-            other_sources: vec![],
-            excerpt_of: None,
-        };
+        let snippet = Snippet::whole(hit, text);
         let Some((snippet, total)) = context.fit_candidate(snippet, counter, selection)? else {
             context.skipped_over_budget += 1;
             if selection == Selection::Prefix {
@@ -486,6 +503,7 @@ pub fn assemble_selected(
         };
         if snippet.excerpt_of.is_some() {
             verifier.verify(snippet.evidence())?;
+            possible_record_gap = true;
             verifications += 1;
             if context.duplicate(snippet.evidence(), true) {
                 context.skipped_duplicate += 1;
@@ -512,13 +530,7 @@ pub fn assemble_selected(
         context.used_tokens = total;
     }
     fit_to_budget(&mut context, counter)?;
-    let mut status = context.status(capped, ambiguous);
-    if status == Status::Evidence
-        && ranker.potion_only()
-        && !context.snippets.iter().any(|s| s.hit.literal)
-    {
-        status = Status::SemanticCandidate;
-    }
+    let status = context.status(capped, ambiguous, ranker);
     Ok(Assembly {
         context,
         stop_reason: reason,

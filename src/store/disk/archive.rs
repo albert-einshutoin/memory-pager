@@ -394,7 +394,9 @@ impl Archive {
         self.digest
     }
     pub(super) fn block_identity(&self) -> [u8; 32] {
-        self.manifest.hashes
+        // Exclude page sizes and compressed frame hashes. A new index
+        // encoding must not turn identical source bytes into a conflict.
+        blake3(self.index.hashes.as_flattened())
     }
     pub fn source_bytes(&self) -> u64 {
         self.manifest.bytes

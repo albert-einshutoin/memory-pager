@@ -170,6 +170,13 @@ pub(crate) fn needs_review(text: &str) -> bool {
         "未記録",
         "記録なし",
         "未確認",
+        "未承認",
+        "不明",
+        "不足",
+        "反対",
+        "得られず",
+        "取り下げ",
+        "取下げ",
         "否定",
         "撤回",
         "取消",
@@ -184,7 +191,7 @@ pub(crate) fn needs_review(text: &str) -> bool {
     .iter()
     .any(|marker| text.contains(marker))
         || text
-            .split(|c: char| !c.is_alphabetic() && c != '\'')
+            .split(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’'))
             .any(|word| {
                 let word = word.to_ascii_lowercase();
                 matches!(
@@ -195,6 +202,12 @@ pub(crate) fn needs_review(text: &str) -> bool {
                         | "withdrawn"
                         | "revoked"
                         | "retracted"
+                        | "rescinded"
+                        | "unknown"
+                        | "missing"
+                        | "insufficient"
+                        | "without"
+                        | "disagreed"
                         | "denied"
                         | "unless"
                         | "except"
@@ -202,6 +215,7 @@ pub(crate) fn needs_review(text: &str) -> bool {
                         | "unrecorded"
                         | "unconfirmed"
                 ) || word.ends_with("n't")
+                    || word.ends_with("n’t")
             })
 }
 
