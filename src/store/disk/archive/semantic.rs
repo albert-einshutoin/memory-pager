@@ -57,7 +57,7 @@ fn rows(size: usize) -> usize {
 }
 
 // A passage can split a scalar at either edge. Internal errors are fatal.
-fn text(bytes: &[u8]) -> Result<(usize, &str)> {
+pub(in crate::store::disk) fn text(bytes: &[u8]) -> Result<(usize, &str)> {
     let skip = bytes
         .iter()
         .take(3)

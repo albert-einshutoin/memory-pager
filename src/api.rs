@@ -90,6 +90,13 @@ fn respond(
 }
 
 pub(super) fn serve(store: &Store, search: impl Fn(&str) -> CliResult<Value>) -> CliResult<()> {
+    lines(SCHEMA, |line| respond(store, line, &search))
+}
+
+pub(super) fn lines(
+    schema: &str,
+    mut respond: impl FnMut(&[u8]) -> CliResult<Value>,
+) -> CliResult<()> {
     const LIMIT: u64 = 65536;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -103,13 +110,13 @@ pub(super) fn serve(store: &Store, search: impl Fn(&str) -> CliResult<Value>) ->
         let response = if n as u64 > LIMIT {
             Err("API input line exceeds 64 KiB".into())
         } else {
-            respond(store, &line, &search)
+            respond(&line)
         };
         match &response {
             Ok(value) => serde_json::to_writer(&mut output, value)?,
             Err(error) => serde_json::to_writer(
                 &mut output,
-                &json!({"schema":SCHEMA,"error":error.to_string()}),
+                &json!({"schema":schema,"error":error.to_string()}),
             )?,
         }
         writeln!(output)?;

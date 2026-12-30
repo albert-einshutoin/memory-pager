@@ -16,6 +16,7 @@ use decode::{Prefetch, Reads};
 use index::Index;
 pub use qzi::QziReceipt;
 use qzt::{QztFileReader, QztFileWriter};
+pub(super) use semantic::text as text_window;
 pub use semantic::{RouteReceipt, SemanticHit, SemanticIndex, SemanticReceipt, SemanticSearch};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -193,7 +194,7 @@ pub struct SearchReport<Hits> {
     pub work: Work,
 }
 
-fn position(n: u64) -> Result<usize> {
+pub(super) fn position(n: u64) -> Result<usize> {
     usize::try_from(n).map_err(|_| Error::Invalid("archive position exceeds address space".into()))
 }
 

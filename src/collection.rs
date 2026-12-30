@@ -32,11 +32,20 @@ pub(super) enum Action {
         limit: usize,
         #[arg(long)]
         semantic: bool,
+        #[arg(long, requires = "semantic")]
+        hierarchical: bool,
         #[arg(long, conflicts_with_all=["semantic","limit"])]
         all: bool,
     },
     /// Verify a collection reference on stdin and return its exact bytes as UTF-8.
     Verify,
+    /// Read-only JSON Lines. Keep the model and collection alive until EOF.
+    Api {
+        #[arg(long, default_value_t = 8192)]
+        budget_bytes: usize,
+        #[arg(long)]
+        hierarchical: bool,
+    },
 }
 
 fn load(name: Option<&str>, models: Option<&Path>) -> CliResult<Option<Box<dyn Embedder>>> {
@@ -89,11 +98,20 @@ pub(super) fn run(
         }
         Action::Delete { id } => receipt(Collection::delete(dir, pin, &id)?),
         Action::Info => write_json(&open()?.describe()),
+        Action::Api {
+            budget_bytes,
+            hierarchical,
+        } => {
+            let collection = open()?;
+            let model = load(collection.embedder(), models)?;
+            serve(&collection, model.as_deref(), budget_bytes, hierarchical)
+        }
         Action::Rotate { destination } => receipt(open()?.rotate(&destination)?),
         Action::Search {
             query,
             limit,
             semantic,
+            hierarchical,
             all,
         } => {
             let collection = open()?;
@@ -116,9 +134,11 @@ pub(super) fn run(
             } else {
                 None
             };
-            let result = collection
-                .reader(model.as_deref())
-                .search(&query, limit, semantic)?;
+            let mut reader = collection.reader(model.as_deref());
+            if hierarchical {
+                reader = reader.hierarchical()?;
+            }
+            let result = reader.search(&query, limit, semantic)?;
             write_json(&result)
         }
         Action::Verify => {
@@ -139,4 +159,56 @@ fn verify(collection: &Collection, reference: &Reference) -> CliResult<serde_jso
         json!({"catalog_blake3":collection.catalog_digest(), "evidence":reference,
         "current":current,"verified":true,"text":String::from_utf8(bytes)?}),
     )
+}
+
+const SCHEMA: &str = "memory-pager/collection/v1";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    schema: String,
+    request: Operation,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    Context { query: String },
+    Verify { evidence: api::Object<Reference> },
+    Resolve { documents: Vec<String> },
+}
+
+fn serve(
+    collection: &Collection,
+    model: Option<&dyn Embedder>,
+    budget: usize,
+    hierarchical: bool,
+) -> CliResult<()> {
+    if !(1..=65536).contains(&budget) {
+        return Err("expected 1..65536 budget bytes".into());
+    }
+    let mut reader = collection.reader(model);
+    if hierarchical {
+        reader = reader.hierarchical()?;
+    }
+    api::lines(SCHEMA, |line| {
+        let api::Object(req): api::Object<Request> = serde_json::from_slice(line)?;
+        if req.schema != SCHEMA {
+            return Err("unsupported collection schema".into());
+        }
+        let result = match req.request {
+            Operation::Context { query } => reader.context(&query, budget)?,
+            Operation::Verify {
+                evidence: api::Object(reference),
+            } => {
+                if reference.length > 8192 {
+                    return Err("collection API quotation exceeds 8192 bytes".into());
+                }
+                verify(collection, &reference)?
+            }
+            Operation::Resolve { documents } => collection.resolve(&documents)?,
+        };
+        collection.check_current()?;
+        Ok(json!({"schema":SCHEMA,"catalog_blake3":collection.catalog_digest(),"result":result}))
+    })
 }

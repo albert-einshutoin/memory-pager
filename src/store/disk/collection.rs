@@ -83,8 +83,8 @@ impl Part {
             } else {
                 digest(&file)?
             };
-            if (name == super::QZT_FILE && hash != from_hex(&self.qzt)?)
-                || (name == super::INDEX_FILE && hash != from_hex(&self.catalog)?)
+            if (name == super::QZT_FILE && hash != from_hex::<32>(&self.qzt)?)
+                || (name == super::INDEX_FILE && hash != from_hex::<32>(&self.catalog)?)
             {
                 return Err(Error::Invalid("collection member digest mismatch".into()));
             }
@@ -438,6 +438,7 @@ impl Collection {
             collection: self,
             model,
             cache: None,
+            hierarchical: false,
         }
     }
 }
@@ -466,11 +467,36 @@ impl Vectors {
 }
 
 #[derive(Serialize)]
-pub struct Quotation {
-    pub evidence: Reference,
-    pub text: String,
-    pub score: f64,
-    pub possible_record_gap: bool,
+struct Quotation {
+    evidence: Reference,
+    text: String,
+    score: f64,
+    possible_record_gap: bool,
+}
+
+impl Revision {
+    fn surrounding(
+        &self,
+        archive: &Archive,
+        hit: &super::archive::Match,
+    ) -> Result<(Quotation, u64)> {
+        let start = hit.offset.saturating_sub(240);
+        let end = (hit.offset + hit.length as u64 + 240).min(archive.source_bytes());
+        let (raw, work) = archive.read(start, super::archive::position(end - start)?)?;
+        let (skip, text) = super::archive::text_window(&raw)?;
+        let quote = Quotation {
+            evidence: self.part.reference(
+                &self.doc_id,
+                start + skip as u64,
+                text.len(),
+                evidence::blake3(text.as_bytes()),
+            ),
+            possible_record_gap: crate::store::needs_review(text),
+            text: text.to_owned(),
+            score: 1.,
+        };
+        Ok((quote, work.decoded_bytes))
+    }
 }
 
 /// Cache one authenticated directory, independently of collection size.
@@ -478,10 +504,37 @@ pub struct Reader<'a> {
     collection: &'a Collection,
     model: Option<&'a dyn Embedder>,
     cache: Option<SemanticIndex<'a>>,
+    hierarchical: bool,
 }
 
 impl Reader<'_> {
+    pub fn hierarchical(mut self) -> Result<Self> {
+        if self.model.is_none() {
+            return Err(Error::NoEmbeddings);
+        }
+        self.hierarchical = true;
+        Ok(self)
+    }
+
     pub fn search(&mut self, query: &str, limit: usize, semantic: bool) -> Result<Value> {
+        self.retrieve(query, limit, semantic, None)
+    }
+
+    /// Pack whole verified quotations only, with a bounded UTF-8 byte budget.
+    pub fn context(&mut self, query: &str, budget: usize) -> Result<Value> {
+        if !(1..=65536).contains(&budget) {
+            return Err(Error::Invalid("expected 1..65536 context bytes".into()));
+        }
+        self.retrieve(query, 5, self.model.is_some(), Some(budget))
+    }
+
+    fn retrieve(
+        &mut self,
+        query: &str,
+        limit: usize,
+        semantic: bool,
+        budget: Option<usize>,
+    ) -> Result<Value> {
         if !(1..=20).contains(&limit)
             || query.trim().is_empty()
             || query.len() > 4096
@@ -505,16 +558,25 @@ impl Reader<'_> {
             checked += 1;
             if semantic {
                 let model = self.model.ok_or(Error::NoEmbeddings)?;
+                let hierarchical = self.hierarchical;
+                let open = || {
+                    let index = r.part.semantic(root, model)?;
+                    if hierarchical {
+                        index.hierarchical()
+                    } else {
+                        Ok(index)
+                    }
+                };
                 // Keep the first live directory between requests. Other
                 // archives are opened and dropped one at a time.
                 let transient;
                 let index = if checked == 1 {
                     if self.cache.is_none() {
-                        self.cache = Some(r.part.semantic(root, model)?);
+                        self.cache = Some(open()?);
                     }
                     self.cache.as_ref().ok_or(Error::NoEmbeddings)?
                 } else {
-                    transient = r.part.semantic(root, model)?;
+                    transient = open()?;
                     &transient
                 };
                 let result = index.search(query, limit)?;
@@ -535,6 +597,12 @@ impl Reader<'_> {
                 decoded += result.work.decoded_bytes;
                 capped |= result.stop_reason.is_some();
                 for h in result.hits {
+                    if budget.is_some() {
+                        let (quote, bytes) = r.surrounding(&archive, &h)?;
+                        decoded += bytes;
+                        hits.push(quote);
+                        continue;
+                    }
                     hits.push(Quotation {
                         evidence: reference(h.offset, h.length, h.blake3),
                         possible_record_gap: crate::store::needs_review(query),
@@ -547,6 +615,9 @@ impl Reader<'_> {
             hits.truncate(limit);
         }
         self.collection.check_current()?;
+        if let Some(budget) = budget {
+            return Ok(pack_context(hits, budget, semantic, capped));
+        }
         let status = if hits.is_empty() {
             if capped { "candidate_limit" } else { "unknown" }
         } else if semantic {
@@ -559,5 +630,99 @@ impl Reader<'_> {
             "catalog_blake3":self.collection.catalog_digest(), "archives_checked":checked,
             "vector_read_bytes":vector_bytes,"decoded_bytes":decoded}),
         )
+    }
+}
+
+fn pack_context(hits: Vec<Quotation>, budget: usize, semantic: bool, capped: bool) -> Value {
+    let mut rendered = String::new();
+    let mut snippets = Vec::new();
+    let mut skipped = 0;
+    let mut seen = std::collections::HashSet::new();
+    let gap = hits.iter().any(|h| h.possible_record_gap);
+    for h in hits {
+        let r = &h.evidence;
+        if !seen.insert((r.revision.clone(), r.offset, r.length)) {
+            continue;
+        }
+        let body = format!(
+            "--- [{}] {}@{}+{}\n{}\n",
+            snippets.len() + 1,
+            r.doc_id,
+            r.offset,
+            r.length,
+            h.text
+        );
+        if rendered.len() + body.len() > budget {
+            skipped += 1;
+            continue;
+        }
+        rendered.push_str(&body);
+        snippets.push(h);
+    }
+    let (status, guidance) = if snippets.is_empty() {
+        if skipped > 0 {
+            ("insufficient_budget", "increase_budget")
+        } else if capped {
+            ("candidate_limit", "refine_query")
+        } else {
+            ("unknown", "no_support")
+        }
+    } else {
+        let status = if semantic {
+            "semantic_candidate"
+        } else {
+            "evidence"
+        };
+        let guidance = if gap {
+            "check_record_gap"
+        } else if semantic {
+            "review_relevance"
+        } else if capped {
+            "partial_results"
+        } else {
+            "review_sources"
+        };
+        (status, guidance)
+    };
+    json!({"status":status,"guidance":guidance,"verified":!snippets.is_empty(),"approximate":semantic,
+        "candidates_capped":capped,"possible_record_gap":gap,"skipped_over_budget":skipped,
+        "used_bytes":rendered.len(),"budget_bytes":budget,"rendered":rendered,"snippets":snippets})
+}
+
+impl Collection {
+    /// Compare pinned block identities of explicitly selected live documents.
+    pub fn resolve(&self, documents: &[String]) -> Result<Value> {
+        let mut seen = std::collections::HashSet::new();
+        if !(1..=64).contains(&documents.len())
+            || documents
+                .iter()
+                .any(|id| id.trim().is_empty() || !seen.insert(id))
+        {
+            return Err(Error::Invalid(
+                "expected 1..64 distinct document ids".into(),
+            ));
+        }
+        let mut active = Vec::new();
+        let mut sources = Vec::new();
+        for id in documents {
+            let mut versions = Vec::new();
+            for r in self.revisions.iter().filter(|r| &r.doc_id == id) {
+                if r.current {
+                    let archive = r.part.archive(self.store.dir())?;
+                    active.push((archive.source_bytes(), archive.block_identity()));
+                }
+                versions.push(json!({"revision":r.part.revision,"current":r.current,"withdrawn_at":r.withdrawn_at,"recorded_at":r.part.recorded_at}));
+            }
+            sources.push(json!({"doc_id":id,"revisions":versions}));
+        }
+        self.check_current()?;
+        let status = if active.windows(2).any(|w| w[0] != w[1]) {
+            "conflict"
+        } else if active.len() != documents.len() {
+            "unknown"
+        } else {
+            "current"
+        };
+        Ok(json!({"sources":sources,"status":status}))
     }
 }

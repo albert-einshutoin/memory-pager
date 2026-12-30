@@ -3,10 +3,64 @@ use memory_pager::{
     evidence::from_hex,
     store::collection::{Collection, Reference},
 };
-use std::fs;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+};
 
 fn pin(hex: &str) -> [u8; 32] {
     from_hex(hex).unwrap()
+}
+
+#[test]
+fn agent_reuses_one_snapshot_and_stops_on_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("collection");
+    let file = tmp.path().join("input");
+    let original = "Approval was not recorded. 全員合意の記録はない。";
+    fs::write(&file, original).unwrap();
+    let digest = Collection::put(&root, None, "vote", &file, false, None).unwrap();
+    let current = Collection::open(&root, pin(&digest)).unwrap();
+    let tiny = current.reader(None).context("Approval", 8).unwrap();
+    assert_eq!(tiny["verified"], false);
+    assert_eq!(tiny["status"], "insufficient_budget");
+    assert_eq!(tiny["possible_record_gap"], true);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+        .arg("--store")
+        .arg(&root)
+        .args(["--expected-catalog-blake3", &digest, "collection", "api"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut input = child.stdin.take().unwrap();
+    let mut call = |request: Value| {
+        let req = json!({"schema":"memory-pager/collection/v1", "request":request});
+        writeln!(input, "{req}").unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["schema"], req["schema"]);
+        reply
+    };
+    let answer = call(json!({"op":"context","query":"Approval"}));
+    assert_eq!(answer["catalog_blake3"], digest);
+    let result = &answer["result"];
+    assert_eq!(result["guidance"], "check_record_gap");
+    let checked = call(json!({"op":"verify","evidence":result["snippets"][0]["evidence"]}));
+    assert_eq!(checked["result"]["text"], original);
+    assert_eq!(checked["result"]["current"], true);
+    let selected = call(json!({"op":"resolve","documents":["vote"]}));
+    assert_eq!(selected["result"]["status"], "current");
+    Collection::delete(&root, pin(&digest), "vote").unwrap();
+    let stale = call(json!({"op":"context","query":"Approval"}));
+    assert!(stale["error"].is_string());
+    assert!(stale.get("result").is_none());
+    drop(input);
+    assert!(!child.wait().unwrap().success());
 }
 
 #[test]
