@@ -42,6 +42,9 @@ pub(super) struct Layer {
     // never revive an expired revision when opening or rebuilding a store.
     #[serde(deserialize_with = "Option::deserialize")]
     pub expires_at: Option<u64>,
+    /// Withdrawals of documents in this layer that have since been re-added.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawn: BTreeMap<String, u64>,
     #[serde(with = "crate::evidence::hex32")]
     pub payload: [u8; 32],
 }
@@ -500,10 +503,6 @@ impl Catalog {
         }
     }
 
-    fn read(dir: &Path) -> Result<Self> {
-        Ok(Self::read_pinned(dir, None)?.0)
-    }
-
     fn read_pinned(dir: &Path, pin: Option<[u8; 32]>) -> Result<(Self, Vec<u8>)> {
         let bytes = read_catalog(dir, pin)?;
         Ok((Self::parse(&bytes)?, bytes))
@@ -589,6 +588,7 @@ impl Catalog {
             documents,
             recorded_at,
             expires_at,
+            withdrawn: BTreeMap::new(),
             payload: [0; 32],
         };
         for doc in &layer.documents {
@@ -602,7 +602,15 @@ impl Catalog {
                     doc.doc_id
                 )));
             }
-            self.deleted.remove(&doc.doc_id);
+            if let Some(at) = self.deleted.remove(&doc.doc_id) {
+                let old = self
+                    .layers
+                    .iter_mut()
+                    .rev()
+                    .find(|l| l.documents.iter().any(|d| d.doc_id == doc.doc_id))
+                    .ok_or_else(|| invalid_source("orphan withdrawal"))?;
+                old.withdrawn.insert(doc.doc_id.clone(), at);
+            }
         }
         self.layers.push(layer.clone());
         self.validate_size()?;
@@ -635,11 +643,18 @@ impl Catalog {
         }
         let mut total = 0u64;
         let mut seen = HashSet::new();
-        for layer in &self.layers {
+        let mut newer = HashSet::new();
+        for layer in self.layers.iter().rev() {
+            for id in layer.withdrawn.keys() {
+                if !newer.contains(id) || !layer.documents.iter().any(|d| d.doc_id == *id) {
+                    return Err(invalid_source("inconsistent withdrawal history"));
+                }
+            }
             if !seen.insert(layer.evidence.container_id) {
                 return Err(invalid_source("duplicate container id"));
             }
             for doc in &layer.documents {
+                newer.insert(&doc.doc_id);
                 total = total
                     .checked_add(doc.length)
                     .filter(|&n| n <= MAX_RAW as u64)
@@ -668,6 +683,15 @@ impl Catalog {
         tx.write(INDEX_FILE, &store.evidence.catalog_bytes, true)?;
         Ok(store)
     }
+}
+
+/// Inputs to one append or replacement. A caller can bind the write to a snapshot.
+pub struct DocumentChange<'a> {
+    pub input: &'a Path,
+    pub replace: bool,
+    pub doc_id: Option<&'a str>,
+    pub expires_at: Option<u64>,
+    pub exclude: &'a [String],
 }
 
 impl Store {
@@ -713,8 +737,35 @@ impl Store {
         expires_at: Option<u64>,
         exclude: &[String],
     ) -> Result<Self> {
+        Self::change(
+            dir,
+            None,
+            embedder,
+            DocumentChange {
+                input,
+                replace,
+                doc_id,
+                expires_at,
+                exclude,
+            },
+        )
+    }
+
+    pub fn change(
+        dir: &Path,
+        pin: Option<[u8; 32]>,
+        embedder: Option<&dyn Embedder>,
+        change: DocumentChange<'_>,
+    ) -> Result<Self> {
+        let DocumentChange {
+            input,
+            replace,
+            doc_id,
+            expires_at,
+            exclude,
+        } = change;
         let mut tx = Publication::new(dir, false)?;
-        let mut catalog = Catalog::read(dir)?;
+        let (mut catalog, _) = Catalog::read_pinned(dir, pin)?;
         catalog.require_mutable()?;
         if embedder.map(Embedder::info) != catalog.embedder.as_ref() {
             return Err(invalid("embedder changed"));
@@ -730,8 +781,12 @@ impl Store {
     }
 
     pub fn delete(dir: &Path, id: &str) -> Result<Self> {
+        Self::delete_pinned(dir, id, None)
+    }
+
+    pub fn delete_pinned(dir: &Path, id: &str, pin: Option<[u8; 32]>) -> Result<Self> {
         let tx = Publication::new(dir, false)?;
-        let mut catalog = Catalog::read(dir)?;
+        let (mut catalog, _) = Catalog::read_pinned(dir, pin)?;
         catalog.require_mutable()?;
         let at = now()?;
         if catalog.owner(id, at).is_none() {
@@ -797,18 +852,23 @@ impl Store {
                     blake3: doc.blake3,
                 };
                 verifier.verify(&reference)?;
-                let state = if !revisions.is_empty() {
+                let withdrawn_at = if revisions.is_empty() {
+                    deleted
+                } else {
+                    layer.withdrawn.get(id)
+                };
+                let state = if withdrawn_at.is_some() {
+                    "withdrawn"
+                } else if !revisions.is_empty() {
                     "superseded"
                 } else if catalog.owner(id, at) == Some(i) {
                     active.push(doc.blake3);
                     "current"
-                } else if deleted.is_some() {
-                    "withdrawn"
                 } else {
                     "expired"
                 };
                 revisions.push(json!({"state":state, "evidence":reference,
-                    "recorded_at":layer.recorded_at, "expires_at":layer.expires_at}));
+                    "recorded_at":layer.recorded_at, "expires_at":layer.expires_at, "withdrawn_at":withdrawn_at}));
             }
             sources.push(json!({"doc_id":id, "withdrawn_at":deleted, "revisions":revisions}));
         }

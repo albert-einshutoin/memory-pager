@@ -70,7 +70,7 @@ fn invalid_payloads_are_refused_even_with_matching_digests() {
     let dir = temp.path().join("store");
     fs::write(&input, "a b").unwrap();
     let store = Store::ingest(&input, &dir, None).unwrap();
-    let mut catalog = Catalog::read(&dir).unwrap();
+    let (mut catalog, _) = Catalog::read_pinned(&dir, None).unwrap();
     let original = fs::read(dir.join(payload_name(&catalog.layers[0].payload))).unwrap();
     let mut reject = |bytes: &[u8]| {
         let hash = evidence::blake3(bytes);

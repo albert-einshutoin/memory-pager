@@ -220,7 +220,7 @@ struct Cli {
     /// (see scripts/fetch-model.sh). Nothing is downloaded at run time.
     #[arg(long, global = true, env = "MEMORY_PAGER_MODELS")]
     models_dir: Option<PathBuf>,
-    /// Require this trusted BLAKE3 of the input catalog for reads, record or reindex.
+    /// Require this trusted BLAKE3 of the input catalog, including under the writer lock.
     #[arg(long, global = true)]
     expected_catalog_blake3: Option<String>,
     #[command(subcommand)]
@@ -518,6 +518,9 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
         && !matches!(
             cli.command,
             Command::Info
+                | Command::Add(_)
+                | Command::Update(_)
+                | Command::Delete { .. }
                 | Command::Record
                 | Command::History { .. }
                 | Command::Compact { .. }
@@ -542,7 +545,7 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
                 }
         )
     {
-        return Err("--expected-catalog-blake3 only applies to reads, record, reindex and derived archive indexes".into());
+        return Err("--expected-catalog-blake3 requires an existing catalog".into());
     }
     Ok(pin)
 }
@@ -598,23 +601,29 @@ fn run(cli: Cli) -> CliResult<()> {
             );
         }
         Command::Add(change) | Command::Update(change) => {
-            let (_, model) = query_embedder(&open()?, None, &change.expected, models)?;
+            let snapshot = open()?;
+            let (_, model) = query_embedder(&snapshot, None, &change.expected, models)?;
+            let observed = from_hex(&snapshot.catalog_digest())?;
+            drop(snapshot);
             print_summary(
                 "indexed",
-                &Store::add(
+                &Store::change(
                     dir,
-                    &change.input,
+                    Some(observed),
                     model.as_deref(),
-                    replace,
-                    change.doc_id.as_deref(),
-                    change.expires_at,
-                    &change.exclude,
+                    memory_pager::store::DocumentChange {
+                        input: &change.input,
+                        replace,
+                        doc_id: change.doc_id.as_deref(),
+                        expires_at: change.expires_at,
+                        exclude: &change.exclude,
+                    },
                 )?,
             );
         }
         Command::Delete { doc_id } => print_summary(
             "active after logical deletion:",
-            &Store::delete(dir, &doc_id)?,
+            &Store::delete_pinned(dir, &doc_id, pin)?,
         ),
         Command::Backup { destination } => {
             EvidenceStore::open_pinned(dir, pin)?.backup(&destination)?;

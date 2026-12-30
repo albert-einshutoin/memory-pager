@@ -35,6 +35,26 @@ fn model() -> Synonyms {
 }
 
 #[test]
+fn potion_only_lookup_keeps_verified_paraphrases_as_candidates() {
+    use memory_pager::{Ranker, Status, Store, embed::registry};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("source");
+    fs::write(&src, "自動車\n\npiano").unwrap();
+    let mut embedder = model();
+    embedder.0.name = registry::POTION.into();
+    let store = Store::ingest(&src, &tmp.path().join("store"), Some(&embedder)).unwrap();
+    let rank = Ranker::Semantic(&embedder);
+    let result = store.query("automobile", 5, rank, true).unwrap();
+    assert_eq!(result.status, Status::SemanticCandidate);
+    assert_eq!(result.hits.len(), 1);
+    assert!(!result.hits[0].literal);
+    assert_eq!(
+        store.verify(&result.hits[0].evidence).unwrap(),
+        "自動車\n".as_bytes()
+    );
+}
+
+#[test]
 fn cross_block_paraphrase_reads_only_selected_evidence() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("archive");

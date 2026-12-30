@@ -202,6 +202,8 @@ pub enum Selection {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Evidence,
+    /// Verified text retrieved by an uncalibrated semantic score alone.
+    SemanticCandidate,
     Ambiguous,
     Unknown,
     InsufficientBudget,
@@ -510,7 +512,13 @@ pub fn assemble_selected(
         context.used_tokens = total;
     }
     fit_to_budget(&mut context, counter)?;
-    let status = context.status(capped, ambiguous);
+    let mut status = context.status(capped, ambiguous);
+    if status == Status::Evidence
+        && ranker.potion_only()
+        && !context.snippets.iter().any(|s| s.hit.literal)
+    {
+        status = Status::SemanticCandidate;
+    }
     Ok(Assembly {
         context,
         stop_reason: reason,

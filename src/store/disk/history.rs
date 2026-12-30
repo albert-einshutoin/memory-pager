@@ -74,6 +74,7 @@ impl Catalog {
                 .strip_prefix("mp-call-v1/")
                 .ok_or_else(invalid_history)?;
             if layer.expires_at.is_some()
+                || !layer.withdrawn.is_empty()
                 || meta.length > MAX_CALL as u64
                 || output.doc_id.strip_prefix("mp-output-v1/") != Some(key)
                 || !keys.insert(key)

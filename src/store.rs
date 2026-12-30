@@ -1,6 +1,6 @@
 //! Immutable evidence layers, a durable catalog and disposable indexes.
 mod disk;
-pub use disk::{Call, History, Lookup, Message, Record, Replay};
+pub use disk::{Call, DocumentChange, History, Lookup, Message, Record, Replay};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,12 @@ pub enum Ranker<'a> {
     /// Reciprocal rank fusion with CJK and log ordering. Identifier fragments
     /// must match literally within the lexical candidate window.
     Hybrid(&'a dyn Embedder),
+}
+
+impl Ranker<'_> {
+    pub(crate) fn potion_only(self) -> bool {
+        matches!(self, Self::Semantic(e) if e.info().name == embed::registry::POTION)
+    }
 }
 
 /// Identity of the `.qzt` file the index was built from.
@@ -180,8 +186,9 @@ pub(crate) fn needs_review(text: &str) -> bool {
         || text
             .split(|c: char| !c.is_alphabetic() && c != '\'')
             .any(|word| {
+                let word = word.to_ascii_lowercase();
                 matches!(
-                    word.to_ascii_lowercase().as_str(),
+                    word.as_str(),
                     "not"
                         | "no"
                         | "never"
@@ -194,7 +201,7 @@ pub(crate) fn needs_review(text: &str) -> bool {
                         | "however"
                         | "unrecorded"
                         | "unconfirmed"
-                ) || word.to_ascii_lowercase().ends_with("n't")
+                ) || word.ends_with("n't")
             })
 }
 
@@ -496,6 +503,11 @@ impl Store {
         let candidates = self.retrieve(query, limit.max(64), ranker, focused)?;
         let status = if ambiguous_lines(query, &candidates.rows) {
             crate::Status::Ambiguous
+        } else if !candidates.rows.is_empty()
+            && ranker.potion_only()
+            && !candidates.rows.iter().take(limit).any(|(h, _)| h.literal)
+        {
+            crate::Status::SemanticCandidate
         } else if !candidates.rows.is_empty() {
             crate::Status::Evidence
         } else if candidates.capped {
@@ -584,7 +596,10 @@ impl Store {
                         .collect::<HashSet<_>>()
                         .len()
                         >= min_shared;
-                if !(semantic || overlap) {
+                // Potion has no calibrated support threshold. Like Archive,
+                // expose positive cosine matches as candidates for review.
+                let candidate = ranker.potion_only() && hit.semantic_score.is_some_and(|s| s > 0.);
+                if !(semantic || overlap || candidate) {
                     continue;
                 }
             }

@@ -58,7 +58,10 @@ pub(super) fn context(result: &Assembly, digest: &str) -> CliResult<Value> {
         Status::Ambiguous => "disambiguate",
         Status::InsufficientBudget => "increase_budget",
         Status::CandidateLimit => "refine_query",
-        Status::Evidence if result.possible_record_gap => "check_record_gap",
+        Status::Evidence | Status::SemanticCandidate if result.possible_record_gap => {
+            "check_record_gap"
+        }
+        Status::SemanticCandidate => "review_relevance",
         Status::Evidence if result.candidates_capped => "partial_results",
         Status::Evidence => "review_sources",
     }
