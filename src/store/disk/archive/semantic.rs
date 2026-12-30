@@ -554,13 +554,16 @@ impl<'a> SemanticIndex<'a> {
                 *vote += 0.5 * (count as f64 / rank as f64).ln();
             }
         }
-        // Coarse pruning makes vector peaks less reliable. Retain every
-        // dense row but charge each source block only once, including
-        // overlaps with the protected subject and single-word candidates.
+        // Keep the dense rows and protected lexical evidence. When both
+        // signals agree, spend fewer slots on weaker votes. Without any
+        // agreement, retain the wider search for ambiguous questions.
         let mut limit = LEXICAL_BLOCKS;
         if let Some(blocks) = dense_blocks {
-            limit += DENSE - blocks.len();
+            let protected = selected.len();
             selected.retain(|i| blocks.binary_search(&(i * BLOCK)).is_err());
+            let agreement = protected - selected.len();
+            let extra = LEXICAL_BLOCKS / (1 + agreement);
+            limit = (selected.len() + extra).min(DENSE + LEXICAL_BLOCKS - blocks.len());
             for &block in blocks {
                 votes[block / BLOCK] = 0.;
             }
@@ -759,7 +762,7 @@ impl<'a> SemanticIndex<'a> {
         }
         let words = tokenize(query).collect::<Vec<_>>();
         let mut lexical = vec![0.; texts.len()];
-        let mut local = Bm25::neighborhood(query, &texts);
+        let mut local = Bm25::neighborhood(query, &texts)?;
         for (i, score) in &mut local {
             lexical[*i] = *score;
             *score = *score * BM25_WEIGHT + relevance[*i];
@@ -812,16 +815,20 @@ impl<'a> SemanticIndex<'a> {
 }
 
 #[test]
-fn pruned_routes_recover_overlapping_lexical_slots_without_exceeding_budget() {
+fn pruned_routes_preserve_disputed_evidence_and_bound_agreeing_hints() {
     let peaks = [0; 64];
     let votes = vec![1.; peaks.len()];
     let shared = vec![0, 1, 2, 3];
     let dense: Vec<_> = (0..DENSE - 2).map(|i| i * BLOCK).collect();
     let lexical =
         SemanticIndex::lexical_blocks(votes.clone(), shared.clone(), &peaks, Some(&dense));
-    assert_eq!(lexical.len() + dense.len(), DENSE + LEXICAL_BLOCKS);
-    assert!(lexical.iter().all(|block| !dense.contains(block)));
-    assert!(lexical.contains(&((DENSE + LEXICAL_BLOCKS - 1) * BLOCK)));
+    assert_eq!(lexical, [18 * BLOCK, 19 * BLOCK, 20 * BLOCK]);
+    let disputed =
+        SemanticIndex::lexical_blocks(votes.clone(), vec![50, 51, 52, 53], &peaks, Some(&dense));
+    assert_eq!(disputed.len() + dense.len(), DENSE + LEXICAL_BLOCKS);
+    assert!(disputed.iter().all(|block| !dense.contains(block)));
+    assert!(disputed.contains(&(53 * BLOCK)));
+    assert!(disputed.contains(&(31 * BLOCK)));
     let flat = SemanticIndex::lexical_blocks(votes, shared, &peaks, None);
     assert_eq!(
         flat,
@@ -888,7 +895,7 @@ fn section_scores(
             start = end;
         }
     }
-    let mut best = Bm25::neighborhood(query, &bodies);
+    let mut best = Bm25::neighborhood(query, &bodies)?;
     best.truncate(LOCAL);
     best.sort_unstable_by_key(|(i, _)| *i);
     Ok(best

@@ -189,7 +189,46 @@ impl<'a> Bm25<'a> {
 
     // One question over a bounded, transient neighborhood. Preserve full
     // document lengths for BM25 without indexing unrelated vocabulary.
-    pub(crate) fn neighborhood(query: &str, passages: &[&str]) -> Vec<(usize, f64)> {
+    pub(crate) fn neighborhood(query: &str, passages: &[&str]) -> crate::Result<Vec<(usize, f64)>> {
+        // Token counting dominates large neighborhoods. Keep small batches
+        // inline and merge contiguous shards in order before computing IDF.
+        let bytes: usize = passages.iter().map(|text| text.len()).sum();
+        let workers = (bytes / (256 << 10)).clamp(1, 4);
+        let workers = if workers > 1 {
+            std::thread::available_parallelism().map_or(1, |n| workers.min(n.get()))
+        } else {
+            1
+        };
+        let width = passages.len().div_ceil(workers).max(1);
+        let mut counts = std::thread::scope(|scope| -> crate::Result<_> {
+            let mut jobs = Vec::new();
+            let (first, rest) = passages.split_at(width.min(passages.len()));
+            for (i, part) in rest.chunks(width).enumerate() {
+                jobs.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            Self::neighborhood_counts(query, part, (i + 1) * width)
+                        })
+                        .map_err(crate::error::io_at("neighborhood scorer"))?,
+                );
+            }
+            let mut counts = Self::neighborhood_counts(query, first, 0);
+            for job in jobs {
+                let shard = job
+                    .join()
+                    .map_err(|_| crate::Error::Invalid("neighborhood scorer failed".into()))?;
+                counts.lengths.extend(shard.lengths);
+                for (term, rows) in shard.postings {
+                    counts.postings.entry(term).or_default().extend(rows);
+                }
+            }
+            Ok(counts)
+        })?;
+        counts.avg_len = counts.lengths.iter().sum::<f64>() / counts.lengths.len().max(1) as f64;
+        Ok(counts.words(query))
+    }
+
+    fn neighborhood_counts(query: &str, passages: &[&str], base: usize) -> Self {
         let mut postings: HashMap<_, Vec<(usize, u32)>> = tokenize(query)
             .map(|word| (Cow::<str>::Owned(word), Vec::new()))
             .collect();
@@ -217,21 +256,19 @@ impl<'a> Bm25<'a> {
                     word = term.to_lowercase();
                 }
                 if let Some(list) = postings.get_mut(word.as_str()) {
-                    if let Some((_, n)) = list.last_mut().filter(|(row, _)| *row == i) {
+                    if let Some((_, n)) = list.last_mut().filter(|(row, _)| *row == base + i) {
                         *n += 1;
                     } else {
-                        list.push((i, 1));
+                        list.push((base + i, 1));
                     }
                 }
             }
         }
-        let avg_len = lengths.iter().sum::<f64>() / lengths.len().max(1) as f64;
         Self {
             postings,
             lengths,
-            avg_len,
+            avg_len: 0.,
         }
-        .words(query)
     }
 
     /// Scores matching passages, best first, ties broken by passage index.
@@ -354,7 +391,27 @@ mod tests {
         let counts = docs.map(|text| counts(tokenize(text)));
         let query = "Car 車庫 猫 ΟΔΟΣ İSTANBUL";
         assert_eq!(
-            Bm25::neighborhood(query, &docs),
+            Bm25::neighborhood(query, &docs).unwrap(),
+            Bm25::new(&counts).rank(query)
+        );
+    }
+
+    #[test]
+    fn large_neighborhood_keeps_global_lengths_and_document_ids() {
+        let padding = " ".repeat(1 << 20);
+        let docs = [
+            "Cobalt 車庫 cobalt",
+            "skip",
+            "İSTANBUL cobalt",
+            &padding,
+            "車庫",
+            "car",
+            "車庫",
+        ];
+        let query = "COBALT 車庫 İstanbul";
+        let counts: Vec<_> = docs.iter().map(|text| counts(tokenize(text))).collect();
+        assert_eq!(
+            Bm25::neighborhood(query, &docs).unwrap(),
             Bm25::new(&counts).rank(query)
         );
     }

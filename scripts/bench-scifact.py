@@ -64,22 +64,27 @@ def metrics(results):
     def dcg(matches):
         return sum(1 / math.log2(i + 2) for i, hit in enumerate(matches[:10]) if hit)
 
-    recall, ndcg, latencies, reads = [], [], [], []
-    for ranked, gold, ms, size in results:
+    recall, ndcg, latencies, reads, decoded = [], [], [], [], []
+    for ranked, gold, ms, size, volume in results:
         matches = [doc in gold for doc in ranked]
         recall.append(sum(matches[:5]) / len(gold))
         ndcg.append(dcg(matches) / dcg([True] * len(gold)))
         latencies.append(ms)
         reads.append(size)
+        decoded.append(volume)
     return dict(queries=len(results), recall_at_5=statistics.mean(recall),
                 ndcg_at_10=statistics.mean(ndcg), median_ms=statistics.median(latencies),
                 p95_ms=sorted(latencies)[math.ceil(len(results) * .95) - 1],
-                median_vector_read_bytes=statistics.median(reads))
+                max_ms=max(latencies), median_vector_read_bytes=statistics.median(reads),
+                median_decoded_bytes=statistics.median(decoded), max_decoded_bytes=max(decoded),
+                total_decoded_bytes=sum(decoded))
 
 
 def no_regression(current, previous):
     return (all(current[k] >= previous[k] for k in ("recall_at_5", "ndcg_at_10"))
-            and all(current[k] <= previous[k] for k in ("median_ms", "p95_ms", "median_vector_read_bytes")))
+            and all(current[k] <= previous[k] for k in (
+                "median_ms", "p95_ms", "max_ms", "median_vector_read_bytes",
+                "median_decoded_bytes", "max_decoded_bytes", "total_decoded_bytes")))
 
 
 def benchmark(binary, dataset, work, compare=None, hierarchical=False):
@@ -141,7 +146,9 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False):
                     ranked = documents(reply["hits"], starts, ids, raw)
                     if i:
                         budgets[key].append(count)
-                        results[key].append((ranked, gold, ms, reply["vector_read_bytes"]))
+                        volume = reply["work"]["decoded_bytes"]
+                        require(0 < volume <= starts[-1], "invalid QZT decode volume")
+                        results[key].append((ranked, gold, ms, reply["vector_read_bytes"], volume))
                 order.append(order.pop(0))
             for child in children.values():
                 child.stdin.close()

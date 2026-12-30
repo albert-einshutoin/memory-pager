@@ -70,7 +70,8 @@ def report(results):
                 scored_top5=scored_top5, scored_recall_at_5=scored_top5/len(scored),
                 ranks=cited, scored_ranks=scored,
                 mrr5=statistics.mean(1/r if r else 0 for r in cited),
-                median_decoded_bytes=statistics.median(decoded), max_decoded_bytes=max(decoded))
+                median_decoded_bytes=statistics.median(decoded), max_decoded_bytes=max(decoded),
+                total_decoded_bytes=sum(decoded))
 
 
 @contextmanager
@@ -187,7 +188,7 @@ def run(args, source, sets, *binaries):
         for binary, summary in zip(binaries, summaries, strict=True):
             cfg = copy(args)
             if len(binaries) == 2 and not clients:
-                cfg.hierarchical = False
+                cfg.hierarchical = args.compare_hierarchical
                 cfg.index = args.compare_index_blake3 or args.index
                 if not args.routes_blake3:
                     cfg.qzi_root_blake3 = args.compare_qzi_root_blake3
@@ -217,6 +218,15 @@ def scored_gate(candidate, baseline, panel, hierarchical):
             and candidate["max_vector_read_bytes"] <= baseline["max_vector_read_bytes"]
             and (not hierarchical or 10 * candidate["median_vector_read_bytes"]
                  <= 7 * baseline["median_vector_read_bytes"]))
+
+
+def decode_gate(candidate, baseline, panel):
+    new, old = candidate[panel], baseline[panel]
+    return (all(new[key] < old[key] for key in (
+                "median_decoded_bytes", "max_decoded_bytes", "total_decoded_bytes"))
+            and candidate["warm"]["max_ms"] < baseline["warm"]["max_ms"]
+            and all(all(not before or 0 < after <= before for before, after in zip(old[k], new[k], strict=True))
+                    for k in ("ranks", "scored_ranks")))
 
 
 def benchmark(args, source):
@@ -255,8 +265,11 @@ def benchmark(args, source):
         passed &= candidate["min_pages_read"] < candidate["max_pages_read"]
         passed &= candidate["max_vector_read_bytes"] + candidate["routes_open_bytes"] < baseline["vector_bytes"]
     if panel in SCORED_PANELS:
-        passed &= scored_gate(candidate, baseline, panel, args.hierarchical)
-    return dict(panel_sha256=digest, hierarchical=args.hierarchical, baseline=baseline,
+        passed &= scored_gate(candidate, baseline, panel, args.hierarchical and not args.compare_hierarchical)
+    if args.compare_hierarchical:
+        passed &= decode_gate(candidate, baseline, panel)
+    return dict(panel_sha256=digest, hierarchical=args.hierarchical,
+                compare_hierarchical=args.compare_hierarchical, baseline=baseline,
                 candidate=candidate, passed=passed)
 
 
@@ -272,7 +285,11 @@ if __name__ == "__main__":
     parser.add_argument("--compare-qzi-root-blake3", help="baseline QZI pin for lossless comparison")
     parser.add_argument("--panel", choices=PANELS, help="select a frozen panel with --compare")
     parser.add_argument("--hierarchical", action="store_true", help="require 30% lower median vector reads against clustered baseline")
+    parser.add_argument("--compare-hierarchical", action="store_true",
+                        help="also use hierarchy on baseline and require less decoding and lower maximum latency")
     arguments = parser.parse_args()
+    if arguments.compare_hierarchical and not (arguments.compare and arguments.hierarchical):
+        parser.error("--compare-hierarchical requires --compare and --hierarchical")
     if arguments.hierarchical and arguments.panel not in SCORED_PANELS:
         parser.error("--hierarchical requires a paired scored panel")
     arguments.compare_routes = bool(arguments.routes_blake3 and arguments.compare)
