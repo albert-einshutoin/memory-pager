@@ -687,6 +687,7 @@ impl Catalog {
 }
 
 /// Inputs to one append or replacement. A caller can bind the write to a snapshot.
+#[derive(Clone, Copy)]
 pub struct DocumentChange<'a> {
     pub input: &'a Path,
     pub replace: bool,
