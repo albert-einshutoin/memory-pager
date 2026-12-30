@@ -563,6 +563,34 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
     Ok(pin)
 }
 
+impl Change {
+    fn apply(
+        &self,
+        dir: &Path,
+        pin: Option<[u8; 32]>,
+        models: Option<&Path>,
+        replace: bool,
+    ) -> memory_pager::Result<Store> {
+        // Bind the write to the exact snapshot used for model selection.
+        let snapshot = Store::open_pinned(dir, pin)?;
+        let (_, model) = query_embedder(&snapshot, None, &self.expected, models)?;
+        let observed = from_hex(&snapshot.catalog_digest())?;
+        drop(snapshot);
+        Store::change(
+            dir,
+            Some(observed),
+            model.as_deref(),
+            memory_pager::store::DocumentChange {
+                input: &self.input,
+                replace,
+                doc_id: self.doc_id.as_deref(),
+                expires_at: self.expires_at,
+                exclude: &self.exclude,
+            },
+        )
+    }
+}
+
 fn run(cli: Cli) -> CliResult<()> {
     let models = cli.models_dir.as_deref();
     let dir = &cli.store;
@@ -614,25 +642,7 @@ fn run(cli: Cli) -> CliResult<()> {
             );
         }
         Command::Add(change) | Command::Update(change) => {
-            let snapshot = open()?;
-            let (_, model) = query_embedder(&snapshot, None, &change.expected, models)?;
-            let observed = from_hex(&snapshot.catalog_digest())?;
-            drop(snapshot);
-            print_summary(
-                "indexed",
-                &Store::change(
-                    dir,
-                    Some(observed),
-                    model.as_deref(),
-                    memory_pager::store::DocumentChange {
-                        input: &change.input,
-                        replace,
-                        doc_id: change.doc_id.as_deref(),
-                        expires_at: change.expires_at,
-                        exclude: &change.exclude,
-                    },
-                )?,
-            );
+            print_summary("indexed", &change.apply(dir, pin, models, replace)?);
         }
         Command::Delete { doc_id } => print_summary(
             "active after logical deletion:",

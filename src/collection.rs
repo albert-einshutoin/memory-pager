@@ -52,7 +52,7 @@ fn load(name: Option<&str>, models: Option<&Path>) -> CliResult<Option<Box<dyn E
     Ok(name.map(|name| embed::load(name, models)).transpose()?)
 }
 
-fn receipt(pin: String) -> CliResult<()> {
+fn receipt(pin: &str) -> CliResult<()> {
     write_json(&json!({"catalog_blake3":pin}))
 }
 
@@ -86,7 +86,7 @@ pub(super) fn run(
         if pin.is_some() {
             return Err("collection create requires a new directory without a pin".into());
         }
-        return receipt(Collection::put(
+        return receipt(&Collection::put(
             dir,
             None,
             &id,
@@ -108,7 +108,7 @@ pub(super) fn run(
         Action::Create { .. } => unreachable!(),
         Action::Add { id, input } | Action::Update { id, input } => {
             let model = load_model(&open()?)?;
-            receipt(Collection::put(
+            receipt(&Collection::put(
                 dir,
                 Some(pin),
                 &id,
@@ -117,7 +117,7 @@ pub(super) fn run(
                 model.as_deref(),
             )?)
         }
-        Action::Delete { id } => receipt(Collection::delete(dir, pin, &id)?),
+        Action::Delete { id } => receipt(&Collection::delete(dir, pin, &id)?),
         Action::Info => write_json(&open()?.describe()),
         Action::Api {
             budget_bytes,
@@ -127,7 +127,7 @@ pub(super) fn run(
             let model = load_model(&collection)?;
             serve(&collection, model.as_deref(), budget_bytes, hierarchical)
         }
-        Action::Rotate { destination } => receipt(open()?.rotate(&destination)?),
+        Action::Rotate { destination } => receipt(&open()?.rotate(&destination)?),
         Action::Search {
             query,
             limit,
