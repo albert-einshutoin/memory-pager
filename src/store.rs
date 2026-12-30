@@ -13,7 +13,7 @@ use crate::evidence::{self, EvidenceRef, checksum_from, to_hex};
 use crate::lexical::{self, Bm25};
 use crate::segment;
 
-pub use disk::archive;
+pub use disk::{archive, collection};
 
 /// Evidence container file name inside a store directory.
 pub const QZT_FILE: &str = "evidence.qzt";

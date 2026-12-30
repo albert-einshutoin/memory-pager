@@ -1,5 +1,6 @@
 //! `memory-pager` CLI: ingest -> query -> context.
 mod api;
+mod collection;
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -326,6 +327,11 @@ enum Command {
     Batch(ContextArgs),
     /// Serve read-only v1 JSON Lines over stdin/stdout. Requires a catalog pin.
     Api(ContextArgs),
+    /// Version large documents as independently indexed QZT archives.
+    Collection {
+        #[command(subcommand)]
+        action: collection::Action,
+    },
     /// Stream, search or partially restore a large immutable UTF-8 file.
     Archive {
         #[command(subcommand)]
@@ -518,6 +524,7 @@ fn read_pin(cli: &Cli) -> CliResult<Option<[u8; 32]>> {
         && !matches!(
             cli.command,
             Command::Info
+                | Command::Collection { .. }
                 | Command::Add(_)
                 | Command::Update(_)
                 | Command::Delete { .. }
@@ -655,6 +662,7 @@ fn run(cli: Cli) -> CliResult<()> {
             contexts(&open()?, &options, models, Input::Api)?;
         }
         Command::Archive { action } => archive(dir, action, pin, models)?,
+        Command::Collection { action } => collection::run(dir, action, pin, models)?,
     }
     Ok(())
 }

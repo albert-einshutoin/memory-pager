@@ -1,5 +1,6 @@
 //! The catalog is the only publication point. Immutable files already opened
 //! by another reader remain usable while a writer publishes a new generation.
+pub mod collection;
 mod history;
 mod metadata;
 pub use history::{Call, History, Lookup, Message, Record, Replay};

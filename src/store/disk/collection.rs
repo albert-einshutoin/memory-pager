@@ -1,0 +1,442 @@
+//! A Store of verified archive descriptors. Only these small documents enter
+//! the resident Store. Each large original stays in an immutable Archive.
+use super::{
+    Catalog, Embedder, Error, EvidenceStore, INDEX_FORMAT_VERSION, Publication, Result, Store,
+    archive::{Archive, SemanticIndex},
+    check_hash,
+    evidence::{self, from_hex},
+    io_at, now, pack_documents, read_catalog,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const FORMAT: &str = "memory-pager-collection-v1";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vectors {
+    embedder: String,
+    index: String,
+    routes: String,
+    qzi: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    revision: String,
+    directory: String,
+    bytes: u64,
+    catalog: String,
+    qzt: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    vectors: Option<Vectors>,
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() == 24 && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+impl Part {
+    fn path(&self, root: &Path) -> Result<PathBuf> {
+        if !valid_key(&self.directory) || !valid_key(&self.revision) {
+            return Err(Error::Invalid("invalid archive revision".into()));
+        }
+        let path = root.join(&self.directory);
+        if !fs::symlink_metadata(&path).map_err(io_at(&path))?.is_dir() {
+            return Err(Error::Invalid("expected private archive directory".into()));
+        }
+        Ok(path)
+    }
+
+    fn archive(&self, root: &Path) -> Result<Archive> {
+        let archive = Archive::open(&self.path(root)?, Some(from_hex(&self.catalog)?))?;
+        if archive.source_bytes() != self.bytes {
+            return Err(Error::Invalid("archive size changed".into()));
+        }
+        Ok(archive)
+    }
+
+    fn semantic<'a>(&self, root: &Path, model: &'a dyn Embedder) -> Result<SemanticIndex<'a>> {
+        let v = self.vectors.as_ref().ok_or(Error::NoEmbeddings)?;
+        SemanticIndex::open(
+            &self.path(root)?,
+            from_hex(&self.catalog)?,
+            from_hex(&v.index)?,
+            model,
+        )?
+        .with_qzi(from_hex(&v.qzi)?)?
+        .with_routes(from_hex(&v.routes)?)
+    }
+
+    fn reference(&self, doc_id: &str, offset: u64, length: usize, blake3: [u8; 32]) -> Reference {
+        Reference {
+            doc_id: doc_id.into(),
+            revision: self.revision.clone(),
+            offset,
+            length,
+            blake3,
+        }
+    }
+}
+
+/// Byte coordinates inside a named archive revision, never a QZT Document Index entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    pub doc_id: String,
+    pub revision: String,
+    pub offset: u64,
+    pub length: usize,
+    #[serde(with = "crate::evidence::hex32")]
+    pub blake3: [u8; 32],
+}
+
+struct Revision {
+    doc_id: String,
+    part: Part,
+    current: bool,
+    recorded_at: u64,
+    withdrawn_at: Option<u64>,
+}
+
+pub struct Collection {
+    store: Store,
+    revisions: Vec<Revision>,
+}
+
+impl Collection {
+    pub fn open(root: &Path, pin: [u8; 32]) -> Result<Self> {
+        let raw = read_catalog(root, Some(pin))?;
+        let catalog: Catalog = serde_json::from_slice(&raw)?;
+        if catalog.format != FORMAT
+            || catalog.format_version != INDEX_FORMAT_VERSION
+            || catalog.layers.is_empty()
+            || catalog.embedder.is_some()
+            || catalog.layers.iter().any(|l| l.expires_at.is_some())
+        {
+            return Err(Error::Invalid("expected an archive collection v1".into()));
+        }
+        let store = Store::from_evidence(EvidenceStore::from_catalog(root, catalog, raw)?)?;
+        let catalog = &store.evidence.catalog;
+        let mut revisions = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let at = now()?;
+        let mut verifier = store.verifier();
+        let mut latest = std::collections::HashSet::new();
+        for (i, layer) in catalog.layers.iter().enumerate().rev() {
+            for doc in &layer.documents {
+                let id = &doc.doc_id;
+                super::bound(usize::try_from(doc.length).unwrap_or(usize::MAX), 4096)?;
+                let reference = evidence::EvidenceRef {
+                    container_id: layer.evidence.container_id,
+                    doc_id: id.clone(),
+                    offset: doc.offset,
+                    length: doc.length,
+                    blake3: doc.blake3,
+                };
+                let part: Part = serde_json::from_slice(&verifier.verify(&reference)?)?;
+                if !valid_key(&part.revision)
+                    || !valid_key(&part.directory)
+                    || !ids.insert(part.revision.clone())
+                {
+                    return Err(Error::Invalid(
+                        "invalid or repeated archive revision".into(),
+                    ));
+                }
+                let withdrawn_at = if latest.insert(id) {
+                    catalog.deleted.get(id)
+                } else {
+                    layer.withdrawn.get(id)
+                };
+                revisions.push(Revision {
+                    doc_id: id.clone(),
+                    part,
+                    current: catalog.owner(id, at) == Some(i),
+                    recorded_at: layer.recorded_at,
+                    withdrawn_at: withdrawn_at.copied(),
+                });
+            }
+        }
+        drop(verifier);
+        let result = Self { store, revisions };
+        if result
+            .revisions
+            .iter()
+            .any(|r| r.part.vectors.as_ref().map(|v| v.embedder.as_str()) != result.embedder())
+        {
+            return Err(Error::Invalid("mixed collection models".into()));
+        }
+        Ok(result)
+    }
+
+    pub fn catalog_digest(&self) -> String {
+        self.store.catalog_digest()
+    }
+
+    pub fn check_current(&self) -> Result<()> {
+        self.store.check_current()
+    }
+
+    pub fn embedder(&self) -> Option<&str> {
+        self.revisions
+            .first()?
+            .part
+            .vectors
+            .as_ref()
+            .map(|v| v.embedder.as_str())
+    }
+
+    pub fn describe(&self) -> Value {
+        let revisions: Vec<_> = self
+            .revisions
+            .iter()
+            .map(|r| {
+                json!({
+                    "doc_id":r.doc_id, "current":r.current, "recorded_at":r.recorded_at,
+                    "withdrawn_at":r.withdrawn_at, "archive":r.part
+                })
+            })
+            .collect();
+        json!({"format":FORMAT,"catalog_blake3":self.catalog_digest(),"revisions":revisions})
+    }
+
+    /// A missing pin is valid only for creation in an empty directory.
+    pub fn put(
+        root: &Path,
+        pin: Option<[u8; 32]>,
+        id: &str,
+        input: &Path,
+        replace: bool,
+        model: Option<&dyn Embedder>,
+    ) -> Result<String> {
+        if id.trim().is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
+            return Err(Error::Invalid("invalid collection document id".into()));
+        }
+        let mut tx = Publication::new(root, pin.is_none())?;
+        let mut catalog = if let Some(pin) = pin {
+            let previous = Self::open(root, pin)?;
+            if previous.embedder() != model.map(|m| m.info().name.as_str()) {
+                return Err(Error::Invalid("collection model mismatch".into()));
+            }
+            previous.store.evidence.catalog
+        } else {
+            let mut catalog = Catalog::new(None);
+            catalog.format = FORMAT.into();
+            catalog
+        };
+        if catalog.owner(id, now()?).is_some() != replace {
+            return Err(Error::Invalid(
+                "add needs an absent ID and update needs an active ID".into(),
+            ));
+        }
+        super::bound(catalog.layers.len() + 1, super::MAX_LAYERS)?;
+        let stage = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(24)
+            .tempdir_in(root)
+            .map_err(io_at(root))?;
+        let dir = stage.path();
+        let revision = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| valid_key(s))
+            .ok_or_else(|| Error::Invalid("invalid generated revision".into()))?
+            .to_owned();
+        let (archive, qzt) = Archive::build_with_digest(input, dir)?;
+        let vectors = model
+            .map(|m| Vectors::build(dir, archive.pin(), m))
+            .transpose()?;
+        let part = Part {
+            directory: revision.clone(),
+            revision,
+            catalog: archive.catalog_digest(),
+            bytes: archive.source_bytes(),
+            qzt: evidence::to_hex(&qzt),
+            vectors,
+        };
+        let descriptor = serde_json::to_string(&part)?;
+        let data = pack_documents(
+            [(id, descriptor.as_str())].into_iter(),
+            catalog.layers.len(),
+        )?;
+        catalog.append(&mut tx, &data, None, None, replace)?;
+        // After catalog rename even a directory sync error can mean the
+        // generation is live. Never let a temporary guard delete it.
+        let _published = stage.keep();
+        Ok(catalog.commit(tx)?.catalog_digest())
+    }
+
+    pub fn delete(root: &Path, pin: [u8; 32], id: &str) -> Result<String> {
+        let tx = Publication::new(root, false)?;
+        let mut catalog = Self::open(root, pin)?.store.evidence.catalog;
+        let at = now()?;
+        if catalog.owner(id, at).is_none() {
+            return Err(Error::UnknownDocument(id.into()));
+        }
+        catalog.deleted.insert(id.into(), at);
+        Ok(catalog.commit(tx)?.catalog_digest())
+    }
+
+    pub fn verify(&self, reference: &Reference) -> Result<(Vec<u8>, bool)> {
+        let revision = self
+            .revisions
+            .iter()
+            .find(|r| r.doc_id == reference.doc_id && r.part.revision == reference.revision)
+            .ok_or_else(|| Error::UnknownDocument(reference.doc_id.clone()))?;
+        let (bytes, _) = revision
+            .part
+            .archive(self.store.dir())?
+            .read(reference.offset, reference.length)?;
+        check_hash(&bytes, reference.blake3)?;
+        self.check_current()?;
+        Ok((bytes, revision.current))
+    }
+
+    /// Only a successful return certifies completion across all live archives.
+    pub fn search_all(
+        &self,
+        query: &str,
+        mut emit: impl FnMut(Reference) -> std::io::Result<()>,
+    ) -> Result<u64> {
+        if !(4..=4096).contains(&query.len()) {
+            return Err(Error::Invalid("expected 4..4096 query bytes".into()));
+        }
+        let mut total = 0;
+        for r in self.revisions.iter().filter(|r| r.current) {
+            let report = r.part.archive(self.store.dir())?.search_all(query, |hit| {
+                emit(
+                    r.part
+                        .reference(&r.doc_id, hit.offset, hit.length, hit.blake3),
+                )
+            })?;
+            total += report.hits as u64;
+        }
+        self.check_current()?;
+        Ok(total)
+    }
+
+    pub fn reader<'a>(&'a self, model: Option<&'a dyn Embedder>) -> Reader<'a> {
+        Reader {
+            collection: self,
+            model,
+            cache: None,
+        }
+    }
+}
+
+impl Vectors {
+    fn build(dir: &Path, pin: [u8; 32], model: &dyn Embedder) -> Result<Self> {
+        let vector = Archive::index_semantic(dir, pin, model)?;
+        let routes = SemanticIndex::open(dir, pin, from_hex(&vector.index_blake3)?, model)?
+            .index_routes()?;
+        let qzi = Archive::index_qzi(dir, pin)?;
+        Ok(Self {
+            embedder: model.info().name.clone(),
+            index: vector.index_blake3,
+            routes: routes.routes_blake3,
+            qzi: qzi.qzi_root_blake3,
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct Quotation {
+    pub evidence: Reference,
+    pub text: String,
+    pub score: f64,
+    pub possible_record_gap: bool,
+}
+
+/// Cache one authenticated directory, independently of collection size.
+pub struct Reader<'a> {
+    collection: &'a Collection,
+    model: Option<&'a dyn Embedder>,
+    cache: Option<SemanticIndex<'a>>,
+}
+
+impl Reader<'_> {
+    pub fn search(&mut self, query: &str, limit: usize, semantic: bool) -> Result<Value> {
+        if !(1..=20).contains(&limit)
+            || query.trim().is_empty()
+            || query.len() > 4096
+            || (!semantic && query.len() < 4)
+            || (semantic && !query.chars().any(char::is_alphanumeric))
+        {
+            return Err(Error::Invalid("invalid collection query or limit".into()));
+        }
+        if semantic && self.model.is_none() {
+            return Err(Error::NoEmbeddings);
+        }
+        let mut hits = Vec::new();
+        let mut capped = false;
+        let mut vector_bytes = 0;
+        let mut decoded = 0;
+        let mut checked = 0;
+        for r in self.collection.revisions.iter().filter(|r| r.current) {
+            let root = self.collection.store.dir();
+            let reference =
+                |offset, length, digest| r.part.reference(&r.doc_id, offset, length, digest);
+            checked += 1;
+            if semantic {
+                let model = self.model.ok_or(Error::NoEmbeddings)?;
+                // Keep the first live directory between requests. Other
+                // archives are opened and dropped one at a time.
+                let transient;
+                let index = if checked == 1 {
+                    if self.cache.is_none() {
+                        self.cache = Some(r.part.semantic(root, model)?);
+                    }
+                    self.cache.as_ref().ok_or(Error::NoEmbeddings)?
+                } else {
+                    transient = r.part.semantic(root, model)?;
+                    &transient
+                };
+                let result = index.search(query, limit)?;
+                vector_bytes += result.vector_read_bytes;
+                decoded += result.work.decoded_bytes;
+                for h in result.hits {
+                    hits.push(Quotation {
+                        evidence: reference(h.offset, h.length, h.blake3),
+                        possible_record_gap: crate::store::needs_review(&h.text),
+                        text: h.text,
+                        score: h.score,
+                    });
+                }
+                hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            } else {
+                let archive = r.part.archive(root)?;
+                let result = archive.search(query, limit)?;
+                decoded += result.work.decoded_bytes;
+                capped |= result.stop_reason.is_some();
+                for h in result.hits {
+                    hits.push(Quotation {
+                        evidence: reference(h.offset, h.length, h.blake3),
+                        possible_record_gap: crate::store::needs_review(query),
+                        text: query.to_owned(),
+                        score: 1.,
+                    });
+                }
+            }
+            capped |= hits.len() > limit;
+            hits.truncate(limit);
+        }
+        self.collection.check_current()?;
+        let status = if hits.is_empty() {
+            if capped { "candidate_limit" } else { "unknown" }
+        } else if semantic {
+            "semantic_candidate"
+        } else {
+            "evidence"
+        };
+        Ok(
+            json!({"status":status,"approximate":semantic,"hits":hits,"candidates_capped":capped,
+            "catalog_blake3":self.collection.catalog_digest(), "archives_checked":checked,
+            "vector_read_bytes":vector_bytes,"decoded_bytes":decoded}),
+        )
+    }
+}

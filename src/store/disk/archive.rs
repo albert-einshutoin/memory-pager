@@ -389,6 +389,9 @@ impl Archive {
     pub fn catalog_digest(&self) -> String {
         to_hex(&self.digest)
     }
+    pub(super) fn pin(&self) -> [u8; 32] {
+        self.digest
+    }
     pub fn source_bytes(&self) -> u64 {
         self.manifest.bytes
     }
