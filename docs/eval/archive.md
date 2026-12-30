@@ -65,12 +65,86 @@ This option can miss passages. Smaller indexes retain single-level routing.
 
 The paired Wikipedia check requires at least 95% citation and scored
 Recall@5 with neither below baseline, faster warm median and p95, and
-no increase in maximum vector bytes read. Hierarchical search must reduce
-median vector bytes by at least 30%. Active and total archive footprints
+no increase in maximum vector bytes read. Against a single-level baseline,
+hierarchical search must reduce median vector bytes by at least 30%.
+Active and total archive footprints
 must stay within 801,379,076 and 955,939,470 bytes respectively. SciFact
 checks its 32-page boundary, quality, median and p95, median vector reads
 and a total footprint of at most 8,597,220 bytes including both layouts.
+With a previous reader it also rejects increases in maximum latency and
+median, maximum or total physical QZT bytes decoded.
 Inspect the JSON and require a zero exit code from every command.
+
+### Compare QZT work with the previous hierarchical reader
+
+Build `PREVIOUS` from `84f24ca`. Use the same release features, encoder,
+thread count, inputs and trusted pins for both readers. Leave the
+single-level comparison above in place as a separate routing check.
+
+```sh
+for panel in scored-replication scored; do
+  python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+    --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$PREVIOUS" \
+    --panel "$panel" --hierarchical --compare-hierarchical || exit 1
+done
+python3 -B scripts/bench-scifact.py "$mp" "$SCIFACT_ZIP" "$WORK" --compare "$PREVIOUS" --hierarchical
+```
+
+With both readers pruning pages, require no increase in median or maximum
+vector bytes, preserve or improve each existing top-five citation and
+scored passage rank, and require lower warm median, p95 and maximum
+latency. Median, maximum and total decoded bytes must all decrease.
+Wikipedia counts each of the 40 questions once for volume and checks
+identical responses across three warm rounds (120 timings). Cold starts
+are measured separately on the first question. SciFact times 300 queries
+after warm-up. The maximum is sensitive to host load.
+
+### QZT decode budget results
+
+We compared `84f24ca` to `f41045f` on Apple Silicon with Accelerate,
+six Rayon threads, Potion and the same pinned 1,181,167,547-byte archive. These are repeated measurements on known questions.
+Both layouts stayed within the storage and process RSS limits. Each
+correct citation and scored-passage rank was preserved across both
+panels. The two misses on `scored` are shared with the previous reader.
+
+| Panel | Top five | Decoded per 40 questions (bytes) | Median bytes | Maximum bytes |
+| --- | ---: | ---: | ---: | ---: |
+| scored-replication | 40/40 | 5,318,745,681 → 4,239,697,030 | 137,659,538.5 → 104,114,007.5 | 155,165,346 → 150,978,949 |
+| scored | 38/40 | 5,349,490,654 → 4,414,300,493 | 135,562,468.5 → 111,138,247 | 146,782,667 → 142,589,288 |
+
+Warm times in milliseconds, 120 requests per reader in each row.
+The first pair of runs predates the total-volume and per-rank assertions.
+
+| Panel and run | Median | p95 | Maximum |
+| --- | ---: | ---: | ---: |
+| scored-replication 1 | 190.14 → 169.01 | 251.89 → 222.72 | 409.70 → 306.83 |
+| scored-replication 2 | 194.47 → 163.65 | 302.36 → 278.04 | 401.22 → 536.17 |
+| scored-replication 3 | 174.01 → 145.30 | 259.68 → 242.15 | 399.25 → 385.74 |
+| scored 1 | 167.55 → 145.16 | 227.14 → 217.48 | 481.54 → 382.87 |
+| scored 2 | 192.58 → 165.21 | 250.48 → 222.69 | 387.98 → 429.37 |
+| scored 3 | 152.78 → 134.11 | 213.40 → 206.91 | 434.25 → 298.04 |
+
+Each panel improved median and p95 in all three comparisons. Both
+failed the maximum-latency check in run 2. The same binaries passed
+in run 3, after a pause to reduce contention. Across all runs the
+worst replication request rose from 409.70 to 536.17 ms. The other
+panel's maximum fell from 481.54 to 429.37 ms. These results do not
+establish a reliable upper bound. Cold starts also varied. For example,
+the replication cold median rose from 357.54 to 392.83 ms in run 1.
+
+Against the older single-level reader (`fb918e2`), both panels passed
+the separate routing check. Median vector reads fell 50.7% and 49.9%.
+Total decoded bytes were still higher than that older reader's
+4,038,395,508 and 4,180,908,191 bytes respectively.
+
+The 300 SciFact queries kept Recall@5 at 70.65% and nDCG@10 at
+0.64524. The final paired median, p95 and maximum went from
+24.04 / 30.76 / 154.90 ms to 18.17 / 22.78 / 39.92 ms. On the first
+run the maximum changed from 37.13 to 35.91 ms. As expected at the
+32-page boundary, total decoded bytes were unchanged at 1,404,601,186.
+Applying the same candidate restriction to single-level search in an
+experiment reduced that volume by 10% but lowered Recall@5 to 70.07%
+and nDCG@10 to 0.63908. That change was discarded.
 
 ### PR #31 regression results
 
@@ -159,8 +233,8 @@ still defaults to ruri-v3-130m.
   one page in the reader. They merge by score and then by source order.
   `vector_read_bytes` counts bytes read from the file including framing.
   OS cache hits count too. Up to two additional workers probe the
-  authenticated lexical indexes for 16 more slots, plus any duplicate
-  slots reclaimed during hierarchical search. Each probe
+  authenticated lexical indexes for up to 16 more slots in single-level
+  search. The hierarchy adjusts this budget as described below. Each probe
   contributes at most half the archive block count rounded up. At most
   96 such lists are reduced in the original term order to preserve scores
   and ties. All workers finish before QZT decoding. Without disk QZI, probes use the longest 16 distinct alphanumeric runs of at least four
@@ -250,13 +324,17 @@ file the same protection as the original vectors.
   slice of the selected pages. Each worker authenticates the stored frame
   before scoring. Check original row IDs for range and strict order
   within the page. Use those IDs to recover source offsets and break ties.
-  The same scorer keeps the top 20 dense rows and reserves 16 slots
-  for lexical hints. When a majority of the 20 rows comes from
+  The same scorer keeps the top 20 dense rows. When a majority comes from
   one block, include its immediate neighbors to capture a discussion
   spanning a boundary. When the hierarchy prunes pages, count each
-  dense source block and its selected neighbors just once. Skip lexical
-  hints already covered by those blocks and fill the remaining slots
-  by lexical vote, up to 36 distinct source blocks in total.
+  dense source block and its selected neighbors just once. Keep all
+  protected subject and word hints. If `k` of those hints are already
+  covered by the dense blocks or their neighbors, add up to
+  `floor(16 / (1 + k))` other blocks by vote, subject to the combined
+  limit of 36 distinct blocks. This avoids filling every duplicate slot
+  with a weak candidate that may require another multi-MiB QZT chunk.
+  Even without overlap the extra votes are capped at 16. In either case
+  an unselected block can contain relevant evidence.
 - Before scoring overlapping passages in clustered mode, rank disjoint
   sections of the verified blocks by BM25. Within each 64 KiB block, end
   a section at the first double LF starting at or after byte 384, up to
@@ -270,6 +348,9 @@ file the same protection as the original vectors.
   0.03 times the section BM25 to the local score. The reported `bm25`
   remains the passage score. This bounds the overlapping text processed
   for lexical ranking and lets terms in adjacent sentences contribute.
+  For large neighborhoods, up to four threads count terms in disjoint
+  passage ranges after decoding. Merge counts in source order before
+  computing global lengths, document frequencies and scores.
   No change to the stored `MPVCL001` file or pins is needed.
 - The selector is approximate. It can miss a page and change local BM25
   scores and result order. An invalid pin or damaged accessed page stops
