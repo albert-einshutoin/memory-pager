@@ -366,10 +366,7 @@ impl<'a> SemanticIndex<'a> {
         digest: [u8; 32],
         model: &'a dyn Embedder,
     ) -> Result<Self> {
-        let mut archive = Archive::open(dir, Some(catalog))?;
-        // Leave room for the resident encoder and decoder scratch. The
-        // archive's chunk-size budget can still require serial decoding.
-        archive.worker_limit = archive.worker_limit.min(2);
+        let archive = Archive::open(dir, Some(catalog))?;
         Ok(Self {
             header: header(&archive, model)?,
             archive,
@@ -540,7 +537,12 @@ impl<'a> SemanticIndex<'a> {
         Ok((offsets, read))
     }
 
-    fn lexical_blocks(mut votes: Vec<f64>, mut selected: Vec<usize>, peaks: &[i32]) -> Vec<usize> {
+    fn lexical_blocks(
+        mut votes: Vec<f64>,
+        mut selected: Vec<usize>,
+        peaks: &[i32],
+        dense_blocks: Option<&[usize]>,
+    ) -> Vec<usize> {
         let count = peaks.len();
         // Use the peak vector rank to break near ties between similar
         // bitmap votes, independent of the scale of the encoder.
@@ -552,11 +554,71 @@ impl<'a> SemanticIndex<'a> {
                 *vote += 0.5 * (count as f64 / rank as f64).ln();
             }
         }
+        // Coarse pruning makes vector peaks less reliable. Retain every
+        // dense row but charge each source block only once, including
+        // overlaps with the protected subject and single-word candidates.
+        let mut limit = LEXICAL_BLOCKS;
+        if let Some(blocks) = dense_blocks {
+            limit += DENSE - blocks.len();
+            selected.retain(|i| blocks.binary_search(&(i * BLOCK)).is_err());
+            for &block in blocks {
+                votes[block / BLOCK] = 0.;
+            }
+        }
         for &i in &selected {
             votes[i] = 0.;
         }
-        selected.extend(strongest(&votes, LEXICAL_BLOCKS - selected.len()));
+        selected.extend(strongest(&votes, limit - selected.len()));
         selected.into_iter().map(|i| i * BLOCK).collect()
+    }
+
+    fn candidates(
+        &self,
+        query: &str,
+        vector: &[f32],
+        size: usize,
+    ) -> Result<(Vec<usize>, PageReads, Vec<usize>)> {
+        let count = rows(size);
+        let mut peaks = vec![i32::MIN; super::blocks(self.archive.source_bytes())?];
+        // Both layouts score independently of the lexical probe.
+        // Join before decoding so only one QZT window is resident.
+        let index = &self.archive.index;
+        let n = peaks.len();
+        let qzi = self.qzi.as_ref();
+        let hierarchical = self.routes.as_ref().is_some_and(Routes::is_hierarchical);
+        let ((offsets, read), (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || hints(index, qzi, n, query, hierarchical))
+                .map_err(io_at("archive lexical probe"))?;
+            let offsets = self.shortlist(vector, count, &mut peaks);
+            let hints = worker
+                .join()
+                .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
+            Ok((offsets?, hints?))
+        })?;
+        let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
+        // A clustered page may contain most of a discussion but omit
+        // its introduction or conclusion across a source block boundary.
+        // Reuse duplicate slots for at most two adjacent source blocks.
+        if self.routes.is_some()
+            && let Some(block) = blocks
+                .chunk_by(|a, b| a == b)
+                .find(|group| group.len() > DENSE / 2)
+                .map(|group| group[0])
+        {
+            blocks.push(block.saturating_sub(BLOCK));
+            if block + BLOCK < size {
+                blocks.push(block + BLOCK);
+            }
+        }
+        blocks.sort_unstable();
+        blocks.dedup();
+        let dense = hierarchical.then_some(blocks.as_slice());
+        let lexical = Self::lexical_blocks(votes, selected, &peaks, dense);
+        blocks.extend(lexical);
+        blocks.sort_unstable();
+        blocks.dedup();
+        Ok((offsets, read, blocks))
     }
 
     /// Retrieve an approximate top-k. Rerank only against verified QZT bytes.
@@ -575,41 +637,11 @@ impl<'a> SemanticIndex<'a> {
         }
         let size = position(self.archive.source_bytes())?;
         let count = rows(size);
-        let mut peaks = vec![i32::MIN; super::blocks(self.archive.source_bytes())?];
-        // Both layouts score independently of the lexical probe.
-        // Join before decoding so only one QZT window is resident.
-        let index = &self.archive.index;
-        let n = peaks.len();
-        let qzi = self.qzi.as_ref();
-        let ((offsets, read), (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, || hints(index, qzi, n, query))
-                .map_err(io_at("archive lexical probe"))?;
-            let offsets = self.shortlist(&q[0], count, &mut peaks);
-            let hints = worker
-                .join()
-                .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
-            Ok((offsets?, hints?))
-        })?;
+        let (offsets, read, blocks) = self.candidates(query, &q[0], size)?;
+        // Scorers and lexical probes have already joined. The archive
+        // still enforces its chunk-dependent parallel memory ceiling.
+        let max_workers = if read.considered < read.total { 4 } else { 2 };
         let mut window = Window::default();
-        let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
-        // A clustered page may contain most of a discussion but omit
-        // its introduction or conclusion across a source block boundary.
-        // Reuse duplicate slots for at most two adjacent source blocks.
-        if self.routes.is_some()
-            && let Some(block) = blocks
-                .chunk_by(|a, b| a == b)
-                .find(|group| group.len() > DENSE / 2)
-                .map(|group| group[0])
-        {
-            blocks.push(block.saturating_sub(BLOCK));
-            if block + BLOCK < size {
-                blocks.push(block + BLOCK);
-            }
-        }
-        blocks.extend(Self::lexical_blocks(votes, selected, &peaks));
-        blocks.sort_unstable();
-        blocks.dedup();
         let mut pages = Vec::new();
         // Plan precisely the blocks that span() verifies, including both
         // context edges. Share one ordered window across overlapping jobs.
@@ -625,7 +657,7 @@ impl<'a> SemanticIndex<'a> {
             &self.archive,
             &required,
             0,
-            Prefetch::Neighborhood,
+            Prefetch::Neighborhood { max_workers },
             |reads| {
                 for &block in &blocks {
                     let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
@@ -645,7 +677,7 @@ impl<'a> SemanticIndex<'a> {
             catalog_blake3: self.archive.catalog_digest(),
             index_blake3: to_hex(&self.digest),
             embedder: self.model.info().name.clone(),
-            qzi_root_blake3: qzi.map(|h| to_hex(&h.root)),
+            qzi_root_blake3: self.qzi.as_ref().map(|h| to_hex(&h.root)),
             approximate: true,
             rows: count,
             candidates,
@@ -777,6 +809,24 @@ impl<'a> SemanticIndex<'a> {
         }
         Ok((hits, selected.len()))
     }
+}
+
+#[test]
+fn pruned_routes_recover_overlapping_lexical_slots_without_exceeding_budget() {
+    let peaks = [0; 64];
+    let votes = vec![1.; peaks.len()];
+    let shared = vec![0, 1, 2, 3];
+    let dense: Vec<_> = (0..DENSE - 2).map(|i| i * BLOCK).collect();
+    let lexical =
+        SemanticIndex::lexical_blocks(votes.clone(), shared.clone(), &peaks, Some(&dense));
+    assert_eq!(lexical.len() + dense.len(), DENSE + LEXICAL_BLOCKS);
+    assert!(lexical.iter().all(|block| !dense.contains(block)));
+    assert!(lexical.contains(&((DENSE + LEXICAL_BLOCKS - 1) * BLOCK)));
+    let flat = SemanticIndex::lexical_blocks(votes, shared, &peaks, None);
+    assert_eq!(
+        flat,
+        (0..LEXICAL_BLOCKS).map(|i| i * BLOCK).collect::<Vec<_>>()
+    );
 }
 
 // Context is for reading. In clustered search a separate line may
@@ -1030,6 +1080,51 @@ fn rare_numeric_subject_survives_a_crowded_probe_budget() {
     assert_eq!(strongest(&marked, 1), [5]);
 }
 
+// After coarse pruning use exact separators to recover distinctive
+// names and identifiers. Single-level search keeps space-normalized
+// pairs for recall across variants such as hyphenated technical terms.
+fn probe_words(query: &str, hierarchical: bool) -> (Vec<&str>, Vec<String>) {
+    let mut words = Vec::new();
+    let mut pairs = Vec::new();
+    let mut previous: Option<Range<usize>> = None;
+    let mut start = 0;
+    for (end, separator) in query
+        .match_indices(|c: char| !c.is_alphanumeric())
+        .chain(std::iter::once((query.len(), "")))
+    {
+        if start < end {
+            if let Some(prev) = previous {
+                pairs.push(if hierarchical {
+                    query[prev.start..end].to_owned()
+                } else {
+                    format!("{} {}", &query[prev], &query[start..end])
+                });
+            }
+            words.push(&query[start..end]);
+            previous = Some(start..end);
+        }
+        start = end + separator.len();
+    }
+    (words, pairs)
+}
+
+#[test]
+fn literal_pairs_preserve_internal_separators() {
+    let query = " ‘Workers’ Union’ alpha_beta-東京?";
+    let (words, pairs) = probe_words(query, true);
+    assert_eq!(words, ["Workers", "Union", "alpha", "beta", "東京"]);
+    assert_eq!(
+        pairs,
+        ["Workers’ Union", "Union’ alpha", "alpha_beta", "beta-東京"]
+    );
+    let (flat_words, flat_pairs) = probe_words(query, false);
+    assert_eq!(flat_words, words);
+    assert_eq!(
+        flat_pairs,
+        ["Workers Union", "Union alpha", "alpha beta", "beta 東京"]
+    );
+}
+
 // Keep some single-word hints even if an incidental phrase dominates.
 // Case-sensitive probes can miss punctuation, variant casing or inflections.
 fn hints(
@@ -1037,23 +1132,20 @@ fn hints(
     qzi: Option<&Hints>,
     count: usize,
     query: &str,
+    hierarchical: bool,
 ) -> Result<(Vec<f64>, Vec<usize>)> {
-    let words: Vec<_> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let phrases = |width, min_bytes| {
-        let mut terms: Vec<_> = words
-            .windows(width)
-            .map(|w| w.join(" "))
-            .filter(|s| s.len() >= min_bytes)
-            .collect();
+    let (words, word_pairs) = probe_words(query, hierarchical);
+    let phrases = |mut terms: Vec<String>, min_bytes| {
+        terms.retain(|s| s.len() >= min_bytes);
         terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         terms.dedup();
         terms.truncate(16);
         terms
     };
-    let mut terms = phrases(1, if qzi.is_some() { 3 } else { 4 });
+    let mut terms = phrases(
+        words.iter().map(ToString::to_string).collect(),
+        if qzi.is_some() { 3 } else { 4 },
+    );
     if qzi.is_some() {
         // A CJK name can run directly into a question ending.
         let chars: Vec<_> = query.chars().collect();
@@ -1074,7 +1166,7 @@ fn hints(
         }
     }
     let pairs = terms.len();
-    terms.extend(phrases(2, 7));
+    terms.extend(phrases(word_pairs, 7));
 
     // These reads are independent of the vector layout. At most 96 lists
     // of half the block count survive. Reduce in the original order to

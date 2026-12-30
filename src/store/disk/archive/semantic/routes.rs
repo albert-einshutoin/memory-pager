@@ -389,6 +389,10 @@ fn confidence_changes_the_page_budget_within_bounds() {
 }
 
 impl Routes {
+    pub(super) fn is_hierarchical(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
     fn open(index: &SemanticIndex<'_>, pin: [u8; 32]) -> Result<Self> {
         let path = index.directory()?.join(name(&pin));
         let count = rows(position(index.archive.source_bytes())?);

@@ -55,7 +55,7 @@ impl Archive {
 pub(super) enum Prefetch {
     Off,
     Literal,
-    Neighborhood,
+    Neighborhood { max_workers: usize },
 }
 
 // The semantic caller has already included both context edges. Unlike a
@@ -100,11 +100,13 @@ impl Reads<'_> {
     ) -> Result<()> {
         let mut plan = Vec::new();
         // Only budget extra threads when the OS reports spare parallelism.
-        let workers = if archive.worker_limit > 1
-            && !matches!(prefetch, Prefetch::Off)
-            && offsets.len() >= MIN_CANDIDATES
-        {
-            thread::available_parallelism().map_or(1, |n| n.get().min(archive.worker_limit))
+        let limit = match prefetch {
+            Prefetch::Off => 1,
+            Prefetch::Literal => archive.worker_limit,
+            Prefetch::Neighborhood { max_workers } => archive.worker_limit.min(max_workers),
+        };
+        let workers = if limit > 1 && offsets.len() >= MIN_CANDIDATES {
+            thread::available_parallelism().map_or(1, |n| n.get().min(limit))
         } else {
             1
         };
@@ -131,7 +133,7 @@ impl Reads<'_> {
             }
             if plan.len() == 1 {
                 plan.clear();
-            } else if matches!(prefetch, Prefetch::Neighborhood) {
+            } else if matches!(prefetch, Prefetch::Neighborhood { .. }) {
                 for range in &mut plan {
                     trim_to_blocks(range, offsets)?;
                 }
