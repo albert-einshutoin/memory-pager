@@ -280,7 +280,13 @@ pub(super) struct Potion {
     info: EmbedderInfo,
     tokenizer: Tokenizer,
     table: Vec<Vec<f32>>,
+    documents: std::sync::OnceLock<Box<[DocumentSlot]>>,
 }
+
+// Each slot belongs to one immutable model. Keep at most 4 MiB of pooled
+// vectors, without retaining text, query embeddings, scores or provenance.
+const SLOTS: usize = 4096;
+type DocumentSlot = std::sync::Mutex<Option<([u8; 32], Vec<f32>)>>;
 
 impl Potion {
     pub(super) fn load(spec: &ModelSpec, dir: &Path) -> Result<Self> {
@@ -303,7 +309,50 @@ impl Potion {
             info,
             tokenizer,
             table: tensor.to_vec2().map_err(model_error)?,
+            documents: std::sync::OnceLock::new(),
         })
+    }
+
+    fn vector(&self, text: &str, kind: TextKind) -> Result<Vec<f32>> {
+        let row = self.ids(text)?;
+        // With no special tokens the post-processor can discard
+        // overflow metadata. Count all tokens before pooling.
+        if row.len() > self.info.max_tokens {
+            return Err(Error::Embedding(format!(
+                "{kind:?} exceeds {} tokens",
+                self.info.max_tokens
+            )));
+        }
+        let mut vector = vec![0.; self.info.dims];
+        for id in row {
+            // The pinned vocabulary reserves 1 for [UNK].
+            if id != 1 {
+                for (out, value) in vector.iter_mut().zip(&self.table[id as usize]) {
+                    *out += value;
+                }
+            }
+        }
+        normalize(&mut vector);
+        Ok(vector)
+    }
+
+    fn document(&self, text: &str) -> Result<Vec<f32>> {
+        let digest = crate::evidence::blake3(text.as_bytes());
+        let slots = self
+            .documents
+            .get_or_init(|| (0..SLOTS).map(|_| DocumentSlot::default()).collect());
+        let index = usize::from(u16::from_le_bytes([digest[0], digest[1]])) % SLOTS;
+        let mut slot = slots[index]
+            .lock()
+            .map_err(|_| Error::Embedding("document cache poisoned".into()))?;
+        if let Some((key, vector)) = &*slot
+            && *key == digest
+        {
+            return Ok(vector.clone());
+        }
+        let vector = self.vector(text, TextKind::Document)?;
+        *slot = Some((digest, vector.clone()));
+        Ok(vector)
     }
 
     // The pinned Potion tokenizer uses uncased BERT with no padding or
@@ -368,29 +417,38 @@ impl Embedder for Potion {
         texts
             .into_maybe_par_iter_cond(parallel)
             .map(|text| {
-                let row = self.ids(text)?;
-                // With no special tokens the post-processor can discard
-                // overflow metadata. Count all tokens before pooling.
-                if row.len() > self.info.max_tokens {
-                    return Err(Error::Embedding(format!(
-                        "{kind:?} exceeds {} tokens",
-                        self.info.max_tokens
-                    )));
+                if !parallel && kind == TextKind::Document && texts.len() > 1 {
+                    self.document(text)
+                } else {
+                    self.vector(text, kind)
                 }
-                let mut vector = vec![0.; self.info.dims];
-                for id in row {
-                    // The pinned vocabulary reserves 1 for [UNK].
-                    if id != 1 {
-                        for (out, value) in vector.iter_mut().zip(&self.table[id as usize]) {
-                            *out += value;
-                        }
-                    }
-                }
-                normalize(&mut vector);
-                Ok(vector)
             })
             .collect()
     }
+}
+
+#[test]
+#[ignore = "requires the pinned Potion tokenizer and weights"]
+fn potion_reuses_only_exact_documents() {
+    let root = std::env::var_os("MEMORY_PAGER_MODELS").unwrap();
+    let spec = super::registry::find(super::registry::POTION).unwrap();
+    let model = Potion::load(spec, &Path::new(&root).join(spec.name)).unwrap();
+    let a = "東京 Blue river";
+    let slot = |s: &str| {
+        let d = crate::evidence::blake3(s.as_bytes());
+        usize::from(u16::from_le_bytes([d[0], d[1]])) % SLOTS
+    };
+    let b = (0..100_000)
+        .map(|i| format!("green light {i}"))
+        .find(|s| slot(s) == slot(a))
+        .unwrap();
+    let texts = [a, a, &b, a];
+    let expected = model.embed(&texts, TextKind::Query).unwrap();
+    assert!(model.documents.get().is_none());
+    assert_ne!(expected[0], expected[2]);
+    assert_eq!(model.embed(&texts, TextKind::Document).unwrap(), expected);
+    let oversized = "a ".repeat(model.info.max_tokens + 1);
+    assert!(model.embed(&[a, &oversized], TextKind::Document).is_err());
 }
 
 #[test]

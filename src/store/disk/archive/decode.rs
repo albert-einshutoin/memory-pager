@@ -1,5 +1,5 @@
-//! Decode only chunks required by the candidate bitmap. The search thread
-//! still owns block verification, optional lookahead and ordered delivery.
+//! Decode only chunks required by the candidate bitmap. Literal search
+//! owns its verification and lookahead. Semantic lanes verify whole blocks.
 use super::{Archive, BLOCK, Error, Result, Work, io_at, position, timing};
 use qzt::RangeReadReport;
 use std::{
@@ -236,9 +236,24 @@ fn semantic_lanes_charge_the_largest_simultaneous_payloads() {
     assert_eq!(plan(&[50, 1], 8), (1, 50 * mib));
 }
 
+// Verify whole blocks on the lane that already owns their bytes. A split
+// block must wait for its other fragments before checking the catalog hash.
+struct Fragment {
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+impl Fragment {
+    fn new(archive: &Archive, start: usize, bytes: Vec<u8>, size: usize) -> Result<Self> {
+        if start.is_multiple_of(BLOCK) && bytes.len() == BLOCK.min(size - start) {
+            archive.check_blocks(start, &bytes)?;
+        }
+        Ok(Self { start, bytes })
+    }
+}
+
 // A semantic query knows the exact verification set. Keep only requested
-// block fragments so a worker can start its next job immediately, even if
-// an earlier job is still running. The caller participates in the pool.
+// fragments so a worker can start its next job immediately.
 pub(super) fn neighborhood(
     archive: &Archive,
     offsets: &[usize],
@@ -248,6 +263,7 @@ pub(super) fn neighborhood(
         return Ok((Vec::new(), Work::default()));
     }
     let chunks = &archive.source.skeleton_details().chunk_entries;
+    let size = position(archive.source_bytes())?;
     let mut lanes = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     // Small chunks finish quickly. Extra threads cost more to start than
     // they save when the whole request fits in a few MiB.
@@ -288,6 +304,12 @@ pub(super) fn neighborhood(
             active += elapsed;
             largest = largest.max(elapsed);
             work.record(report.metrics);
+            // A common short read already owns exactly the bytes needed by
+            // one block. Move that allocation, including at a chunk cut.
+            if range.start / BLOCK == (range.end - 1) / BLOCK {
+                pieces.push(Fragment::new(archive, range.start, report.bytes, size)?);
+                continue;
+            }
             let first = offsets.partition_point(|&b| b + BLOCK <= range.start);
             for &block in &offsets[first..] {
                 if block >= range.end {
@@ -295,10 +317,11 @@ pub(super) fn neighborhood(
                 }
                 let start = range.start.max(block);
                 let end = range.end.min(block + BLOCK);
-                pieces.push((
-                    start,
-                    report.bytes[start - range.start..end - range.start].to_vec(),
-                ));
+                // The caller may have to append the next chunk to a
+                // leading fragment. Reserve only the final block size.
+                let mut bytes = Vec::with_capacity((block + BLOCK).min(size) - start);
+                bytes.extend_from_slice(&report.bytes[start - range.start..end - range.start]);
+                pieces.push(Fragment::new(archive, start, bytes, size)?);
             }
         }
         Ok((pieces, work, active, largest))
@@ -310,14 +333,18 @@ pub(super) fn neighborhood(
     let worker = || timing::measure(launch, run);
     thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::new();
-        for _ in 1..timing.workers {
+        // After vector scoring the busy caller often stalls with a chunk
+        // still assigned. Let it sleep during parallel decode, keeping the
+        // same cap on live payloads. A single lane stays inline.
+        let inline = timing.workers == 1;
+        for _ in usize::from(inline)..timing.workers {
             handles.push(
                 thread::Builder::new()
                     .spawn_scoped(scope, worker)
                     .map_err(io_at("semantic decode"))?,
             );
         }
-        let here = worker();
+        let here = inline.then(worker);
         let wait = Instant::now();
         let others = handles
             .into_iter()
@@ -326,7 +353,7 @@ pub(super) fn neighborhood(
         if timing.workers > 1 {
             timing.join_us = wait.elapsed().as_micros();
         }
-        for result in std::iter::once(Ok(here)).chain(others) {
+        for result in here.into_iter().map(Ok).chain(others) {
             let ((parts, stats, active, largest), lane) =
                 result.map_err(|_| Error::Invalid("semantic decoder failed".into()))??;
             timing.lanes.extend(lane);
@@ -349,9 +376,9 @@ pub(super) fn neighborhood(
 fn assemble(
     archive: &Archive,
     offsets: &[usize],
-    mut pieces: Vec<(usize, Vec<u8>)>,
+    mut pieces: Vec<Fragment>,
 ) -> Result<Vec<Vec<u8>>> {
-    pieces.sort_unstable_by_key(|(start, _)| *start);
+    pieces.sort_unstable_by_key(|part| part.start);
     let mut pieces = pieces.into_iter();
     let size = position(archive.source_bytes())?;
     let mut data = Vec::with_capacity(offsets.len());
@@ -359,26 +386,55 @@ fn assemble(
         let len = BLOCK.min(size - block);
         // A block wholly inside a chunk already has its own buffer.
         // Only crossing blocks need a second allocation and copy.
-        let (at, mut bytes) = pieces
+        let Fragment { start, mut bytes } = pieces
             .next()
             .ok_or_else(|| Error::Invalid("incomplete semantic block".into()))?;
-        if at != block || bytes.len() > len {
+        if !block.is_multiple_of(BLOCK) || start != block || bytes.len() > len {
             return Err(Error::Invalid("invalid semantic fragment".into()));
         }
+        let split = bytes.len() < len;
         while bytes.len() < len {
-            let (at, part) = pieces
+            let part = pieces
                 .next()
                 .ok_or_else(|| Error::Invalid("incomplete semantic block".into()))?;
-            if at != block + bytes.len() || part.len() > len - bytes.len() {
+            if part.start != block + bytes.len() || part.bytes.len() > len - bytes.len() {
                 return Err(Error::Invalid("invalid semantic fragment".into()));
             }
-            bytes.extend_from_slice(&part);
+            bytes.extend_from_slice(&part.bytes);
         }
-        archive.check_blocks(block, &bytes)?;
+        if split {
+            archive.check_blocks(block, &bytes)?;
+        }
         data.push(bytes);
     }
     if pieces.next().is_some() {
         return Err(Error::Invalid("unexpected semantic fragment".into()));
     }
     Ok(data)
+}
+
+#[test]
+fn semantic_lanes_verify_whole_split_and_short_final_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let size = 16 * BLOCK + 7;
+    std::fs::write(&input, vec![b'x'; size]).unwrap();
+    let (mut archive, _) = Archive::build_compact(&input, &dir.path().join("store")).unwrap();
+    let offsets = [0, BLOCK, 8 * BLOCK, 16 * BLOCK];
+    let mut timing = DecodeTiming::default();
+    let (data, work) = neighborhood(&archive, &offsets, &mut timing).unwrap();
+    assert_eq!(work.decoded_bytes, size as u64);
+    assert_eq!(data[3], b"xxxxxxx");
+    let split = |a: &Archive, byte| {
+        let head = Fragment::new(a, 0, vec![b'x'; BLOCK - 1], size)?;
+        let tail = Fragment::new(a, BLOCK - 1, vec![byte], size)?;
+        assemble(a, &[0], vec![tail, head])
+    };
+    assert_eq!(split(&archive, b'x').unwrap()[0], data[0]);
+    assert!(split(&archive, b'y').is_err());
+    for block in [0, 1, 8, 16] {
+        archive.index.hashes[block][0] ^= 1;
+        assert!(neighborhood(&archive, &offsets, &mut DecodeTiming::default()).is_err());
+        archive.index.hashes[block][0] ^= 1;
+    }
 }

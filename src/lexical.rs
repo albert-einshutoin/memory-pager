@@ -148,37 +148,40 @@ pub struct Bm25<'a> {
     avg_len: f64,
 }
 
-// Only the boundaries of words in a fixed, verified section survive a
-// query. Keep Unicode terms on the full case-folding path (initial 0).
-pub(crate) type WordSpans = OnceLock<Box<[(u16, u16, u8)]>>;
+// Keep offsets and a cheap rejection key for verified sections. Non-ASCII
+// words always need full case folding, even for an ASCII query (e.g. K).
+pub(crate) type WordSpans = OnceLock<Box<[(u16, u16, u16)]>>;
 
-fn visit_words(text: &str, mut visit: impl FnMut(usize, usize, u8)) {
+fn ascii_key(word: &[u8]) -> u16 {
+    let first = word[0].to_ascii_lowercase();
+    let last = word[word.len() - 1].to_ascii_lowercase();
+    let length = u16::try_from(word.len() % 64).expect("six bits");
+    (u16::from(first) << 6) | ((u16::from(last) ^ (length * 17)) & 63)
+}
+
+fn visit_words(text: &str, mut visit: impl FnMut(usize, usize, u16)) {
     if text.is_ascii() {
         let mut start = 0;
         for (end, b) in text.bytes().enumerate() {
             if !b.is_ascii_alphanumeric() {
                 if end > start {
-                    visit(start, end, text.as_bytes()[start].to_ascii_lowercase());
+                    visit(start, end, ascii_key(&text.as_bytes()[start..end]));
                 }
                 start = end + 1;
             }
         }
         if start < text.len() {
-            visit(
-                start,
-                text.len(),
-                text.as_bytes()[start].to_ascii_lowercase(),
-            );
+            visit(start, text.len(), ascii_key(&text.as_bytes()[start..]));
         }
     } else {
         for r in token_ranges(text) {
             let term = &text[r.clone()];
-            let initial = if term.is_ascii() {
-                term.as_bytes()[0].to_ascii_lowercase()
+            let key = if term.is_ascii() {
+                ascii_key(term.as_bytes())
             } else {
                 0
             };
-            visit(r.start, r.end, initial);
+            visit(r.start, r.end, key);
         }
     }
 }
@@ -288,18 +291,16 @@ impl<'a> Bm25<'a> {
             .map(|word| (Cow::<str>::Owned(word), Vec::new()))
             .collect();
         let mut lengths = vec![0.; passages.len()];
-        // ASCII case folding preserves length. Filter impossible lookups
-        // by initial and length before folding millions of source bytes.
-        // Length collisions still go through exact string comparison.
-        let mut lengths_by_initial = [0u64; 128];
+        // A collision still goes through exact string comparison.
+        let mut possible = [false; 128 * 64];
         for term in postings.keys().filter(|term| term.is_ascii()) {
-            lengths_by_initial[usize::from(term.as_bytes()[0])] |= 1 << (term.len() % 64);
+            possible[usize::from(ascii_key(term.as_bytes()))] = true;
         }
         let mut word = String::new();
         for (i, text) in passages.iter().enumerate() {
-            let mut record = |start: usize, end: usize, initial: u8| {
-                if initial != 0 {
-                    if lengths_by_initial[usize::from(initial)] & (1 << ((end - start) % 64)) == 0 {
+            let mut record = |start: usize, end: usize, key: u16| {
+                if key != 0 {
+                    if !possible[usize::from(key)] {
                         return;
                     }
                     word.clear();
@@ -319,24 +320,24 @@ impl<'a> Bm25<'a> {
             if let Some(slot) = spans.get(base + i) {
                 let words = slot.get_or_init(|| {
                     let mut words = Vec::new();
-                    visit_words(text, |start, end, initial| {
+                    visit_words(text, |start, end, key| {
                         words.push((
                             u16::try_from(start).expect("section offset"),
                             u16::try_from(end).expect("section end"),
-                            initial,
+                            key,
                         ));
                     });
                     words.into_boxed_slice()
                 });
                 lengths[i] = words.len() as f64;
-                for &(start, end, initial) in words {
-                    record(usize::from(start), usize::from(end), initial);
+                for &(start, end, key) in words {
+                    record(usize::from(start), usize::from(end), key);
                 }
             } else {
                 let mut count = 0_u32;
-                visit_words(text, |start, end, initial| {
+                visit_words(text, |start, end, key| {
                     count += 1;
-                    record(start, end, initial);
+                    record(start, end, key);
                 });
                 lengths[i] = f64::from(count);
             }
@@ -473,6 +474,7 @@ mod tests {
             "  ;;car\nCAR",
             "one-12/TWO",
             "CAR\0car",
+            "\u{212A}elvin kelvin KELVIN curb cor car",
         ];
         let counts = docs.map(|text| counts(tokenize(text)));
         let query = "Car 車庫 猫 ΟΔΟΣ İSTANBUL";
@@ -482,7 +484,19 @@ mod tests {
         );
         let slots = docs.map(|_| WordSpans::new());
         let spans = slots.each_ref();
-        for q in [query, "7 TWO", "car", "車庫", "İSTANBUL"] {
+        for q in [
+            query,
+            "7 TWO",
+            "car",
+            "車庫",
+            "İSTANBUL",
+            "kelvin",
+            "\u{212A}elvin",
+        ] {
+            assert_eq!(
+                Bm25::neighborhood(q, &docs, &spans).unwrap(),
+                Bm25::new(&counts).rank(q)
+            );
             assert_eq!(
                 Bm25::neighborhood(q, &docs, &spans).unwrap(),
                 Bm25::neighborhood(q, &docs, &[]).unwrap()

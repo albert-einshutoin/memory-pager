@@ -293,7 +293,9 @@ impl Probe<'_> {
         if base != 0 {
             self.groups.sort_by_key(|&(_, score)| score);
         }
-        for i in 0..self.groups.len() {
+        let groups = self.groups.len();
+        let rank_next = groups > 1 && base + STRIPE < self.index.hashes.len();
+        for i in 0..groups {
             let group = self.groups[i].0;
             let id = base / STRIPE * per_stripe + group[0] / per_page;
             let page = if let Some(page) = shared.and_then(|p| p.get(id)) {
@@ -309,17 +311,37 @@ impl Probe<'_> {
             for &key in group {
                 let start = key % per_page * width;
                 let column = &page[start..start + width];
-                score = score.min(column.iter().map(|b| b.count_ones()).sum());
+                if rank_next {
+                    score = score.min(column.iter().map(|b| b.count_ones()).sum());
+                }
                 for (dst, src) in bits.iter_mut().zip(column) {
                     *dst &= src;
                 }
             }
             self.groups[i].1 = score;
-            if bits.iter().all(|&b| b == 0) {
+            if i + 1 < groups && empty_bitmap(&bits) {
                 break;
             }
         }
         Ok(bits)
+    }
+}
+
+fn empty_bitmap(bits: &[u8]) -> bool {
+    let (words, tail) = bits.as_chunks::<16>();
+    words.iter().all(|word| *word == [0; 16]) && tail.iter().all(|&b| b == 0)
+}
+
+#[test]
+fn empty_bitmap_checks_every_bit_in_short_and_full_stripes() {
+    for width in [1, 15, 16, 17, STRIPE / 8] {
+        let mut bits = vec![0; width];
+        assert!(empty_bitmap(&bits));
+        for i in 0..width {
+            bits[i] = 1 << (i % 8);
+            assert!(!empty_bitmap(&bits));
+            bits[i] = 0;
+        }
     }
 }
 
