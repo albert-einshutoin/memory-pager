@@ -5,7 +5,7 @@ use super::{
     position, regular, to_hex,
 };
 use super::{Prefetch, pages, qzi::Hints, timing};
-use crate::lexical::{Bm25, WordSpans, tokenize};
+use crate::lexical::{Bm25, WordFilter, WordSpans, tokenize, visit_words};
 use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
 use serde::Serialize;
 use std::io::{BufWriter, Read, Write};
@@ -28,6 +28,9 @@ const PAGE: usize = 8192;
 const _: () = assert!(PAGE.is_multiple_of(BATCH));
 const WIDTH: usize = MAX_PASSAGE_BYTES;
 const SECTIONS_PER_BLOCK: usize = BLOCK.div_ceil(STEP);
+// A block can start partway through a grid stride. Each stride has
+// exactly one primary start and at most one interior, text-aligned start.
+const PASSAGES_PER_BLOCK: usize = 2 * (1 + BLOCK.div_ceil(STEP));
 const _: () = assert!(6 * WIDTH <= u16::MAX as usize);
 
 #[derive(Debug, Serialize)]
@@ -327,6 +330,7 @@ pub struct SemanticIndex<'a> {
     routes: Option<Routes>,
     edges: Vec<OnceLock<Edges>>,
     section_words: Vec<WordSpans>,
+    passage_words: Vec<WordSpans>,
 }
 
 const LEVELS: [f32; 4] = [-3., -1., 1., 3.];
@@ -470,6 +474,7 @@ impl<'a> SemanticIndex<'a> {
         Ok(Self {
             header: header(&archive, model)?,
             section_words: Vec::new(),
+            passage_words: Vec::new(),
             edges: {
                 let count = super::blocks(archive.source_bytes())?;
                 if count > 1 && count * (WIDTH + 2 * CONTEXT) <= 4 << 20 {
@@ -971,6 +976,7 @@ impl<'a> SemanticIndex<'a> {
         let start = Instant::now();
         let mut texts = Vec::new();
         let mut ranges = Vec::new();
+        let mut spans = Vec::new();
         let mut relevance = Vec::new();
         let count = rows(position(self.archive.source_bytes())?);
         let mut shortlist = Vec::new();
@@ -1002,13 +1008,16 @@ impl<'a> SemanticIndex<'a> {
                 }
                 relevance.push(BM25_WEIGHT * support.unwrap_or(0.));
                 texts.push(passage);
+                if !self.passage_words.is_empty() {
+                    spans.push(&self.passage_words[passage_slot(block, offset)]);
+                }
                 let line_start = offset == 0 || bytes[at - 1] == b'\n';
                 ranges.push((base + start + skip, body, offset + trim, line_start));
             }
         }
         let words = tokenize(query).collect::<Vec<_>>();
         let mut lexical = vec![0.; texts.len()];
-        let mut local = Bm25::neighborhood(query, &texts, &[])?;
+        let mut local = Bm25::neighborhood(query, &texts, &spans)?;
         for (i, score) in &mut local {
             lexical[*i] = *score;
             *score = *score * BM25_WEIGHT + relevance[*i];
@@ -1017,10 +1026,7 @@ impl<'a> SemanticIndex<'a> {
             }
             relevance[*i] = *score;
         }
-        local.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        shortlist.extend(local.into_iter().take(LOCAL).map(|(i, _)| i));
-        shortlist.sort_unstable();
-        shortlist.dedup();
+        add_local_passages(&mut shortlist, local);
         let selected: Vec<_> = shortlist.iter().map(|&i| texts[i]).collect();
         let mut ranked = Vec::new();
         steps.passages_us = start.elapsed().as_micros();
@@ -1028,11 +1034,11 @@ impl<'a> SemanticIndex<'a> {
         let start = Instant::now();
         let vectors = documents(self.model, &selected)?;
         steps.documents_us = start.elapsed().as_micros();
+        let overlap = Overlap::new(&words);
         for (i, vector) in shortlist.into_iter().zip(vectors) {
             let cosine = embed::cosine(q, &vector);
             if cosine > 0. {
-                let score =
-                    f64::from(cosine) + relevance[i] + overlap(&words, texts[i], ranges[i].3);
+                let score = f64::from(cosine) + relevance[i] + overlap.score(texts[i], ranges[i].3);
                 ranked.push((i, score, cosine));
             }
         }
@@ -1063,6 +1069,13 @@ impl<'a> SemanticIndex<'a> {
         }
         Ok((hits, steps))
     }
+}
+
+fn add_local_passages(shortlist: &mut Vec<usize>, mut local: Vec<(usize, f64)>) {
+    local.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    shortlist.extend(local.into_iter().take(LOCAL).map(|(i, _)| i));
+    shortlist.sort_unstable();
+    shortlist.dedup();
 }
 
 #[test]
@@ -1216,6 +1229,32 @@ fn strides(block: usize, count: usize, stop: usize) -> impl Iterator<Item = Rang
                 .min(block + BLOCK)
                 .min(stop)
     })
+}
+
+// Use the untrimmed start. UTF-8 trimming and line alignment are fixed
+// by the verified bytes, independent of which other blocks were selected.
+fn passage_slot(block: usize, offset: usize) -> usize {
+    let stride = offset / STEP - block / STEP;
+    let interior = offset != block && !offset.is_multiple_of(STEP);
+    block / BLOCK * PASSAGES_PER_BLOCK + 2 * stride + usize::from(interior)
+}
+
+#[test]
+fn passage_slots_are_unique_at_grid_block_and_line_cuts() {
+    let size = 4 * BLOCK + 107;
+    let mut slots = HashSet::new();
+    for block in (0..size).step_by(BLOCK) {
+        let base = block.saturating_sub(CONTEXT);
+        let mut bytes = vec![b'a'; size.min(block + BLOCK + WIDTH + CONTEXT) - base];
+        for i in (21..bytes.len()).step_by(103) {
+            bytes[i] = b'\n';
+        }
+        for offset in passage_starts(block, rows(size), &bytes, &[], None) {
+            let slot = passage_slot(block, offset);
+            assert!(slot < (block / BLOCK + 1) * PASSAGES_PER_BLOCK);
+            assert!(slots.insert(slot), "{block} {offset}");
+        }
+    }
 }
 
 fn passage_starts(
@@ -1743,22 +1782,87 @@ fn aligned(bytes: &[u8], stride: usize) -> Option<usize> {
     }
 }
 
-// Count distinct terms and consecutive pairs once. Early terms in a
-// paragraph often name its subject rather than incidental references.
-fn overlap(query: &[String], passage: &str, line_start: bool) -> f64 {
-    let words = tokenize(passage).collect::<Vec<_>>();
-    let mut terms = HashSet::new();
-    let mut pairs = HashSet::new();
-    for word in query.iter().filter(|t| t.len() >= 3) {
-        if words.contains(word) {
-            terms.insert(word);
+// Only query terms can earn overlap credit. Keep the position of every
+// token, including rejected words, for adjacency and the opening bonus.
+struct Overlap<'a> {
+    words: HashSet<&'a str>,
+    pairs: HashSet<(&'a str, &'a str)>,
+    filter: WordFilter,
+}
+
+impl<'a> Overlap<'a> {
+    fn new(query: &'a [String]) -> Self {
+        let pairs = query
+            .windows(2)
+            .filter(|t| t[0].len() + t[1].len() >= 6)
+            .map(|t| (t[0].as_str(), t[1].as_str()))
+            .collect();
+        Self {
+            words: query.iter().map(String::as_str).collect(),
+            pairs,
+            filter: WordFilter::new(query.iter().map(String::as_str)),
         }
     }
-    for pair in query.windows(2) {
-        if pair[0].len() + pair[1].len() >= 6 && words.windows(2).any(|w| w == pair) {
-            pairs.insert(pair);
+
+    fn score(&self, passage: &str, line_start: bool) -> f64 {
+        let mut terms = HashSet::new();
+        let mut pairs = HashSet::new();
+        let mut previous = None;
+        let mut position = 0;
+        let mut subject = false;
+        visit_words(passage, |start, end, key| {
+            position += 1;
+            let last = previous.take();
+            if !self.filter.allows(key) {
+                return;
+            }
+            let folded = passage[start..end].to_lowercase();
+            if let Some(&word) = self.words.get(folded.as_str()) {
+                if word.len() >= 3 {
+                    terms.insert(word);
+                    subject |= line_start && position <= 4;
+                }
+                if let Some(prev) = last
+                    && self.pairs.contains(&(prev, word))
+                {
+                    pairs.insert((prev, word));
+                }
+                previous = Some(word);
+            }
+        });
+        0.05 * terms.len() as f64 + 0.11 * pairs.len() as f64 + if subject { 0.22 } else { 0. }
+    }
+}
+
+#[test]
+fn overlap_preserves_distinct_pairs_and_opening_positions() {
+    let query = tokenize("river of tea river of tea 車庫 kelvin İ").collect::<Vec<_>>();
+    let scorer = Overlap::new(&query);
+    for text in [
+        "River of tea river of tea",
+        "other unrelated text RIVER",
+        "one two three four river",
+        "river unrelated of",
+        "river radar of",
+        "車庫 \u{212A}elvin İ",
+        "İ 車庫",
+        "",
+    ] {
+        let words = tokenize(text).collect::<Vec<_>>();
+        let terms: HashSet<_> = query
+            .iter()
+            .filter(|s| s.len() >= 3 && words.contains(s))
+            .collect();
+        let pairs: HashSet<_> = query
+            .windows(2)
+            .filter(|p| p[0].len() + p[1].len() >= 6 && words.windows(2).any(|w| w == *p))
+            .collect();
+        for opening in [false, true] {
+            let subject = opening && words.iter().take(4).any(|w| terms.contains(w));
+            let expected = 0.05 * terms.len() as f64
+                + 0.11 * pairs.len() as f64
+                + if subject { 0.22 } else { 0. };
+            assert_eq!(scorer.score(text, opening).to_bits(), expected.to_bits());
         }
     }
-    let subject = line_start && words.iter().take(4).any(|w| terms.contains(w));
-    0.05 * terms.len() as f64 + 0.11 * pairs.len() as f64 + if subject { 0.22 } else { 0. }
 }

@@ -159,7 +159,25 @@ fn ascii_key(word: &[u8]) -> u16 {
     (u16::from(first) << 6) | ((u16::from(last) ^ (length * 17)) & 63)
 }
 
-fn visit_words(text: &str, mut visit: impl FnMut(usize, usize, u16)) {
+// A key can only reject an ASCII word. Unicode and hash collisions still
+// go through full case folding and exact comparison.
+pub(crate) struct WordFilter([bool; 128 * 64]);
+
+impl WordFilter {
+    pub(crate) fn new<'a>(terms: impl Iterator<Item = &'a str>) -> Self {
+        let mut keys = [false; 128 * 64];
+        for term in terms.filter(|s| !s.is_empty() && s.is_ascii()) {
+            keys[usize::from(ascii_key(term.as_bytes()))] = true;
+        }
+        Self(keys)
+    }
+
+    pub(crate) fn allows(&self, key: u16) -> bool {
+        key == 0 || self.0[usize::from(key)]
+    }
+}
+
+pub(crate) fn visit_words(text: &str, mut visit: impl FnMut(usize, usize, u16)) {
     if text.is_ascii() {
         let mut start = 0;
         for (end, b) in text.bytes().enumerate() {
@@ -291,16 +309,12 @@ impl<'a> Bm25<'a> {
             .map(|word| (Cow::<str>::Owned(word), Vec::new()))
             .collect();
         let mut lengths = vec![0.; passages.len()];
-        // A collision still goes through exact string comparison.
-        let mut possible = [false; 128 * 64];
-        for term in postings.keys().filter(|term| term.is_ascii()) {
-            possible[usize::from(ascii_key(term.as_bytes()))] = true;
-        }
+        let filter = WordFilter::new(postings.keys().map(AsRef::as_ref));
         let mut word = String::new();
         for (i, text) in passages.iter().enumerate() {
             let mut record = |start: usize, end: usize, key: u16| {
                 if key != 0 {
-                    if !possible[usize::from(key)] {
+                    if !filter.allows(key) {
                         return;
                     }
                     word.clear();
