@@ -54,7 +54,7 @@ struct Manifest {
 /// An open snapshot. Only index and QZT metadata stay resident.
 pub struct Archive {
     source: QztFileReader<Source>,
-    worker_limit: usize,
+    chunk_peak: usize,
 
     index: Index,
     manifest: Manifest,
@@ -391,7 +391,7 @@ impl Archive {
         let index = Index::open(dir, count, &manifest.format, manifest.hashes)?;
         Ok(Self {
             source,
-            worker_limit: decode::worker_limit(position(peak)?),
+            chunk_peak: position(peak)?,
             index,
             manifest,
             digest,

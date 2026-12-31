@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 /// Tokenizer identity recorded in the index.
 pub const TOKENIZER: &str = "unicode-cjk-pairs-id-v3";
@@ -22,6 +23,10 @@ pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 fn token_slices(text: &str) -> impl Iterator<Item = &str> {
+    token_ranges(text).map(|range| &text[range])
+}
+
+fn token_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     let mut chars = text.char_indices().peekable();
     std::iter::from_fn(move || {
         loop {
@@ -31,7 +36,7 @@ fn token_slices(text: &str) -> impl Iterator<Item = &str> {
             }
             if cjk(c) {
                 if let Some(&(_, next)) = chars.peek().filter(|(_, n)| cjk(*n)) {
-                    return Some(&text[start..start + c.len_utf8() + next.len_utf8()]);
+                    return Some(start..start + c.len_utf8() + next.len_utf8());
                 }
                 if text[..start].ends_with(cjk) {
                     continue;
@@ -43,7 +48,7 @@ fn token_slices(text: &str) -> impl Iterator<Item = &str> {
                 {}
             }
             let end = chars.peek().map_or(text.len(), |(i, _)| *i);
-            return Some(&text[start..end]);
+            return Some(start..end);
         }
     })
 }
@@ -143,6 +148,41 @@ pub struct Bm25<'a> {
     avg_len: f64,
 }
 
+// Only the boundaries of words in a fixed, verified section survive a
+// query. Keep Unicode terms on the full case-folding path (initial 0).
+pub(crate) type WordSpans = OnceLock<Box<[(u16, u16, u8)]>>;
+
+fn visit_words(text: &str, mut visit: impl FnMut(usize, usize, u8)) {
+    if text.is_ascii() {
+        let mut start = 0;
+        for (end, b) in text.bytes().enumerate() {
+            if !b.is_ascii_alphanumeric() {
+                if end > start {
+                    visit(start, end, text.as_bytes()[start].to_ascii_lowercase());
+                }
+                start = end + 1;
+            }
+        }
+        if start < text.len() {
+            visit(
+                start,
+                text.len(),
+                text.as_bytes()[start].to_ascii_lowercase(),
+            );
+        }
+    } else {
+        for r in token_ranges(text) {
+            let term = &text[r.clone()];
+            let initial = if term.is_ascii() {
+                term.as_bytes()[0].to_ascii_lowercase()
+            } else {
+                0
+            };
+            visit(r.start, r.end, initial);
+        }
+    }
+}
+
 impl<'a> Bm25<'a> {
     /// Builds postings borrowing the collection's term strings.
     pub fn new(passages: impl IntoIterator<Item = &'a BTreeMap<String, u32>>) -> Self {
@@ -189,7 +229,17 @@ impl<'a> Bm25<'a> {
 
     // One question over a bounded, transient neighborhood. Preserve full
     // document lengths for BM25 without indexing unrelated vocabulary.
-    pub(crate) fn neighborhood(query: &str, passages: &[&str]) -> crate::Result<Vec<(usize, f64)>> {
+    pub(crate) fn neighborhood(
+        query: &str,
+        passages: &[&str],
+        spans: &[&WordSpans],
+    ) -> crate::Result<Vec<(usize, f64)>> {
+        if !spans.is_empty()
+            && (spans.len() != passages.len()
+                || passages.iter().any(|s| s.len() > usize::from(u16::MAX)))
+        {
+            return Err(crate::Error::Invalid("invalid section token bounds".into()));
+        }
         // Token counting dominates large neighborhoods. Keep small batches
         // inline and merge contiguous shards in order before computing IDF.
         let bytes: usize = passages.iter().map(|text| text.len()).sum();
@@ -207,12 +257,12 @@ impl<'a> Bm25<'a> {
                 jobs.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
-                            Self::neighborhood_counts(query, part, (i + 1) * width)
+                            Self::neighborhood_counts(query, part, (i + 1) * width, spans)
                         })
                         .map_err(crate::error::io_at("neighborhood scorer"))?,
                 );
             }
-            let mut counts = Self::neighborhood_counts(query, first, 0);
+            let mut counts = Self::neighborhood_counts(query, first, 0, spans);
             for job in jobs {
                 let shard = job
                     .join()
@@ -228,7 +278,12 @@ impl<'a> Bm25<'a> {
         Ok(counts.words(query))
     }
 
-    fn neighborhood_counts(query: &str, passages: &[&str], base: usize) -> Self {
+    fn neighborhood_counts(
+        query: &str,
+        passages: &[&str],
+        base: usize,
+        spans: &[&WordSpans],
+    ) -> Self {
         let mut postings: HashMap<_, Vec<(usize, u32)>> = tokenize(query)
             .map(|word| (Cow::<str>::Owned(word), Vec::new()))
             .collect();
@@ -242,19 +297,16 @@ impl<'a> Bm25<'a> {
         }
         let mut word = String::new();
         for (i, text) in passages.iter().enumerate() {
-            let mut count = 0_u32;
-            let mut record = |term: &str| {
-                count += 1;
-                if term.is_ascii() {
-                    let first = usize::from(term.as_bytes()[0].to_ascii_lowercase());
-                    if lengths_by_initial[first] & (1 << (term.len() % 64)) == 0 {
+            let mut record = |start: usize, end: usize, initial: u8| {
+                if initial != 0 {
+                    if lengths_by_initial[usize::from(initial)] & (1 << ((end - start) % 64)) == 0 {
                         return;
                     }
                     word.clear();
-                    word.push_str(term);
+                    word.push_str(&text[start..end]);
                     word.make_ascii_lowercase();
                 } else {
-                    word = term.to_lowercase();
+                    word = text[start..end].to_lowercase();
                 }
                 if let Some(list) = postings.get_mut(word.as_str()) {
                     if let Some((_, n)) = list.last_mut().filter(|(row, _)| *row == base + i) {
@@ -264,24 +316,30 @@ impl<'a> Bm25<'a> {
                     }
                 }
             };
-            if text.is_ascii() {
-                let bytes = text.as_bytes();
-                let mut start = 0;
-                for (end, b) in bytes.iter().enumerate() {
-                    if !b.is_ascii_alphanumeric() {
-                        if end > start {
-                            record(&text[start..end]);
-                        }
-                        start = end + 1;
-                    }
-                }
-                if start < bytes.len() {
-                    record(&text[start..]);
+            if let Some(slot) = spans.get(base + i) {
+                let words = slot.get_or_init(|| {
+                    let mut words = Vec::new();
+                    visit_words(text, |start, end, initial| {
+                        words.push((
+                            u16::try_from(start).expect("section offset"),
+                            u16::try_from(end).expect("section end"),
+                            initial,
+                        ));
+                    });
+                    words.into_boxed_slice()
+                });
+                lengths[i] = words.len() as f64;
+                for &(start, end, initial) in words {
+                    record(usize::from(start), usize::from(end), initial);
                 }
             } else {
-                token_slices(text).for_each(record);
+                let mut count = 0_u32;
+                visit_words(text, |start, end, initial| {
+                    count += 1;
+                    record(start, end, initial);
+                });
+                lengths[i] = f64::from(count);
             }
-            lengths[i] = f64::from(count);
         }
         Self {
             postings,
@@ -419,9 +477,18 @@ mod tests {
         let counts = docs.map(|text| counts(tokenize(text)));
         let query = "Car 車庫 猫 ΟΔΟΣ İSTANBUL";
         assert_eq!(
-            Bm25::neighborhood(query, &docs).unwrap(),
+            Bm25::neighborhood(query, &docs, &[]).unwrap(),
             Bm25::new(&counts).rank(query)
         );
+        let slots = docs.map(|_| WordSpans::new());
+        let spans = slots.each_ref();
+        for q in [query, "7 TWO", "car", "車庫", "İSTANBUL"] {
+            assert_eq!(
+                Bm25::neighborhood(q, &docs, &spans).unwrap(),
+                Bm25::neighborhood(q, &docs, &[]).unwrap()
+            );
+        }
+        assert!(Bm25::neighborhood(query, &docs, &spans[1..]).is_err());
     }
 
     #[test]
@@ -439,7 +506,7 @@ mod tests {
         let query = "COBALT 車庫 İstanbul";
         let counts: Vec<_> = docs.iter().map(|text| counts(tokenize(text))).collect();
         assert_eq!(
-            Bm25::neighborhood(query, &docs).unwrap(),
+            Bm25::neighborhood(query, &docs, &[]).unwrap(),
             Bm25::new(&counts).rank(query)
         );
     }

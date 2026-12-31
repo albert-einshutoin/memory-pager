@@ -15,7 +15,7 @@ const MIN_CANDIDATES: usize = 32;
 const MAX_WORKERS: usize = 4;
 const PARALLEL_PAYLOAD: usize = 48 << 20;
 
-// pre.9 holds compressed input, a decoded chunk and the range output.
+// QZT holds compressed input, a decoded chunk and the range output.
 // A multi-chunk job can also retain less than a block of earlier output
 // and its last decoded chunk. Decoder scratch and the caller are separate.
 pub(super) fn worker_limit(peak: usize) -> usize {
@@ -31,7 +31,7 @@ fn wide_chunks_limit_parallel_payloads() {
 }
 
 impl Archive {
-    // pre.9 exposes the validated chunk table. Keep decoding and payload
+    // QZT exposes the validated chunk table. Keep decoding and payload
     // verification inside QZT, even when we need only part of a chunk.
     pub(super) fn chunk(&self, pos: usize) -> Result<Range<usize>> {
         let chunks = &self.source.skeleton_details().chunk_entries;
@@ -103,7 +103,7 @@ impl Reads<'_> {
         // Only budget extra threads when the OS reports spare parallelism.
         let limit = match prefetch {
             Prefetch::Off => 1,
-            Prefetch::Literal => archive.worker_limit,
+            Prefetch::Literal => worker_limit(archive.chunk_peak),
         };
         let workers = if limit > 1 && offsets.len() >= MIN_CANDIDATES {
             thread::available_parallelism().map_or(1, |n| n.get().min(limit))
@@ -203,11 +203,37 @@ pub(super) struct DecodeTiming {
     lanes: Vec<timing::Lane>,
     jobs: usize,
     workers: usize,
+    planned_payload_bytes: usize,
     parallel_us: u128,
     decoder_sum_us: u128,
     slowest_job_us: u128,
     join_us: u128,
     verify_us: u128,
+}
+
+// At most one job is in flight per lane. Charging the largest simultaneous
+// jobs covers every schedule, even if the slowest decoder finishes last.
+fn decoder_budget(costs: impl Iterator<Item = usize>, lanes: usize) -> (usize, usize) {
+    let mut total = 0;
+    let mut workers = 0;
+    for cost in costs.take(lanes.min(8)) {
+        if workers > 0 && total + cost > PARALLEL_PAYLOAD {
+            break;
+        }
+        total += cost;
+        workers += 1;
+    }
+    (workers, total)
+}
+
+#[test]
+fn semantic_lanes_charge_the_largest_simultaneous_payloads() {
+    let mib = 1 << 20;
+    let plan = |costs: &[usize], lanes| decoder_budget(costs.iter().map(|n| n * mib), lanes);
+    assert_eq!(plan(&[6; 12], 12), (8, 48 * mib));
+    assert_eq!(plan(&[25, 16, 8, 1], 8), (2, 41 * mib));
+    assert_eq!(plan(&[6; 8], 2), (2, 12 * mib));
+    assert_eq!(plan(&[50, 1], 8), (1, 50 * mib));
 }
 
 // A semantic query knows the exact verification set. Keep only requested
@@ -221,22 +247,41 @@ pub(super) fn neighborhood(
     if offsets.is_empty() {
         return Ok((Vec::new(), Work::default()));
     }
-    let mut jobs = ranges(archive, offsets, 0)?;
-    jobs.sort_unstable_by_key(|r| std::cmp::Reverse(r.len()));
-    for span in &mut jobs {
-        trim_to_blocks(span, offsets)?;
+    let chunks = &archive.source.skeleton_details().chunk_entries;
+    let mut lanes = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    // Small chunks finish quickly. Extra threads cost more to start than
+    // they save when the whole request fits in a few MiB.
+    let mut decoded = 0;
+    let mut jobs = Vec::new();
+    for mut span in ranges(archive, offsets, 0)? {
+        decoded += span.len();
+        trim_to_blocks(&mut span, offsets)?;
+        let n = chunks.partition_point(|c| c.logical_offset <= span.start as u64);
+        let chunk = chunks[..n]
+            .last()
+            .ok_or_else(|| Error::Invalid("missing archive chunk".into()))?;
+        let cost = if span.end as u64 <= chunk.logical_offset + chunk.uncompressed_size {
+            // A single-chunk read copies only the requested span into its
+            // output. Do not reserve a second full chunk for a short slice.
+            position(chunk.compressed_size + chunk.uncompressed_size)? + span.len()
+        } else {
+            // A crossing read can hold two decoded chunks. Charge the
+            // conservative whole-range estimate used by literal search.
+            archive.chunk_peak + 2 * BLOCK
+        };
+        jobs.push((cost, span));
     }
+    jobs.sort_unstable_by_key(|&(cost, _)| std::cmp::Reverse(cost));
+    lanes = lanes.min(decoded.div_ceil(1 << 20));
     let next = AtomicUsize::new(0);
     timing.jobs = jobs.len();
-    timing.workers = thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(archive.worker_limit)
-        .min(jobs.len());
+    (timing.workers, timing.planned_payload_bytes) =
+        decoder_budget(jobs.iter().map(|job| job.0), lanes);
     let run = || -> Result<_> {
         let mut pieces = Vec::new();
         let mut work = Work::default();
         let (mut active, mut largest) = (0, 0);
-        while let Some(range) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+        while let Some((_, range)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
             let now = Instant::now();
             let report = archive.decode(range)?;
             let elapsed = now.elapsed().as_micros();

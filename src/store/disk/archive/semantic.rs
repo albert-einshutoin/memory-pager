@@ -5,7 +5,7 @@ use super::{
     position, regular, to_hex,
 };
 use super::{Prefetch, pages, qzi::Hints, timing};
-use crate::lexical::{Bm25, tokenize};
+use crate::lexical::{Bm25, WordSpans, tokenize};
 use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
 use serde::Serialize;
 use std::io::{BufWriter, Read, Write};
@@ -27,6 +27,8 @@ const BATCH: usize = 512;
 const PAGE: usize = 8192;
 const _: () = assert!(PAGE.is_multiple_of(BATCH));
 const WIDTH: usize = MAX_PASSAGE_BYTES;
+const SECTIONS_PER_BLOCK: usize = BLOCK.div_ceil(STEP);
+const _: () = assert!(6 * WIDTH <= u16::MAX as usize);
 
 #[derive(Debug, Serialize)]
 pub struct SemanticReceipt {
@@ -324,6 +326,7 @@ pub struct SemanticIndex<'a> {
     qzi: Option<Hints>,
     routes: Option<Routes>,
     edges: Vec<OnceLock<Edges>>,
+    section_words: Vec<WordSpans>,
 }
 
 const LEVELS: [f32; 4] = [-3., -1., 1., 3.];
@@ -442,6 +445,7 @@ impl<'a> SemanticIndex<'a> {
         let archive = Archive::open(dir, Some(catalog))?;
         Ok(Self {
             header: header(&archive, model)?,
+            section_words: Vec::new(),
             edges: {
                 let count = super::blocks(archive.source_bytes())?;
                 if count > 1 && count * (WIDTH + 2 * CONTEXT) <= 4 << 20 {
@@ -546,7 +550,7 @@ impl<'a> SemanticIndex<'a> {
         let n = peaks.len();
         let lanes = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4)
+            .min(if count <= 4 * PAGE { 2 } else { 4 })
             .min(count.div_ceil(PAGE));
         let selection = self.routes.as_ref().map(|routes| {
             let (ids, read) = routes.select(query);
@@ -937,7 +941,7 @@ impl<'a> SemanticIndex<'a> {
         let sections = self
             .routes
             .as_ref()
-            .map(|_| section_scores(query, blocks, pages))
+            .map(|_| section_scores(query, blocks, pages, &self.section_words))
             .transpose()?;
         steps.sections_us = start.elapsed().as_micros();
         let start = Instant::now();
@@ -980,7 +984,7 @@ impl<'a> SemanticIndex<'a> {
         }
         let words = tokenize(query).collect::<Vec<_>>();
         let mut lexical = vec![0.; texts.len()];
-        let mut local = Bm25::neighborhood(query, &texts)?;
+        let mut local = Bm25::neighborhood(query, &texts, &[])?;
         for (i, score) in &mut local {
             lexical[*i] = *score;
             *score = *score * BM25_WEIGHT + relevance[*i];
@@ -1122,10 +1126,13 @@ fn section_scores(
     query: &str,
     blocks: &[usize],
     pages: &[Vec<u8>],
+    cache: &[WordSpans],
 ) -> Result<Vec<(Range<usize>, f64)>> {
     let mut spans = Vec::new();
     let mut bodies = Vec::new();
+    let mut words = Vec::new();
     for (&block, bytes) in blocks.iter().zip(pages) {
+        let mut slot = block / BLOCK * SECTIONS_PER_BLOCK;
         let base = block.saturating_sub(CONTEXT);
         let mut start = block - base;
         let stop = bytes.len().min(start + BLOCK);
@@ -1149,7 +1156,13 @@ fn section_scores(
             if !part.trim().is_empty() {
                 spans.push(base + start..base + end);
                 bodies.push(part);
+                // Block verification precedes every lookup. Bind each
+                // slot to its source section, independent of query order.
+                if !cache.is_empty() {
+                    words.push(&cache[slot]);
+                }
             }
+            slot += 1;
             left = if boundary.is_some() {
                 end
             } else {
@@ -1158,7 +1171,7 @@ fn section_scores(
             start = end;
         }
     }
-    let mut best = Bm25::neighborhood(query, &bodies)?;
+    let mut best = Bm25::neighborhood(query, &bodies, &words)?;
     best.truncate(LOCAL);
     best.sort_unstable_by_key(|(i, _)| *i);
     Ok(best
@@ -1273,6 +1286,7 @@ fn section_scores_use_verified_source_coordinates() {
         "cobalt",
         &[BLOCK, 3 * BLOCK],
         &[first, second.as_bytes().to_vec()],
+        &[],
     )
     .unwrap();
     assert_eq!(scores.len(), 1);
@@ -1283,11 +1297,27 @@ fn section_scores_use_verified_source_coordinates() {
 }
 
 #[test]
+fn section_positions_follow_source_blocks_across_queries() {
+    let first = "cobalt δέλτα\n\n".repeat(5000).into_bytes();
+    let second = "風見鶏 rose\n\n".repeat(6000).into_bytes();
+    let cache: Vec<_> = (0..2 * SECTIONS_PER_BLOCK)
+        .map(|_| OnceLock::new())
+        .collect();
+    let pages = [first, second];
+    section_scores("cobalt", &[0, BLOCK], &pages, &cache).unwrap();
+    for query in ["風見鶏", "ROSE"] {
+        let score = |slots| section_scores(query, &[BLOCK], &pages[1..], slots).unwrap();
+        let fresh = score(&[]);
+        assert!(!fresh.is_empty());
+        assert_eq!(score(&cache), fresh);
+    }
+}
+#[test]
 fn lexical_evidence_survives_section_and_block_cuts() {
     for cut in [4 * WIDTH, BLOCK] {
         let mut raw = vec![b' '; BLOCK + WIDTH + CONTEXT];
         raw[cut - 3..cut + 3].copy_from_slice(b"cobalt");
-        let scores = section_scores("cobalt", &[0], &[raw]).unwrap();
+        let scores = section_scores("cobalt", &[0], &[raw], &[]).unwrap();
         assert!(section_at(&scores, cut - 1).is_some(), "before {cut}");
         if cut < BLOCK {
             assert!(section_at(&scores, cut).is_some(), "after {cut}");
@@ -1295,7 +1325,7 @@ fn lexical_evidence_survives_section_and_block_cuts() {
     }
     let mut next = vec![b' '; CONTEXT + BLOCK];
     next[CONTEXT - 3..CONTEXT + 3].copy_from_slice(b"cobalt");
-    let scores = section_scores("cobalt", &[BLOCK], &[next]).unwrap();
+    let scores = section_scores("cobalt", &[BLOCK], &[next], &[]).unwrap();
     assert!(section_at(&scores, BLOCK).is_some());
 }
 
@@ -1514,10 +1544,16 @@ fn probe_terms(
     }
     let buckets = qzi.map(Hints::batch).transpose()?;
     let bitmap = index.query_pages();
-    let lanes = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(terms.len().div_ceil(8))
-        .min(4);
+    // Large indexes issue many independent, sparse reads. Use spare
+    // cores beyond the four vector lanes to overlap those waits. On
+    // small tables a late-starting worker can outlive the term queue.
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let limit = if count <= 256 {
+        2
+    } else {
+        cores.saturating_sub(4).clamp(4, 8)
+    };
+    let lanes = cores.min(terms.len().div_ceil(8)).min(limit);
     let jobs = std::sync::Mutex::new(terms.iter().zip(lists));
     let launch = timing::launch();
     let probe = || {

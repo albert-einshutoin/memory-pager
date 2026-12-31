@@ -227,6 +227,12 @@ impl SemanticIndex<'_> {
     /// Opt in to approximate selection of independently verified vector pages.
     pub fn with_routes(mut self, pin: [u8; 32]) -> Result<Self> {
         self.routes = Some(Routes::open(&self, pin)?);
+        // Cache only offsets for small snapshots. Each source section
+        // advances by at least STEP except at the end of a block.
+        if self.archive.source_bytes() <= 8 << 20 {
+            let slots = self.archive.index.hashes.len() * super::SECTIONS_PER_BLOCK;
+            self.section_words.resize_with(slots, super::WordSpans::new);
+        }
         Ok(self)
     }
 
