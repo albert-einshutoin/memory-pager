@@ -291,7 +291,8 @@ def benchmark(args, source):
         # Exact response equality above includes physical QZT work.
         limit = {"scored-replication": 637_578_619, "scored": 692_872_938}
         passed &= candidate[panel]["total_decoded_bytes"] <= limit[panel]
-        passed &= candidate["warm"]["max_ms"] < baseline["warm"]["max_ms"]
+        passed &= all(candidate["warm"][key] < baseline["warm"][key]
+                      for key in ("p99_ms", "max_ms"))
     elif args.compare_hierarchical:
         passed &= decode_gate(candidate, baseline, panel)
         passed &= all(preserves_ranks(candidate[key], baseline[key]) for key in history)
