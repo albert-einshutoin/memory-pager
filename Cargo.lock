@@ -955,6 +955,7 @@ dependencies = [
  "memchr",
  "qzt",
  "qzt-onecomp-conditions",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

@@ -1,6 +1,6 @@
 //! Decode only chunks required by the candidate bitmap. The search thread
 //! still owns block verification, optional lookahead and ordered delivery.
-use super::{Archive, BLOCK, Error, Result, Work, io_at, position};
+use super::{Archive, BLOCK, Error, Result, Work, io_at, position, timing};
 use qzt::RangeReadReport;
 use std::{
     collections::VecDeque,
@@ -200,6 +200,7 @@ fn ranges(archive: &Archive, offsets: &[usize], mut covered: usize) -> Result<Ve
 
 #[derive(Default, serde::Serialize)]
 pub(super) struct DecodeTiming {
+    lanes: Vec<timing::Lane>,
     jobs: usize,
     workers: usize,
     parallel_us: u128,
@@ -217,6 +218,9 @@ pub(super) fn neighborhood(
     offsets: &[usize],
     timing: &mut DecodeTiming,
 ) -> Result<(Vec<Vec<u8>>, Work)> {
+    if offsets.is_empty() {
+        return Ok((Vec::new(), Work::default()));
+    }
     let mut jobs = ranges(archive, offsets, 0)?;
     jobs.sort_unstable_by_key(|r| std::cmp::Reverse(r.len()));
     for span in &mut jobs {
@@ -257,16 +261,18 @@ pub(super) fn neighborhood(
     let mut pieces = Vec::new();
     let mut work = Work::default();
     let parallel = Instant::now();
+    let launch = timing::launch();
+    let worker = || timing::measure(launch, run);
     thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::new();
         for _ in 1..timing.workers {
             handles.push(
                 thread::Builder::new()
-                    .spawn_scoped(scope, run)
+                    .spawn_scoped(scope, worker)
                     .map_err(io_at("semantic decode"))?,
             );
         }
-        let here = run();
+        let here = worker();
         let wait = Instant::now();
         let others = handles
             .into_iter()
@@ -276,8 +282,9 @@ pub(super) fn neighborhood(
             timing.join_us = wait.elapsed().as_micros();
         }
         for result in std::iter::once(Ok(here)).chain(others) {
-            let (parts, stats, active, largest) =
+            let ((parts, stats, active, largest), lane) =
                 result.map_err(|_| Error::Invalid("semantic decoder failed".into()))??;
+            timing.lanes.extend(lane);
             pieces.extend(parts);
             work.decoded_bytes += stats.decoded_bytes;
             work.compressed_bytes += stats.compressed_bytes;
@@ -289,13 +296,30 @@ pub(super) fn neighborhood(
     })?;
     timing.parallel_us = parallel.elapsed().as_micros();
     let start = Instant::now();
+    let data = assemble(archive, offsets, pieces)?;
+    timing.verify_us = start.elapsed().as_micros();
+    Ok((data, work))
+}
+
+fn assemble(
+    archive: &Archive,
+    offsets: &[usize],
+    mut pieces: Vec<(usize, Vec<u8>)>,
+) -> Result<Vec<Vec<u8>>> {
     pieces.sort_unstable_by_key(|(start, _)| *start);
     let mut pieces = pieces.into_iter();
     let size = position(archive.source_bytes())?;
     let mut data = Vec::with_capacity(offsets.len());
     for &block in offsets {
         let len = BLOCK.min(size - block);
-        let mut bytes = Vec::with_capacity(len);
+        // A block wholly inside a chunk already has its own buffer.
+        // Only crossing blocks need a second allocation and copy.
+        let (at, mut bytes) = pieces
+            .next()
+            .ok_or_else(|| Error::Invalid("incomplete semantic block".into()))?;
+        if at != block || bytes.len() > len {
+            return Err(Error::Invalid("invalid semantic fragment".into()));
+        }
         while bytes.len() < len {
             let (at, part) = pieces
                 .next()
@@ -311,6 +335,5 @@ pub(super) fn neighborhood(
     if pieces.next().is_some() {
         return Err(Error::Invalid("unexpected semantic fragment".into()));
     }
-    timing.verify_us = start.elapsed().as_micros();
-    Ok((data, work))
+    Ok(data)
 }

@@ -32,6 +32,10 @@ tokenizers = { version = "0.23", optional = true, default-features = false, feat
 # LFS oid, so pins can be checked against upstream without downloading.
 sha2 = { version = "0.10", optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Already in the lockfile. Safe thread CPU clocks for opt-in search traces.
+rustix = { version = "1", features = ["time"] }
+
 [features]
 default = ["candle"]
 candle = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:sha2"]

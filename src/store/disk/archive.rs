@@ -12,6 +12,7 @@ mod pages;
 mod qzi;
 pub(super) mod recovery;
 mod semantic;
+mod timing;
 use decode::{Prefetch, Reads};
 use index::Index;
 pub use qzi::QziReceipt;
@@ -35,10 +36,7 @@ const MAX_BATCH: usize = u64::BITS as usize;
 const MAX_CANDIDATES: usize = 256;
 const MAX_RANGE: usize = 1 << 20;
 
-#[cfg(unix)]
-type Source = File;
-#[cfg(windows)]
-type Source = std::sync::Mutex<File>;
+use timing::Source;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
