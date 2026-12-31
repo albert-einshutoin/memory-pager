@@ -529,7 +529,7 @@ fn runs_only_coalesce_adjacent_selected_pages() {
         Routes::runs(&[0, 2, 3, 4, 5, 6, 9, 10]),
         [0..1, 2..6, 6..7, 9..11]
     );
-    assert!(Routes::runs(&[]).is_empty());
+    assert_eq!(Routes::runs(&[]), [] as [std::ops::Range<usize>; 0]);
 }
 
 #[test]

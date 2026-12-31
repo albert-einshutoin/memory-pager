@@ -330,7 +330,7 @@ fn check_traces(stderr: Vec<u8>) {
         if i == 2 {
             assert_eq!(lexical["terms"], 0);
             assert_eq!(lexical["workers"], 0);
-            assert!(lexical["lanes"].as_array().unwrap().is_empty());
+            assert_eq!(lexical["lanes"], serde_json::json!([]));
             continue;
         }
         assert_eq!(trace["semantic"]["decode"]["jobs"], 1);
