@@ -189,6 +189,7 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False, compare_l
         if hierarchical:
             if compare_lexical:
                 passed &= selective["total_decoded_bytes"] <= 866_716_489
+                passed &= selective["p99_ms"] < previous["p99_ms"]
             else:
                 passed &= 5 * selective["total_decoded_bytes"] <= 4 * previous["total_decoded_bytes"]
             passed &= all(selective[key] < previous[key] for key in ("median_ms", "p95_ms", "max_ms"))

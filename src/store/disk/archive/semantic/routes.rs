@@ -487,17 +487,74 @@ impl Routes {
         )
     }
 
-    pub fn load(&self, id: usize) -> Result<Page> {
-        let entry = &self.entries[id];
-        let mut frame = vec![0; entry.len];
-        self.file
-            .read_exact_at(entry.offset, &mut frame)
-            .map_err(io_at("clustered vector page"))?;
-        check_hash(&frame, entry.digest)?;
-        Ok(Page {
-            first: None,
-            bytes: frame,
-            raw_len: entry.raw_len,
-        })
+    // Only consecutive selected IDs are adjacent in the authenticated
+    // directory. Never bridge a gap or expand a query's page budget.
+    pub fn runs(ids: &[usize]) -> Vec<std::ops::Range<usize>> {
+        ids.chunk_by(|a, b| *a + 1 == *b)
+            .flat_map(|run| run.chunks(4))
+            .map(|chunk| chunk[0]..chunk[0] + chunk.len())
+            .collect()
     }
+
+    pub fn load(&self, run: std::ops::Range<usize>) -> Result<Vec<Page>> {
+        let entries = &self.entries[run];
+        let mut frame = vec![0; entries.iter().map(|e| e.len).sum()];
+        self.file
+            .read_exact_at(entries[0].offset, &mut frame)
+            .map_err(io_at("clustered vector page"))?;
+        // Peel off the suffixes and keep the original allocation for
+        // the first page (the common single-page read copies nothing).
+        let mut pages = Vec::with_capacity(entries.len());
+        for entry in entries.iter().rev() {
+            let bytes = if frame.len() == entry.len {
+                std::mem::take(&mut frame)
+            } else {
+                frame.split_off(frame.len() - entry.len)
+            };
+            check_hash(&bytes, entry.digest)?;
+            pages.push(Page {
+                first: None,
+                bytes,
+                raw_len: entry.raw_len,
+            });
+        }
+        pages.reverse();
+        Ok(pages)
+    }
+}
+
+#[test]
+fn runs_only_coalesce_adjacent_selected_pages() {
+    assert_eq!(
+        Routes::runs(&[0, 2, 3, 4, 5, 6, 9, 10]),
+        [0..1, 2..6, 6..7, 9..11]
+    );
+    assert_eq!(Routes::runs(&[]), [] as [std::ops::Range<usize>; 0]);
+}
+
+#[test]
+fn merged_read_authenticates_each_page() {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"abXYZ!").unwrap();
+    let mut routes = Routes {
+        file: Source::from(file),
+        pin: [0; 32],
+        open_bytes: 0,
+        groups: Vec::new(),
+        entries: [(0, &b"ab"[..]), (2, b"XYZ"), (5, b"!")]
+            .into_iter()
+            .map(|(offset, bytes)| Entry {
+                offset,
+                len: bytes.len(),
+                raw_len: bytes.len(),
+                digest: blake3(bytes),
+                center: Vec::new(),
+            })
+            .collect(),
+    };
+    let pages = routes.load(0..3).unwrap();
+    assert_eq!(pages[1].bytes, b"XYZ");
+    routes.entries[1].digest[0] ^= 1;
+    assert!(routes.load(0..3).is_err());
+    assert!(routes.load(2..3).is_ok());
 }

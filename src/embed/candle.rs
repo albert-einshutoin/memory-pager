@@ -12,7 +12,7 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::modernbert::{Config, ModernBert};
 use sha2::{Digest, Sha256};
-use tokenizers::{Tokenizer, TruncationParams};
+use tokenizers::{Model, Tokenizer, TruncationParams, utils::parallelism::MaybeParallelIterator};
 
 use super::registry::{CONFIG_FILE, ModelSpec, TOKENIZER_FILE, WEIGHTS_FILE};
 use super::{Embedder, EmbedderInfo, TextKind, normalize};
@@ -305,6 +305,56 @@ impl Potion {
             table: tensor.to_vec2().map_err(model_error)?,
         })
     }
+
+    // The pinned Potion tokenizer uses uncased BERT with no padding or
+    // truncation. These four separators cannot occur inside its five
+    // added tokens. Preserve full normalization for Unicode, controls and
+    // possible special tokens. WordPiece still owns all subword splitting.
+    fn ids(&self, text: &str) -> Result<Vec<u32>> {
+        let model = self.tokenizer.get_model();
+        let mut ids = Vec::new();
+        let mut folded = String::new();
+        for word in text
+            .split([' ', '\t', '\r', '\n'])
+            .filter(|s| !s.is_empty())
+        {
+            if !word.bytes().all(|b| b.is_ascii_graphic() && b != b'[') {
+                let row = self
+                    .tokenizer
+                    .encode_fast(word, false)
+                    .map_err(model_error)?;
+                ids.extend_from_slice(row.get_ids());
+                continue;
+            }
+            folded.clear();
+            folded.push_str(word);
+            folded.make_ascii_lowercase();
+            let mut rest = folded.as_str();
+            while !rest.is_empty() {
+                let len = rest
+                    .bytes()
+                    .take_while(u8::is_ascii_alphanumeric)
+                    .count()
+                    .max(1);
+                let (piece, tail) = rest.split_at(len);
+                if len <= 100
+                    && let Some(id) = model.token_to_id(piece)
+                {
+                    ids.push(id);
+                } else {
+                    ids.extend(
+                        model
+                            .tokenize(piece)
+                            .map_err(model_error)?
+                            .iter()
+                            .map(|t| t.id),
+                    );
+                }
+                rest = tail;
+            }
+        }
+        Ok(ids)
+    }
 }
 
 impl Embedder for Potion {
@@ -312,12 +362,13 @@ impl Embedder for Potion {
         &self.info
     }
     fn embed(&self, texts: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
-        let rows = self
-            .tokenizer
-            .encode_batch_fast(texts.to_vec(), false)
-            .map_err(model_error)?;
-        rows.into_iter()
-            .map(|row| {
+        // Keep a short rerank batch on the caller. Waiting for Rayon under
+        // contention can cost more than tokenizing these passages locally.
+        let parallel = texts.iter().map(|s| s.len()).sum::<usize>() > 64 << 10;
+        texts
+            .into_maybe_par_iter_cond(parallel)
+            .map(|text| {
+                let row = self.ids(text)?;
                 // With no special tokens the post-processor can discard
                 // overflow metadata. Count all tokens before pooling.
                 if row.len() > self.info.max_tokens {
@@ -327,7 +378,7 @@ impl Embedder for Potion {
                     )));
                 }
                 let mut vector = vec![0.; self.info.dims];
-                for &id in row.get_ids() {
+                for id in row {
                     // The pinned vocabulary reserves 1 for [UNK].
                     if id != 1 {
                         for (out, value) in vector.iter_mut().zip(&self.table[id as usize]) {
@@ -339,5 +390,35 @@ impl Embedder for Potion {
                 Ok(vector)
             })
             .collect()
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned Potion tokenizer and weights"]
+fn potion_ids_match_full_encoding() {
+    let root = std::env::var_os("MEMORY_PAGER_MODELS").unwrap();
+    let spec = super::registry::find(super::registry::POTION).unwrap();
+    let model = Potion::load(spec, &Path::new(&root).join(spec.name)).unwrap();
+    let check = |text: &str| {
+        let reference = model.tokenizer.encode_fast(text, false).unwrap();
+        assert_eq!(model.ids(text).unwrap(), reference.get_ids(), "{text:?}");
+    };
+    for text in [
+        "",
+        "can'T A.B_3-45/9 https://x:90!!",
+        "a[CLS]B [SEP][PAD] [UNK] [MASK] [mask]",
+        "東京 ABC\tCafé\r\nfoo\u{301} A\u{0000}B  \u{FFFD} 𐐀💡",
+        "aΣ ΑΣ Σ \u{00a0} control\u{000b}word",
+        &"A".repeat(100),
+        &"a".repeat(101),
+    ] {
+        check(text);
+    }
+    for byte in 0..=127 {
+        check(&format!(
+            "A1{}Wordп C{}d0",
+            char::from(byte),
+            char::from(byte)
+        ));
     }
 }

@@ -323,13 +323,41 @@ fn model_catalog_and_full_index_must_match_before_delivery() {
 fn check_traces(stderr: Vec<u8>) {
     let traces = String::from_utf8(stderr).unwrap();
     assert!(!traces.contains("検索"));
-    assert_eq!(traces.lines().count(), 2);
-    for line in traces.lines() {
+    assert_eq!(traces.lines().count(), 3);
+    for (i, line) in traces.lines().enumerate() {
         let trace: serde_json::Value = serde_json::from_str(line).unwrap();
+        let lexical = &trace["semantic"]["lexical"];
+        if i == 2 {
+            assert_eq!(lexical["terms"], 0);
+            assert_eq!(lexical["workers"], 0);
+            assert_eq!(lexical["lanes"], serde_json::json!([]));
+            continue;
+        }
         assert_eq!(trace["semantic"]["decode"]["jobs"], 1);
         assert_eq!(trace["semantic"]["decode"]["workers"], 1);
         assert!(trace["semantic"]["decode"]["join_us"].is_u64());
-        let lexical = &trace["semantic"]["lexical"];
+        let semantic = &trace["semantic"];
+        let decode = &semantic["decode"]["lanes"][0];
+        assert!(decode["reads"].as_u64().unwrap() > 0);
+        assert!(decode["read_bytes"].as_u64().unwrap() > 0);
+        assert!(decode["read_us"].as_u64().unwrap() >= decode["max_read_us"].as_u64().unwrap());
+        for lane in [
+            decode,
+            &semantic["vector_lanes"][0],
+            &semantic["lexical"]["lanes"][0],
+            &semantic["embedding"],
+            &semantic["rerank"],
+        ] {
+            assert!(lane["start_us"].is_u64());
+            assert!(lane["read_us"].as_u64().unwrap() <= lane["wall_us"].as_u64().unwrap());
+            for key in ["cpu_us", "read_wait_us", "other_wait_us"] {
+                if cfg!(any(target_os = "linux", target_os = "macos")) {
+                    assert!(lane[key].is_u64());
+                } else {
+                    assert!(lane[key].is_null());
+                }
+            }
+        }
         assert!(lexical["slowest_worker_us"].is_u64());
         assert_eq!(lexical["qzi"]["reads"], 0);
         assert!(lexical["bitmap"]["io_ns"].is_u64());
@@ -340,7 +368,7 @@ fn check_traces(stderr: Vec<u8>) {
 }
 
 #[test]
-fn cli_pinned_json_lines_and_empty_index() {
+fn cli_pinned_json_lines() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("data");
     let src = tmp.path().join("source");
@@ -412,21 +440,29 @@ fn cli_pinned_json_lines_and_empty_index() {
         .stdin
         .take()
         .unwrap()
-        .write_all("\"検索テスト\"\n\"検索\"\n".as_bytes())
+        .write_all("\"検索テスト\"\n\"検索\"\n\"xy\"\n".as_bytes())
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
     check_traces(result.stderr);
     let raw = String::from_utf8(result.stdout).unwrap();
-    assert_eq!(raw.lines().count(), 2);
-    for line in raw.lines() {
+    assert_eq!(raw.lines().count(), 3);
+    for (i, line) in raw.lines().enumerate() {
         let row: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert_eq!(row["hits"][0]["text"], "検索テスト");
+        if i < 2 {
+            assert_eq!(row["hits"][0]["text"], "検索テスト");
+        }
         assert_eq!(row["catalog_blake3"], pin);
         assert_eq!(row["index_blake3"], receipt["index_blake3"]);
         assert_eq!(row["routes_blake3"], routes["routes_blake3"]);
         assert_eq!(row["vector_pages_read"], 1);
     }
+}
+
+#[test]
+fn empty_index_has_no_semantic_decode_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("source");
     fs::write(&src, "   ").unwrap();
     let dir = tmp.path().join("empty");
     let model = model();

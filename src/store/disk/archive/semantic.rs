@@ -4,7 +4,7 @@ use super::{
     Archive, BLOCK, Error, NamedTempFile, Path, Reads, Result, Window, Work, blake3, io_at,
     position, regular, to_hex,
 };
-use super::{Prefetch, pages, qzi::Hints};
+use super::{Prefetch, pages, qzi::Hints, timing};
 use crate::lexical::{Bm25, tokenize};
 use crate::{Embedder, TextKind, embed, segment::MAX_PASSAGE_BYTES};
 use serde::Serialize;
@@ -18,6 +18,7 @@ use std::{
     ops::Range,
     path::PathBuf,
     sync::OnceLock,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
 
@@ -274,6 +275,12 @@ struct Edges {
 
 #[derive(Default, Serialize)]
 struct SearchTiming {
+    embedding: Option<timing::Lane>,
+    rerank: Option<timing::Lane>,
+    rank_steps: RankSteps,
+    vector_lanes: Vec<timing::Lane>,
+    vector_join_us: u128,
+    lexical_join_us: u128,
     total_us: u128,
     candidates_us: u128,
     vector_us: u128,
@@ -286,7 +293,16 @@ struct SearchTiming {
 }
 
 #[derive(Default, Serialize)]
+struct RankSteps {
+    documents: usize,
+    sections_us: u128,
+    passages_us: u128,
+    documents_us: u128,
+}
+
+#[derive(Default, Serialize)]
 struct LexicalTiming {
+    lanes: Vec<timing::Lane>,
     terms: usize,
     workers: usize,
     qzi_sum_ns: u128,
@@ -376,7 +392,7 @@ fn keep(best: &mut Best, key: (Reverse<i32>, usize)) {
 }
 
 fn score_pages(
-    input: impl Iterator<Item = Result<Page>>,
+    input: impl Iterator<Item = Result<impl IntoIterator<Item = Page>>>,
     table: &[[i32; 256]],
     count: usize,
     row_count: usize,
@@ -384,30 +400,31 @@ fn score_pages(
     let mut peaks = vec![i32::MIN; count];
     let mut best = BinaryHeap::with_capacity(DENSE + 1);
     let mut scratch = Vec::new();
-    for input_page in input {
-        let input_page = input_page?;
-        let first = input_page.first;
-        let page = input_page.decode(table.len(), &mut scratch)?;
-        let stride = table.len() + if first.is_none() { 4 } else { 0 };
-        let mut previous = None;
-        for (i, record) in page.chunks_exact(stride).enumerate() {
-            let (id, row) = if let Some(start) = first {
-                (start + i, record)
-            } else {
-                let id = u32::from_le_bytes(record[..4].try_into().expect("row ID")) as usize;
-                if id >= row_count || previous.is_some_and(|last| last >= id) {
-                    return Err(Error::Invalid("invalid clustered vector row".into()));
+    for batch in input {
+        for input_page in batch? {
+            let first = input_page.first;
+            let page = input_page.decode(table.len(), &mut scratch)?;
+            let stride = table.len() + if first.is_none() { 4 } else { 0 };
+            let mut previous = None;
+            for (i, record) in page.chunks_exact(stride).enumerate() {
+                let (id, row) = if let Some(start) = first {
+                    (start + i, record)
+                } else {
+                    let id = u32::from_le_bytes(record[..4].try_into().expect("row ID")) as usize;
+                    if id >= row_count || previous.is_some_and(|last| last >= id) {
+                        return Err(Error::Invalid("invalid clustered vector row".into()));
+                    }
+                    previous = Some(id);
+                    (id, &record[4..])
+                };
+                if row.iter().all(|b| *b == 0) {
+                    continue;
                 }
-                previous = Some(id);
-                (id, &record[4..])
-            };
-            if row.iter().all(|b| *b == 0) {
-                continue;
+                let score = score(row, table);
+                let peak = &mut peaks[id * STEP / BLOCK];
+                *peak = (*peak).max(score);
+                keep(&mut best, (Reverse(score), id));
             }
-            let score = score(row, table);
-            let peak = &mut peaks[id * STEP / BLOCK];
-            *peak = (*peak).max(score);
-            keep(&mut best, (Reverse(score), id));
         }
     }
     Ok((best, peaks))
@@ -522,6 +539,7 @@ impl<'a> SemanticIndex<'a> {
         query: &[f32],
         count: usize,
         peaks: &mut [i32],
+        timing: &mut SearchTiming,
     ) -> Result<(Vec<usize>, PageReads)> {
         let table = scores(query);
         let n = peaks.len();
@@ -531,25 +549,37 @@ impl<'a> SemanticIndex<'a> {
             .min(count.div_ceil(PAGE));
         let selection = self.routes.as_ref().map(|routes| {
             let (ids, read) = routes.select(query);
-            (routes, ids, read)
+            (routes, Routes::runs(&ids), read)
         });
+        let next = AtomicUsize::new(0);
         // A global top-20 entry is always in its worker's local top 20.
         // Merge with the original total order, including equal-score rows.
         let (best, read) = std::thread::scope(|scope| -> Result<_> {
             let mut workers = Vec::new();
             let table = &table;
-            let read = if let Some((routes, ids, read)) = &selection {
-                // Each worker owns an ordered slice of the selected offsets.
-                // A slow positional read cannot stall the other scorers.
-                for part in ids.chunks(ids.len().div_ceil(lanes)) {
+            let launch = timing::launch();
+            let mut here = None;
+            let read = if let Some((routes, runs, read)) = &selection {
+                // A descheduled lane holds at most one short run. The
+                // caller and the remaining lanes keep taking work.
+                let next = &next;
+                let score = move || {
+                    timing::measure(launch, || {
+                        let batches = std::iter::from_fn(|| {
+                            let run = runs.get(next.fetch_add(1, Ordering::Relaxed))?;
+                            Some(routes.load(run.clone()))
+                        });
+                        score_pages(batches, table, n, count)
+                    })
+                };
+                for _ in 1..lanes.min(runs.len()) {
                     workers.push(
                         std::thread::Builder::new()
-                            .spawn_scoped(scope, move || {
-                                score_pages(part.iter().map(|&id| routes.load(id)), table, n, count)
-                            })
+                            .spawn_scoped(scope, score)
                             .map_err(io_at("vector scoring"))?,
                     );
                 }
+                here = Some(score());
                 Ok(*read)
             } else {
                 // Whole-file authentication requires one sequential reader.
@@ -559,7 +589,9 @@ impl<'a> SemanticIndex<'a> {
                     workers.push(
                         std::thread::Builder::new()
                             .spawn_scoped(scope, move || {
-                                score_pages(rx.into_iter().map(Ok), table, n, count)
+                                timing::measure(launch, || {
+                                    score_pages(rx.into_iter().map(|p| Ok([p])), table, n, count)
+                                })
                             })
                             .map_err(io_at("vector scoring"))?,
                     );
@@ -575,14 +607,17 @@ impl<'a> SemanticIndex<'a> {
                 })
             };
             // Join every worker even if another lane or the reader failed.
+            let wait = Instant::now();
             let results = workers
                 .into_iter()
                 .map(std::thread::ScopedJoinHandle::join)
                 .collect::<Vec<_>>();
+            timing.vector_join_us = wait.elapsed().as_micros();
             let mut best = Best::with_capacity(DENSE + 1);
-            for result in results {
-                let (local, maxima) =
+            for result in here.into_iter().map(Ok).chain(results) {
+                let ((local, maxima), lane) =
                     result.map_err(|_| Error::Invalid("vector scoring failed".into()))??;
+                timing.vector_lanes.extend(lane);
                 for key in local {
                     keep(&mut best, key);
                 }
@@ -705,23 +740,29 @@ impl<'a> SemanticIndex<'a> {
         let n = peaks.len();
         let qzi = self.qzi.as_ref();
         let hierarchical = self.routes.as_ref().is_some_and(Routes::is_hierarchical);
+        let mut lexical = LexicalTiming::default();
+        let mut lexical_us = 0;
         let ((offsets, read), (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
             let worker = std::thread::Builder::new()
                 .spawn_scoped(scope, || {
                     let now = Instant::now();
-                    let result = hints(index, qzi, n, query, hierarchical, &mut timing.lexical);
-                    timing.lexical_us = now.elapsed().as_micros();
+                    let result = hints(index, qzi, n, query, hierarchical, &mut lexical);
+                    lexical_us = now.elapsed().as_micros();
                     result
                 })
                 .map_err(io_at("archive lexical probe"))?;
             let now = Instant::now();
-            let offsets = self.shortlist(vector, count, &mut peaks);
+            let offsets = self.shortlist(vector, count, &mut peaks, timing);
             timing.vector_us = now.elapsed().as_micros();
+            let wait = Instant::now();
             let hints = worker
                 .join()
                 .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
+            timing.lexical_join_us = wait.elapsed().as_micros();
             Ok((offsets?, hints?))
         })?;
+        timing.lexical = lexical;
+        timing.lexical_us = lexical_us;
         let mut blocks: Vec<_> = offsets.iter().map(|o| o / BLOCK * BLOCK).collect();
         // A clustered page may contain most of a discussion but omit
         // its introduction or conclusion across a source block boundary.
@@ -827,7 +868,10 @@ impl<'a> SemanticIndex<'a> {
         }
         let start = Instant::now();
         let mut timing = SearchTiming::default();
-        let q = crate::store::embed_checked(self.model, &[query], TextKind::Query)?;
+        let (q, lane) = timing::measure(timing::launch(), || {
+            crate::store::embed_checked(self.model, &[query], TextKind::Query)
+        })?;
+        timing.embedding = lane;
         if q[0].iter().all(|v| *v == 0.) {
             return Err(Error::Embedding("question has no usable vector".into()));
         }
@@ -840,8 +884,13 @@ impl<'a> SemanticIndex<'a> {
         let (pages, work) = self.neighborhoods(&blocks, size, &mut timing)?;
         timing.neighborhood_us = now.elapsed().as_micros();
         let now = Instant::now();
-        let (hits, candidates) = self.rerank(&blocks, &pages, &offsets, &q[0], query, limit)?;
-        if std::env::var_os("MEMORY_PAGER_TRACE_SEARCH").is_some_and(|v| v == "1") {
+        let ((hits, steps), lane) = timing::measure(timing::launch(), || {
+            self.rerank(&blocks, &pages, &offsets, &q[0], query, limit)
+        })?;
+        let candidates = steps.documents;
+        if let Some(lane) = lane {
+            timing.rerank = Some(lane);
+            timing.rank_steps = steps;
             timing.rerank_us = now.elapsed().as_micros();
             timing.total_us = start.elapsed().as_micros();
             writeln!(
@@ -881,12 +930,16 @@ impl<'a> SemanticIndex<'a> {
         q: &[f32],
         query: &str,
         limit: usize,
-    ) -> Result<(Vec<SemanticHit>, usize)> {
+    ) -> Result<(Vec<SemanticHit>, RankSteps)> {
+        let mut steps = RankSteps::default();
+        let start = Instant::now();
         let sections = self
             .routes
             .as_ref()
             .map(|_| section_scores(query, blocks, pages))
             .transpose()?;
+        steps.sections_us = start.elapsed().as_micros();
+        let start = Instant::now();
         let mut texts = Vec::new();
         let mut ranges = Vec::new();
         let mut relevance = Vec::new();
@@ -941,7 +994,12 @@ impl<'a> SemanticIndex<'a> {
         shortlist.dedup();
         let selected: Vec<_> = shortlist.iter().map(|&i| texts[i]).collect();
         let mut ranked = Vec::new();
-        for (i, vector) in shortlist.into_iter().zip(documents(self.model, &selected)?) {
+        steps.passages_us = start.elapsed().as_micros();
+        steps.documents = selected.len();
+        let start = Instant::now();
+        let vectors = documents(self.model, &selected)?;
+        steps.documents_us = start.elapsed().as_micros();
+        for (i, vector) in shortlist.into_iter().zip(vectors) {
             let cosine = embed::cosine(q, &vector);
             if cosine > 0. {
                 let score =
@@ -974,7 +1032,7 @@ impl<'a> SemanticIndex<'a> {
                 break;
             }
         }
-        Ok((hits, selected.len()))
+        Ok((hits, steps))
     }
 }
 
@@ -1450,6 +1508,9 @@ fn probe_terms(
     lists: &mut [Vec<usize>],
     timing: &mut LexicalTiming,
 ) -> Result<()> {
+    if terms.is_empty() {
+        return Ok(());
+    }
     let buckets = qzi.map(Hints::batch).transpose()?;
     let bitmap = index.query_pages();
     let lanes = std::thread::available_parallelism()
@@ -1457,24 +1518,27 @@ fn probe_terms(
         .min(terms.len().div_ceil(8))
         .min(4);
     let jobs = std::sync::Mutex::new(terms.iter().zip(lists));
-    let probe = || -> Result<LexicalTiming> {
-        let begin = Instant::now();
-        let mut stats = LexicalTiming::default();
-        let mut wait = std::time::Duration::ZERO;
-        loop {
-            let now = Instant::now();
-            let job = jobs
-                .lock()
-                .map_err(|_| Error::Invalid("lexical probe failed".into()))?
-                .next();
-            wait += now.elapsed();
-            let Some((term, list)) = job else {
-                stats.slowest_worker_us = begin.elapsed().as_micros();
-                stats.queue_sum_us = wait.as_micros();
-                return Ok(stats);
-            };
-            *list = matches(index, qzi, &bitmap, count, term, &mut stats)?;
-        }
+    let launch = timing::launch();
+    let probe = || {
+        timing::measure(launch, || {
+            let begin = Instant::now();
+            let mut stats = LexicalTiming::default();
+            let mut wait = std::time::Duration::ZERO;
+            loop {
+                let now = Instant::now();
+                let job = jobs
+                    .lock()
+                    .map_err(|_| Error::Invalid("lexical probe failed".into()))?
+                    .next();
+                wait += now.elapsed();
+                let Some((term, list)) = job else {
+                    stats.slowest_worker_us = begin.elapsed().as_micros();
+                    stats.queue_sum_us = wait.as_micros();
+                    return Ok(stats);
+                };
+                *list = matches(index, qzi, &bitmap, count, term, &mut stats)?;
+            }
+        })
     };
     std::thread::scope(|scope| -> Result<()> {
         let mut workers = Vec::new();
@@ -1485,11 +1549,14 @@ fn probe_terms(
                     .map_err(io_at("archive lexical probe"))?,
             );
         }
-        *timing = probe()?;
+        let (stats, lane) = probe()?;
+        *timing = stats;
+        timing.lanes.extend(lane);
         for worker in workers {
-            let t = worker
+            let (t, lane) = worker
                 .join()
                 .map_err(|_| Error::Invalid("lexical probe failed".into()))??;
+            timing.lanes.extend(lane);
             timing.qzi_sum_ns += t.qzi_sum_ns;
             timing.bitmap_sum_ns += t.bitmap_sum_ns;
             timing.queue_sum_us += t.queue_sum_us;
