@@ -77,16 +77,19 @@ Inspect the JSON and require a zero exit code from every command.
 
 ### Compare QZT work with the previous hierarchical reader
 
-Build `PREVIOUS` from `84f24ca`. Use the same release features, encoder,
+Build `PREVIOUS` from `79e5be3` to measure the marginal chunk selector.
+The earlier block-budget comparison used `84f24ca` and `f41045f`.
+Use the same release features, encoder,
 thread count, inputs and trusted pins for both readers. Leave the
 single-level comparison above in place as a separate routing check.
 
 ```sh
-for panel in scored-replication scored; do
-  python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
-    --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$PREVIOUS" \
-    --panel "$panel" --hierarchical --compare-hierarchical || exit 1
-done
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$PREVIOUS" \
+  --panel scored-replication --hierarchical --compare-hierarchical --check-history
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$PREVIOUS" \
+  --panel scored --hierarchical --compare-hierarchical
 python3 -B scripts/bench-scifact.py "$mp" "$SCIFACT_ZIP" "$WORK" --compare "$PREVIOUS" --hierarchical
 ```
 
@@ -97,7 +100,156 @@ latency. Median, maximum and total decoded bytes must all decrease.
 Wikipedia counts each of the 40 questions once for volume and checks
 identical responses across three warm rounds (120 timings). Cold starts
 are measured separately on the first question. SciFact times 300 queries
-after warm-up. The maximum is sensitive to host load.
+after warm-up. Both reports include the nearest-rank warm p99 for
+diagnosis. The maximum is sensitive to host load.
+
+`--check-history` checks all 167 earlier questions after the timed panel.
+It rejects any loss of a previously correct top-five citation or scored
+rank. The additional requests count toward process peak RSS but do not
+enter the panel's timing, vector read or decode statistics. These are
+known regression cases, not a new independent sample.
+
+### Parallel QZT decoding
+
+To compare a multi-MiB QZT with a new layout, keep the original archive
+and its four trusted pins. In a **fresh** directory build from the same
+verified UTF-8 file with `archive build --compact FILE`. This selects
+512 KiB target chunks, 1 MiB maximum and zstd level 10. The default
+remains 64 KiB, 128 KiB and level 0. Import and reindex preserve the
+original QZT layout. Save the new catalog and QZT pins separately,
+then run `index-semantic`, `index-qzi` and `index-routes` as described
+below. Never copy the old sidecars to the new directory.
+
+Use the two paired Wikipedia commands above with the new archive and
+pins, appending this option to each command:
+
+```sh
+--compare-snapshot "$OLD_STORE" "$OLD_PIN" "$OLD_VECTOR" "$OLD_ROOT" "$OLD_ROUTES"
+```
+
+The harness checks identical block digests and bitmaps, validates
+citations against the hashed corpus and checks each reader's own pins.
+It requires at least 20% less total decoding for each comparison between
+layouts. The same-layout command continues to require a strict decrease
+in total, median and maximum volume. On SciFact `--compare` together
+with `--hierarchical` requires at least 20% less total decoding and
+strictly lower median, p95 and maximum latency on the same archive.
+The previous reader uses single-level routing. At 32 leaves the
+hierarchy keeps all centers, using the same page selection policy.
+
+For a separate diagnostic pass, set `MEMORY_PAGER_TRACE_SEARCH=1` on
+`archive semantic`. Each successful query produces one JSON line on
+stderr containing timings and physical work counts without the query
+or evidence. `semantic.total_us` includes query embedding through ranking,
+excluding serialization. `vector_us` and `lexical_us` overlap within
+`candidates_us`. Within `neighborhood_us`, `decode.parallel_us` covers
+worker creation through completion, `join_us` measures the caller's
+remaining wait after its own jobs, and `verify_us` includes reassembly
+and block verification. `decoder_sum_us` sums elapsed QZT call durations
+across workers. It can exceed wall time. `slowest_job_us` measures the
+longest individual call. Timed comparisons leave tracing off.
+
+#### Results against `79e5be3`
+
+Four paired runs per workload used Potion, Rust 1.96, Accelerate and
+six Rayon threads on the same Mac. The fourth run confirmed the build
+after handling stderr write errors. Each run met the warm median, p95,
+maximum, volume, accuracy, vector-read and size gates. Times below are
+in milliseconds. Median and p95 are the medians of the four reports.
+Maximum is the worst request across all four. The panels are known
+regression cases. These observations provide no latency guarantee.
+
+| Workload | Recall@5, both | Total decoded bytes per pass | Median | p95 | Maximum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wikipedia scored-replication | 40/40 | 4,239,697,030 → 637,578,619 (−85.0%) | 116.17 → 51.51 | 152.36 → 66.75 | 258.95 → 97.89 |
+| Wikipedia scored | 38/40 | 4,414,300,493 → 692,872,938 (−84.3%) | 113.13 → 50.78 | 135.88 → 63.41 | 186.37 → 117.21 |
+| BEIR SciFact | 70.65% | 1,404,601,186 → 866,716,489 (−38.3%) | 12.19 → 9.91 | 14.45 → 11.73 | 22.11 → 15.16 |
+
+Wikipedia used identical 1,181,167,547-byte input with 282 original
+chunks versus 2,256 compact chunks. With both vector layouts the store
+shrank from 955,939,470 to 932,229,683 bytes. Peak warm RSS remained
+below 140 MiB on the new layout. All 247 citation and scored ranks were
+unchanged, including the 167 cases checked once outside the timed runs.
+Using the changed reader on the **original** QZT saved only 11.4% on
+each scored panel. The larger saving requires rebuilding. Fresh-process
+medians improved, but the first replication cold maximum increased from
+419.45 to 558.30 ms. Startup is outside the warm gate.
+
+SciFact used the same default archive for both readers and retained
+nDCG@10 of 0.64524. Savings depend on reusing the reader across distinct
+questions. An experiment omitting context when ranking sections reduced
+nDCG@10 to 0.64303 and was discarded. Reducing the dense shortlist also
+lost known correct answers. The shipped path keeps all 20 dense rows.
+
+#### Time breakdown
+
+We separately instrumented the previous ordered decoder **after** the
+marginal selector described below. On 80 Wikipedia questions its slowest
+request took 282.4 ms through candidate selection, decoding and ranking.
+Lexical probing took 229.4 ms, overlapping 88.8 ms of vector work.
+QZT neighborhoods took 45.3 ms and ranking took 6.9 ms. Static probe
+partitions left costly terms on the critical path. The new scheduler
+assigns terms dynamically, skips bitmap stripes with no QZI candidates
+and reduces results in the original order. Median lexical time fell
+from 63.45 to 37.87 ms with the original layout. The slowest compact
+trace still spent 130.0 ms probing lexical indexes.
+
+| Workload, new reader | Median neighborhood (ms) | Parallel wall | Sum of QZT calls | Caller join | Assembly and verification |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original Wikipedia | 42.08 | 39.91 | 148.05 | 2.75 | 2.20 |
+| Compact Wikipedia | 11.52 | 9.23 | 35.19 | 0.31 | 2.17 |
+| SciFact | 2.08 | 1.22 | 4.55 | 0.03 | 0.80 |
+
+On the original Wikipedia layout the ordered reader spent a median
+37.79 ms waiting for lane results within 41.54 ms of neighborhood
+work. Producers spent a combined 11.24 ms waiting to send. These
+overlap. The caller now decodes too, so join time measures only its
+residual wait. The scheduling change alone did not shorten overall
+neighborhood time on wide chunks. For SciFact the ordered path used
+4.12 ms for neighborhoods, including 2.06 ms waiting for lanes. Ranking
+remains the largest stage (6.96 ms median in the new trace).
+
+### Marginal QZT decode costs
+
+We measured the hierarchical reader against `79e5be3` on the same
+1,181,167,547-byte archive with Potion, Accelerate and six Rayon threads.
+The initial policy kept every dense and protected hint, then selected
+one additional neighborhood by peak per byte and included all blocks
+already covered. It cut total decoded bytes by 21.6% and 22.2% on the
+two scored panels but lost eight correct answers on the earlier 167
+questions. We rejected it. Six of the losses had no agreement between
+dense and protected lexical candidates.
+
+Protecting the leading lexical votes before charging for the remaining
+blocks restored all eight answers. All 247 known questions kept their
+previous citation and scored ranks. The 20% reduction target was missed.
+Each volume below counts each question once, including misses.
+
+| Panel | Top five | Total decoded bytes before | Total decoded bytes after |
+| --- | ---: | ---: | ---: |
+| scored-replication | 40/40 | 4,239,697,030 | 3,757,418,926 |
+| scored | 38/40 | 4,414,300,493 | 3,911,058,210 |
+| Earlier questions | 160/167 | 18,907,640,155 | 17,037,232,501 |
+
+Paired warm latencies in milliseconds, with the same binaries in both
+runs. The second replication run also checked the 167 earlier cases
+outside the timing window. Wikipedia peak RSS stayed below 176 MiB.
+
+| Panel and run | Median | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| scored-replication 1 | 187.59 → 175.42 | 277.79 → 247.65 | 377.07 → 384.95 | 390.21 → 420.23 |
+| scored-replication 2 | 141.67 → 137.07 | 270.87 → 283.07 | 494.53 → 344.38 | 513.17 → 445.02 |
+| scored 1 | 171.73 → 158.66 | 235.24 → 221.35 | 331.71 → 328.00 | 353.39 → 385.04 |
+| scored 2 | 126.30 → 119.14 | 158.96 → 156.05 | 176.19 → 163.57 | 184.05 → 165.70 |
+| SciFact 1 | 15.10 → 15.11 | 19.40 → 19.49 | 30.89 → 27.02 | 52.82 → 46.08 |
+| SciFact 2 | 13.60 → 13.59 | 17.71 → 17.64 | 20.72 → 22.04 | 25.89 → 30.94 |
+
+Only the second `scored` run passed every gate. Wikipedia median latency
+fell in all four comparisons, p95 in three and maximum in two. SciFact
+stayed at the 32-page boundary where this selector is inactive. Its 300
+questions retained 70.65% Recall@5, 0.64524 nDCG@10 and 1,404,601,186
+decoded bytes. Neither run passed all latency checks against the previous
+reader. These measurements do not establish a reliable tail latency gain.
 
 ### QZT decode budget results
 
@@ -232,7 +384,7 @@ still defaults to ruri-v3-130m.
   block. Up to four workers decompress and score one page each, plus
   one page in the reader. They merge by score and then by source order.
   `vector_read_bytes` counts bytes read from the file including framing.
-  OS cache hits count too. Up to two additional workers probe the
+  OS cache hits count too. Up to four additional workers probe the
   authenticated lexical indexes for up to 16 more slots in single-level
   search. The hierarchy adjusts this budget as described below. Each probe
   contributes at most half the archive block count rounded up. At most
@@ -247,15 +399,19 @@ still defaults to ruri-v3-130m.
   Up to four slots go to rare word matches. Remaining slots combine
   inverse block frequency votes for words and pairs with a bonus for
   high vector rank.
-- One forward decode window verifies the selected blocks and their
-  context. With at least 32 required blocks, the reader can prefetch
-  with up to two decoders, or four when the hierarchy prunes pages.
-  Both limits are subject to the chunk memory budget and available CPUs.
-  Semantic prefetch knows all the required blocks in advance. For
-  multi-job plans it trims each QZT output range to the first and last
-  required bytes within the job. This saves copies while preserving
-  full chunk verification and the physical decoded byte counts. Literal
-  lookahead remains conditional and uses the original chunk ranges.
+- Semantic search plans the union of the selected blocks and context,
+  then starts the largest physical ranges first. Up to four decoders,
+  including the caller, take the next available job subject to the chunk
+  memory budget and available CPUs. QZT authenticates whole chunks even
+  when the output range is trimmed. Only fragments of requested blocks
+  are retained. The reader reassembles and verifies each block against
+  the catalog before ranking. Literal lookahead remains conditional.
+  When all context edges fit in 4 MiB, the same pinned reader can reuse
+  verified prefixes (up to 1,248 bytes) and suffixes (up to 768 bytes).
+  Center blocks are always read again. This can change per-query work
+  counters on repeated requests. A cached edge reflects the immutable
+  snapshot at verification time. Use `archive read` to check the current
+  bytes again. Closing the reader discards this cache.
   Local ranking checks block starts and the original grid.
   Within a stride it also tries a long line start or a half-stride
   offset to keep a subject with its explanation. Blank spans are skipped.
@@ -329,12 +485,24 @@ file the same protection as the original vectors.
   spanning a boundary. When the hierarchy prunes pages, count each
   dense source block and its selected neighbors just once. Keep all
   protected subject and word hints. If `k` of those hints are already
-  covered by the dense blocks or their neighbors, add up to
+  covered by the dense blocks or their neighbors, shortlist up to
   `floor(16 / (1 + k))` other blocks by vote, subject to the combined
-  limit of 36 distinct blocks. This avoids filling every duplicate slot
-  with a weak candidate that may require another multi-MiB QZT chunk.
-  Even without overlap the extra votes are capped at 16. In either case
-  an unselected block can contain relevant evidence.
+  limit of 36 distinct blocks.
+- When the hierarchy prunes pages, protect shortlisted votes within
+  `0.5 * ln(block_count) / (1 + k)` of the strongest remaining vote.
+  At zero agreement this covers the maximum vector rank bonus. This
+  keeps lexical alternatives when the two signals disagree.
+  Estimate the extra QZT bytes needed by each remaining block.
+  Round both context edges to whole
+  verification blocks, find the covering chunks in the validated QZT
+  table and subtract the union already required by protected and dense
+  blocks. Of the candidates with positive cost, allow one neighborhood
+  that maximizes the block's positive vector peak per additional byte.
+  Missing and negative peaks count as zero. Ties keep the lexical vote
+  order. Include every shortlisted block whose entire span is now
+  covered, even if it preceded the winner. A neighborhood may span
+  several chunks. This policy bounds supplemental reads, can miss
+  relevant passages and leaves all literal searches unchanged.
 - Before scoring overlapping passages in clustered mode, rank disjoint
   sections of the verified blocks by BM25. Within each 64 KiB block, end
   a section at the first double LF starting at or after byte 384, up to
@@ -713,7 +881,7 @@ of QZT output, streamed through a moving window.
 | Reused process, mixed questions | 141 | 455.1 | 597.4 | 304.5–715.7 | 201.66 |
 
 Repeated requests with parallel decoders exceeded the 256 MiB test limit
-on wide QZT chunks. The semantic reader uses one ordered decode window.
+on wide QZT chunks. That version used one ordered decode window.
 The model, query mix and layout all affect memory and timing.
 
 To reproduce the original measurements, build at `7db7524` with the same trusted imported archive

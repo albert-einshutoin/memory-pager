@@ -93,6 +93,12 @@ v1 archives remain readable. Save the file-level `qzt_blake3` from the
 receipt separately too. With trusted digests you can repair a missing
 v2 index in place or create a fresh archive from an existing QZT.
 
+For large inputs, `archive build --compact FILE` uses stronger compression
+with a 512 KiB chunk target. Small random reads can cost more than with the
+64 KiB default. To shrink multi-MiB chunks, build a fresh directory from the
+verified original and regenerate indexes and pins. See the
+[measurements and tradeoffs](docs/eval/archive.md#parallel-qzt-decoding).
+
 ```sh
 "$mp" --store "$archive/data" --expected-catalog-blake3 "$catalog_pin" archive reindex
 "$mp" --store "$archive/new" archive import "$archive/data/evidence.qzt" --blake3 "$qzt_pin"
