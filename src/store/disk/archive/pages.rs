@@ -148,6 +148,12 @@ pub(super) fn encode(
     }
 }
 
+// Bulk decoding resets the frame state on each call. A scoring worker can
+// consume hundreds of authenticated frames before its thread exits.
+thread_local! {
+    static DECODER: std::cell::RefCell<zstd::bulk::Decompressor<'static>> = std::cell::RefCell::default();
+}
+
 pub(super) fn decode(src: &[u8], dst: &mut [u8], stride: usize) -> std::io::Result<()> {
     let invalid = || {
         std::io::Error::new(
@@ -165,7 +171,8 @@ pub(super) fn decode(src: &[u8], dst: &mut [u8], stride: usize) -> std::io::Resu
     if src.len() > dst.len()
         || zstd::zstd_safe::find_frame_compressed_size(src) != Ok(src.len())
         || zstd::zstd_safe::get_frame_content_size(src).ok().flatten() != Some(dst.len() as u64)
-        || zstd::bulk::decompress_to_buffer(src, dst)? != dst.len()
+        || DECODER.with_borrow_mut(|decoder| decoder.decompress_to_buffer(src, &mut *dst))?
+            != dst.len()
     {
         return Err(invalid());
     }

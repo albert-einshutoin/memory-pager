@@ -109,6 +109,78 @@ rank. The additional requests count toward process peak RSS but do not
 enter the panel's timing, vector read or decode statistics. These are
 known regression cases, not a new independent sample.
 
+### Reducing repeated work in semantic search
+
+Against `f27196f`, the reader moves a QZT output buffer directly into
+block assembly when the entire range belongs to one block. Split blocks
+are still assembled in source order and checked against the catalog.
+Each thread reuses its Zstandard decoder for independent index frames.
+Frame sizes, checksums and decoded lengths are checked on every read.
+Vector scoring groups four byte lookups at a time with the same integer
+sum, including a scalar remainder for narrower encoders.
+
+For batches of two or more documents totaling at most 64 KiB, Potion
+can reuse a normalized vector from the same loaded model. The slot index
+uses 12 bits of the document digest. A hit requires all 32 BLAKE3 bytes
+to match. Replacement is local to the slot. At most 4,096 vectors
+(4 MiB of vector data plus metadata) live until replacement or model
+drop. Treat those vectors and digests as sensitive. This cache stores
+no query vectors, original text, citations or search responses. The
+reader still loads and authenticates center blocks for every query.
+
+We used the same hardware, release settings, 282-chunk Wikipedia
+snapshot, model, panels and alternating order as in the pre.11 study
+below. Each run compared complete JSON responses, including physical
+QZT work. We also checked the 167 historical queries once. The table
+shows end-to-end warm latencies in ms. Measurements with tracing enabled
+are separate.
+
+| Run | Median | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| scored 1 | 64.78 → 63.20 | 90.50 → 87.71 | 105.17 → 103.61 | 105.28 → 323.58 |
+| scored 2 | 57.49 → 54.42 | 72.90 → 70.32 | 89.20 → 98.16 | 113.89 → 196.03 |
+| scored 3 | 86.81 → 83.08 | 154.09 → 154.05 | 320.83 → 274.23 | 779.59 → 297.08 |
+| scored-replication 1 | 69.61 → 68.48 | 105.64 → 157.13 | 138.14 → 172.61 | 167.02 → 269.46 |
+| scored-replication 2 | 64.64 → 63.17 | 89.30 → 89.46 | 103.97 → 136.01 | 107.92 → 158.81 |
+| scored-replication 3 | 67.57 → 67.72 | 157.05 → 121.06 | 215.21 → 228.80 | 255.48 → 349.39 |
+| SciFact 1 | 6.70 → 6.58 | 8.42 → 8.32 | 12.00 → 12.85 | 52.33 → 37.59 |
+| SciFact 2 | 7.17 → 7.00 | 10.52 → 9.91 | 14.42 → 12.87 | 27.38 → 18.75 |
+| SciFact 3 | 7.22 → 7.11 | 12.25 → 11.45 | 14.90 → 18.84 | 50.65 → 45.48 |
+
+**The tail target was missed.** The median improved in eight comparisons,
+p95 in seven, p99 in three and maximum in four. Only two of nine improved
+all four. The scored maximum across all runs fell from 779.59 to
+323.58 ms. A single large baseline observation drove that result. The
+median of the three scored maxima rose from 113.89 to 297.08 ms. Every
+replication maximum increased. SciFact's median of three p99s fell
+from 14.42 to 12.87 ms, but two individual p99s increased.
+
+The complete responses matched. Scored recall@5 remained 38/40 and
+40/40. SciFact recall@5 was 0.7065 with nDCG@10 of 0.64524. Peak
+Wikipedia RSS was 233,684,992 → 232,931,328 bytes. The original
+Wikipedia layout decoded 3,911,058,210 and 3,757,418,926 bytes per
+40-question pass. Both exceed the compact-layout budgets. With
+`--compare-lexical`, only SciFact run 2 passed **all** gates.
+Its decoded bytes remained 866,716,489 per 300 questions in every run.
+The latency counts above do not substitute for these gates.
+
+A separate single comparison per panel with the 512 KiB layout and
+its pinned QZI preserved both volume limits (692,872,938 and
+637,578,619 bytes) and recall. The scored panel passed, with a maximum
+of 133.46 → 83.77 ms. Replication failed, with p99 of 75.49 → 122.04 ms
+and maximum of 78.86 → 219.08 ms.
+
+Separate diagnostic passes traced the two readers in sequence on 80
+Wikipedia and 300 SciFact questions. In the slowest revised Wikipedia
+request (346.97 ms), the last QZT lane spent 34.58 ms on CPU, 0.27 ms
+off CPU inside reads and 232.57 ms off CPU elsewhere. In the slowest
+revised SciFact request (59.44 ms), the reranker spent 22.78 ms off CPU.
+The last lexical lane of the slowest baseline Wikipedia trace instead
+spent 111.34 ms off CPU in reads. These traces cannot attribute the
+individual untraced maxima to hardware, scheduling or a specific change.
+A pilot sharing a worker pool across stages increased both Wikipedia
+scored maximum and SciFact p99. We discarded that implementation.
+
 ### Hybrid QZI and semantic worker budgets
 
 We compared the pre.11 integration at `4a5c2d1` with the worker and

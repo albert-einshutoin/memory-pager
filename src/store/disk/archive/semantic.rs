@@ -332,7 +332,31 @@ pub struct SemanticIndex<'a> {
 const LEVELS: [f32; 4] = [-3., -1., 1., 3.];
 
 fn score(row: &[u8], table: &[[i32; 256]]) -> i32 {
-    row.iter().zip(table).map(|(&b, t)| t[b as usize]).sum()
+    // Each byte selects an independent signed contribution. Expose four
+    // independent loads per iteration, including on variable-width models.
+    let (groups, tail) = row.as_chunks::<4>();
+    let (tables, rest) = table.as_chunks::<4>();
+    let mut sum = 0;
+    for (&[a, b, c, d], t) in groups.iter().zip(tables) {
+        sum += t[0][a as usize] + t[1][b as usize] + t[2][c as usize] + t[3][d as usize];
+    }
+    tail.iter()
+        .zip(rest)
+        .fold(sum, |s, (&b, t)| s + t[b as usize])
+}
+
+#[test]
+fn packed_scores_match_each_byte_across_widths() {
+    for width in [1, 3, 4, 5, 63, 64, 65, 128, 256] {
+        let row: Vec<u8> = (0..=255u8).rev().take(width).collect();
+        let query: Vec<_> = row
+            .iter()
+            .flat_map(|&b| [f32::from(b) / 8192., 0., -0.01, 0.005])
+            .collect();
+        let table = scores(&query);
+        let expected: i32 = row.iter().zip(&table).map(|(&b, t)| t[b as usize]).sum();
+        assert_eq!(score(&row, &table), expected);
+    }
 }
 
 // Precompute four dot-product contributions per byte. Even for 1024

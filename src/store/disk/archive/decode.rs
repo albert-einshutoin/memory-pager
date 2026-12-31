@@ -248,6 +248,7 @@ pub(super) fn neighborhood(
         return Ok((Vec::new(), Work::default()));
     }
     let chunks = &archive.source.skeleton_details().chunk_entries;
+    let size = position(archive.source_bytes())?;
     let mut lanes = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     // Small chunks finish quickly. Extra threads cost more to start than
     // they save when the whole request fits in a few MiB.
@@ -288,6 +289,12 @@ pub(super) fn neighborhood(
             active += elapsed;
             largest = largest.max(elapsed);
             work.record(report.metrics);
+            // A common short read already owns exactly the bytes needed by
+            // one block. Move that allocation, including at a chunk cut.
+            if range.start / BLOCK == (range.end - 1) / BLOCK {
+                pieces.push((range.start, report.bytes));
+                continue;
+            }
             let first = offsets.partition_point(|&b| b + BLOCK <= range.start);
             for &block in &offsets[first..] {
                 if block >= range.end {
@@ -295,10 +302,11 @@ pub(super) fn neighborhood(
                 }
                 let start = range.start.max(block);
                 let end = range.end.min(block + BLOCK);
-                pieces.push((
-                    start,
-                    report.bytes[start - range.start..end - range.start].to_vec(),
-                ));
+                // The caller may have to append the next chunk to a
+                // leading fragment. Reserve only the final block size.
+                let mut bytes = Vec::with_capacity((block + BLOCK).min(size) - start);
+                bytes.extend_from_slice(&report.bytes[start - range.start..end - range.start]);
+                pieces.push((start, bytes));
             }
         }
         Ok((pieces, work, active, largest))
