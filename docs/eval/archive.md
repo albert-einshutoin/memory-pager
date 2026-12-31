@@ -109,6 +109,225 @@ rank. The additional requests count toward process peak RSS but do not
 enter the panel's timing, vector read or decode statistics. These are
 known regression cases, not a new independent sample.
 
+### SciFact tail latency at two CPU loads
+
+The baseline is `f6efc10` (#37). The question is whether p99 **and**
+maximum SciFact latency improve in each of three warm comparisons without
+added load, while preserving retrieval, decoded volume, median and p95.
+The second condition adds six CPU tasks as described in the decoder
+scheduling study below. Zero additional tasks does not mean an idle
+host. Other applications, storage and macOS scheduling were uncontrolled.
+
+We used the same M4, Rust 1.96 release builds with Accelerate, six Rayon
+threads, pinned Potion model, Wikipedia source and SciFact fixture as in
+that study. Both versions opened identical data within each pair.
+For each build use each of these comparisons with tracing off.
+
+- `scripts/bench-scifact.py` with `--compare`, `--hierarchical` and
+  `--compare-lexical` rotates full, revised and previous readers per
+  question. One warm-up precedes 300 scored requests per reader.
+- `scripts/bench-semantic.py` with `--compare`, `--hierarchical` and
+  `--compare-lexical` alternates first reader per question. This sets
+  hierarchical comparison internally. Each panel uses 40 questions in
+  forward, reverse and forward order, or 120 warm requests per reader.
+  We checked 167 historical questions once per build outside timing.
+- Both scripts compare complete JSON replies from the two hierarchical
+  readers and check citations against source bytes. The tables report
+  wall time from request write through response read, excluding index
+  construction and startup. The host CPU column covers the whole run.
+  The compact Wikipedia layout is a supplementary one-run check under
+  each load, using its own pinned indexes.
+
+The first revision joined adjacent fragments of the same block, increased
+parallelism for many small reads, split short Potion batches into at most
+four contiguous slices and scanned each passage once for term and pair
+bonuses. SciFact median, p95 and p99 improved in all six comparisons.
+Without added load the worst maximum increased from 26.28 to 30.98 ms.
+With six extra tasks it increased from 51.56 to 100.51 ms. In a separate
+loaded trace, p99 process runnable time minus CPU time rose from 10.44
+to 23.71 ms. The longest revised decode took 10.76 ms on a request
+with no physical reads. Without added load, the three slowest revised
+trace requests all had physical reads near the start of the session.
+These traces describe different requests from the untraced maxima.
+
+The second revision allowed at most one extra decode lane over the
+original budget. On routed snapshots up to 8 MiB it reused token
+boundaries for verified passages as well as sections. This trades
+resident memory for less scanning. Center blocks still require fresh
+QZT reads and catalog checks. There is no on-disk format change.
+
+#### Second revision results
+
+These are paired warm latencies in ms from baseline to candidate.
+Each row reports the median of three runs for each percentile and
+the maximum, then the largest observation across those runs. Wins
+count strict improvements for median, p95, p99 and maximum in order.
+Compact rows have one run each and cannot establish stability.
+
+| Extra CPU tasks | Panel | Median | p95 | p99 | Median of maxima | Worst | Wins |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 0 | SciFact | 10.75 → 7.56 | 15.11 → 14.79 | 19.23 → 19.62 | 26.81 → 24.14 | 49.26 → 98.29 | 3/3/2/2 |
+| 0 | scored | 66.37 → 65.78 | 89.37 → 86.01 | 102.72 → 100.33 | 108.27 → 101.10 | 185.88 → 109.75 | 2/3/2/3 |
+| 0 | scored-replication | 65.75 → 66.36 | 100.48 → 95.32 | 105.64 → 135.20 | 224.13 → 174.54 | 300.49 → 177.03 | 1/2/0/2 |
+| 0 | compact-scored | 29.65 → 28.84 | 53.23 → 51.17 | 71.16 → 101.64 | 95.63 → 139.51 | 95.63 → 139.51 | 1/1/0/0 |
+| 0 | compact-scored-replication | 31.75 → 30.65 | 42.50 → 44.40 | 48.20 → 64.73 | 73.42 → 67.86 | 73.42 → 67.86 | 1/0/0/1 |
+| 6 | SciFact | 10.41 → 7.19 | 12.11 → 8.51 | 16.04 → 10.10 | 40.50 → 23.49 | 92.93 → 24.97 | 3/3/3/3 |
+| 6 | scored | 66.21 → 65.05 | 88.09 → 91.67 | 123.05 → 116.47 | 143.11 → 183.55 | 186.91 → 209.44 | 3/0/1/2 |
+| 6 | scored-replication | 67.55 → 64.77 | 90.54 → 90.71 | 107.88 → 133.10 | 116.90 → 157.83 | 197.49 → 198.20 | 3/2/2/1 |
+| 6 | compact-scored | 37.78 → 36.39 | 58.11 → 59.95 | 90.20 → 90.14 | 147.39 → 91.85 | 147.39 → 91.85 | 1/0/1/1 |
+| 6 | compact-scored-replication | 43.39 → 38.02 | 88.69 → 59.32 | 99.66 → 79.23 | 126.31 → 88.40 | 126.31 → 88.40 | 1/1/1/1 |
+
+**The stability target was missed.** Without added load, SciFact's
+median and p95 improved in three of three pairs, p99 and maximum in
+two. In the third run the maximum nearly doubled. CPU busy time
+was 87.3%, 100% and 100% across these runs. With six extra tasks all
+four measures improved in all three pairs. Across the 12 original-layout
+Wikipedia pairs, median improved nine times and p95 seven times.
+With six extra tasks,
+p95 regressed in all three runs on the first scored panel.
+The untraced timings alone cannot isolate the cause of the outlier.
+
+We also ran three supplementary SciFact pairs without added tasks.
+Before these runs we required five consecutive one-second samples
+below 50% host CPU busy within a 60 s window. We left the original
+comparisons unchanged. All three supplementary pairs preserved the
+same responses, quality and decode totals. The third maximum still
+regressed even at lower CPU utilization.
+
+| Run | Median | p95 | p99 | Maximum | Host CPU busy | Gate |
+|---:|---:|---:|---:|---:|---:|---|
+| 1 | 6.04 → 4.26 | 7.12 → 5.36 | 7.95 → 6.49 | 8.62 → 7.44 | 46.3% | pass |
+| 2 | 6.49 → 4.74 | 7.91 → 5.75 | 9.15 → 7.22 | 10.22 → 7.97 | 53.0% | pass |
+| 3 | 6.34 → 4.61 | 7.51 → 5.53 | 9.15 → 8.65 | 13.31 → 21.65 | 54.0% | fail |
+
+In a separate trace with no extra tasks, median reranking fell from
+3.34 to 2.21 ms, while median CPU time across threads rose from
+12.82 to 13.67 ms per query. The slowest revised reply (91.06 ms)
+recorded zero physical read bytes. It spent 21.43 ms on candidates,
+22.50 ms in parallel decoding and 32.72 ms reranking, including
+29.62 ms of reranking off CPU. Process runnable time minus CPU time
+was 202.57 ms summed over threads. This shows CPU scheduling delays
+across stages. The trace cannot attribute the separate 98.29 ms
+untraced maximum to that cause. With six added tasks, p99 runnable
+time minus CPU time increased from 20.99 to 30.97 ms. A shared,
+bounded set of workers across search stages is worth testing before
+further changes to per-stage lane counts.
+
+In these SciFact traces, the largest RSS sample after each response
+rose from 140.0 to 151.3 MiB without added tasks and from 140.0 to
+156.5 MiB with six. Sampling can miss transient peaks. The 8 MiB
+threshold limits source size. For an 8 MiB input with single-letter
+words, 128 blocks × 344 slots × 240 tokens × 6 bytes bounds the new
+passage span payload at 60.5 MiB before table and allocator overhead.
+Wikipedia bypasses the span tables. Its highest measured process RSS
+across the 16 pairs went from 223.2 to 225.7 MiB.
+
+All 22 pairs preserved complete hierarchical responses including QZT
+work. SciFact retained Recall@5 of 0.7065, nDCG@10 of 0.64524 and
+866,716,489 decoded bytes per 300 questions. Wikipedia scored passage
+Recall@5 stayed at 38/40 and 40/40 on the two panels. The 282-chunk
+source decoded 3,911,058,210 and 3,757,418,926 bytes per 40 questions.
+The compact layout retained 692,872,938 and 637,578,619 bytes
+(82.3% and 83.0% below the respective 282-chunk totals). The new
+reader made no further reduction. The 282-chunk runs exceed the
+compact byte limits, so every such script gate fails regardless of
+speed. Five of six SciFact and one of four compact Wikipedia pairs
+passed the full script gates in the main comparison.
+
+<details>
+<summary>All second revision pairs and unmodified script gates</summary>
+
+| Extra CPU tasks | Panel and run | Median | p95 | p99 | Maximum | Host CPU busy | Gate |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 0 | SciFact 1 | 8.30 → 6.50 | 11.42 → 8.89 | 12.74 → 10.50 | 13.58 → 12.85 | 87.3% | pass |
+| 0 | SciFact 2 | 11.18 → 7.56 | 19.35 → 18.88 | 23.98 → 23.04 | 26.81 → 24.14 | 100.0% | pass |
+| 0 | SciFact 3 | 10.75 → 7.72 | 15.11 → 14.79 | 19.23 → 19.62 | 49.26 → 98.29 | 100.0% | fail |
+| 0 | scored 1 | 66.37 → 64.22 | 87.32 → 82.58 | 92.98 → 100.33 | 101.81 → 101.10 | 100.0% | fail |
+| 0 | scored 2 | 70.70 → 65.78 | 98.89 → 88.50 | 145.43 → 104.99 | 185.88 → 109.75 | 100.0% | fail |
+| 0 | scored 3 | 65.54 → 65.90 | 89.37 → 86.01 | 102.72 → 97.65 | 108.27 → 97.96 | 100.0% | fail |
+| 0 | scored-replication 1 | 65.75 → 67.58 | 91.66 → 95.32 | 105.64 → 135.20 | 300.49 → 177.03 | 99.6% | fail |
+| 0 | scored-replication 2 | 69.92 → 66.36 | 109.06 → 105.95 | 126.13 → 158.77 | 224.13 → 174.54 | 99.9% | fail |
+| 0 | scored-replication 3 | 62.96 → 63.00 | 100.48 → 89.07 | 103.44 → 110.62 | 118.16 → 122.71 | 96.0% | fail |
+| 0 | compact-scored 1 | 29.65 → 28.84 | 53.23 → 51.17 | 71.16 → 101.64 | 95.63 → 139.51 | 50.2% | fail |
+| 0 | compact-scored-replication 1 | 31.75 → 30.65 | 42.50 → 44.40 | 48.20 → 64.73 | 73.42 → 67.86 | 83.9% | fail |
+| 6 | SciFact 1 | 10.40 → 7.19 | 12.30 → 9.08 | 16.04 → 12.23 | 92.93 → 24.97 | 100.0% | pass |
+| 6 | SciFact 2 | 10.56 → 7.22 | 12.11 → 8.51 | 16.27 → 10.10 | 36.85 → 23.49 | 100.0% | pass |
+| 6 | SciFact 3 | 10.41 → 7.17 | 12.10 → 8.42 | 14.80 → 9.93 | 40.50 → 11.95 | 100.0% | pass |
+| 6 | scored 1 | 66.21 → 65.05 | 96.86 → 105.75 | 157.17 → 160.28 | 186.91 → 183.55 | 100.0% | fail |
+| 6 | scored 2 | 65.05 → 61.16 | 83.89 → 84.01 | 123.05 → 93.26 | 143.11 → 101.78 | 100.0% | fail |
+| 6 | scored 3 | 68.61 → 65.54 | 88.09 → 91.67 | 105.30 → 116.47 | 115.06 → 209.44 | 100.0% | fail |
+| 6 | scored-replication 1 | 61.76 → 59.50 | 80.28 → 75.15 | 107.88 → 87.40 | 114.21 → 198.20 | 100.0% | fail |
+| 6 | scored-replication 2 | 79.32 → 69.76 | 125.87 → 108.05 | 170.19 → 133.10 | 197.49 → 142.55 | 100.0% | fail |
+| 6 | scored-replication 3 | 67.55 → 64.77 | 90.54 → 90.71 | 106.14 → 139.88 | 116.90 → 157.83 | 100.0% | fail |
+| 6 | compact-scored 1 | 37.78 → 36.39 | 58.11 → 59.95 | 90.20 → 90.14 | 147.39 → 91.85 | 100.0% | fail |
+| 6 | compact-scored-replication 1 | 43.39 → 38.02 | 88.69 → 59.32 | 99.66 → 79.23 | 126.31 → 88.40 | 100.0% | pass |
+
+</details>
+
+#### Submitted build
+
+Clippy required a shorter reranking function. We moved the existing
+sort, merge and deduplication of local candidates to a helper. The
+release binary changed, so we repeated the same 22 pairs with no
+further performance tuning. Both readers returned identical responses
+and QZT work in each pair. Recall, nDCG and decode totals matched the
+second revision. All six SciFact comparisons improved on all four
+latencies. The runs without added tasks used 78.7%, 76.0% and 97.2%
+of host CPU. The different ambient load and previous outliers limit
+the evidence for sustained tail improvements.
+
+| Extra CPU tasks | Panel | Median | p95 | p99 | Median of maxima | Worst | Wins |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 0 | SciFact | 7.30 → 5.58 | 12.01 → 8.94 | 16.92 → 13.54 | 35.00 → 21.87 | 38.10 → 24.66 | 3/3/3/3 |
+| 0 | scored | 60.35 → 59.45 | 81.54 → 80.36 | 87.02 → 88.90 | 98.77 → 97.95 | 104.31 → 122.64 | 3/3/1/1 |
+| 0 | scored-replication | 58.38 → 57.43 | 77.42 → 76.29 | 82.62 → 81.16 | 149.04 → 87.24 | 156.58 → 130.55 | 3/3/3/3 |
+| 0 | compact-scored | 33.29 → 32.91 | 46.53 → 51.07 | 62.59 → 86.49 | 89.76 → 120.44 | 89.76 → 120.44 | 1/0/0/0 |
+| 0 | compact-scored-replication | 31.48 → 30.83 | 39.78 → 37.15 | 44.89 → 45.44 | 72.23 → 103.49 | 72.23 → 103.49 | 1/1/0/0 |
+| 6 | SciFact | 10.46 → 7.53 | 14.62 → 12.66 | 20.44 → 17.38 | 40.46 → 21.91 | 47.69 → 36.89 | 3/3/3/3 |
+| 6 | scored | 66.25 → 63.55 | 95.17 → 90.36 | 107.48 → 108.71 | 122.22 → 176.67 | 139.74 → 198.09 | 3/1/1/0 |
+| 6 | scored-replication | 63.51 → 62.80 | 89.24 → 96.56 | 111.80 → 114.27 | 132.44 → 127.85 | 173.43 → 161.01 | 2/0/1/2 |
+| 6 | compact-scored | 39.58 → 37.12 | 56.29 → 58.48 | 87.59 → 74.84 | 92.48 → 83.27 | 92.48 → 83.27 | 1/0/1/1 |
+| 6 | compact-scored-replication | 39.67 → 37.51 | 68.63 → 60.67 | 81.43 → 77.66 | 100.91 → 109.32 | 100.91 → 109.32 | 1/1/1/0 |
+
+On the 282-chunk layout, median and p95 improved in every run without
+added tasks. With six extra tasks median improved five times and p95
+only once in six comparisons. Wikipedia peak RSS stayed below 256 MiB,
+with a high of 230.25 MiB for the candidate. Compact p95 improved in
+two of four pairs and maximum in one. The submitted build passed
+6 of six SciFact gates and 0 of four compact Wikipedia gates.
+All 12 original-layout gates still failed. These are repeat
+measurements on known questions.
+
+<details>
+<summary>Submitted build pairs and unmodified script gates</summary>
+
+| Extra CPU tasks | Panel and run | Median | p95 | p99 | Maximum | Host CPU busy | Gate |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 0 | SciFact 1 | 7.30 → 5.58 | 9.74 → 7.41 | 12.62 → 9.36 | 18.76 → 12.97 | 78.7% | pass |
+| 0 | SciFact 2 | 7.23 → 5.51 | 12.01 → 8.94 | 16.92 → 13.54 | 35.00 → 21.87 | 76.0% | pass |
+| 0 | SciFact 3 | 9.61 → 6.80 | 13.43 → 9.81 | 23.14 → 19.42 | 38.10 → 24.66 | 97.2% | pass |
+| 0 | scored 1 | 60.35 → 59.45 | 81.54 → 80.47 | 87.02 → 88.90 | 104.31 → 97.95 | 95.6% | fail |
+| 0 | scored 2 | 51.28 → 50.31 | 65.60 → 65.36 | 70.52 → 69.24 | 74.53 → 74.98 | 81.5% | fail |
+| 0 | scored 3 | 63.17 → 61.75 | 86.92 → 80.36 | 95.98 → 108.55 | 98.77 → 122.64 | 98.0% | fail |
+| 0 | scored-replication 1 | 65.68 → 62.02 | 93.43 → 90.81 | 123.89 → 101.18 | 149.04 → 130.55 | 90.8% | fail |
+| 0 | scored-replication 2 | 52.04 → 50.65 | 72.45 → 69.35 | 79.71 → 72.20 | 156.58 → 85.93 | 85.4% | fail |
+| 0 | scored-replication 3 | 58.38 → 57.43 | 77.42 → 76.29 | 82.62 → 81.16 | 117.04 → 87.24 | 92.6% | fail |
+| 0 | compact-scored 1 | 33.29 → 32.91 | 46.53 → 51.07 | 62.59 → 86.49 | 89.76 → 120.44 | 84.9% | fail |
+| 0 | compact-scored-replication 1 | 31.48 → 30.83 | 39.78 → 37.15 | 44.89 → 45.44 | 72.23 → 103.49 | 83.2% | fail |
+| 6 | SciFact 1 | 10.46 → 7.53 | 14.62 → 12.93 | 22.72 → 19.90 | 40.46 → 36.89 | 100.0% | pass |
+| 6 | SciFact 2 | 9.83 → 7.14 | 14.17 → 11.08 | 20.44 → 14.05 | 47.69 → 21.91 | 100.0% | pass |
+| 6 | SciFact 3 | 10.67 → 7.75 | 14.77 → 12.66 | 19.63 → 17.38 | 32.82 → 21.38 | 99.9% | pass |
+| 6 | scored 1 | 67.28 → 65.43 | 100.62 → 109.71 | 125.26 → 177.30 | 139.74 → 198.09 | 99.8% | fail |
+| 6 | scored 2 | 64.01 → 62.33 | 81.82 → 86.76 | 105.55 → 98.30 | 107.15 → 176.67 | 99.5% | fail |
+| 6 | scored 3 | 66.25 → 63.55 | 95.17 → 90.36 | 107.48 → 108.71 | 122.22 → 133.14 | 99.7% | fail |
+| 6 | scored-replication 1 | 62.59 → 62.80 | 89.24 → 98.73 | 111.80 → 116.43 | 173.43 → 116.58 | 100.0% | fail |
+| 6 | scored-replication 2 | 63.51 → 60.19 | 83.50 → 84.25 | 92.20 → 102.54 | 100.81 → 161.01 | 99.2% | fail |
+| 6 | scored-replication 3 | 70.40 → 67.58 | 92.63 → 96.56 | 114.88 → 114.27 | 132.44 → 127.85 | 100.0% | fail |
+| 6 | compact-scored 1 | 39.58 → 37.12 | 56.29 → 58.48 | 87.59 → 74.84 | 92.48 → 83.27 | 99.9% | fail |
+| 6 | compact-scored-replication 1 | 39.67 → 37.51 | 68.63 → 60.67 | 81.43 → 77.66 | 100.91 → 109.32 | 100.0% | fail |
+
+</details>
+
 ### Decoder scheduling under CPU contention
 
 The control is `4369ca9`, the first revision of PR #37. Both binaries were
@@ -185,8 +404,8 @@ tails. The paired builds also differ in bitmap and token filtering.
 
 Both versions opened the same 282-chunk Wikipedia archive (1,181,167,547
 source bytes), hybrid QZI, clustered vectors and hierarchical routes.
-Use `scripts/bench-semantic.py` with `--compare-lexical`, both hierarchical
-options and each scored panel. For `scripts/bench-scifact.py` use
+Use `scripts/bench-semantic.py` with `--hierarchical --compare-lexical`
+and each scored panel. For `scripts/bench-scifact.py` use
 `--hierarchical --compare-lexical` with the same comparison binary.
 We rotated reader order within each question and reversed panel order
 on the second run. Each Wikipedia run timed 120 requests per reader
@@ -473,9 +692,9 @@ alone had a p95 of 44.57 ms. No single stage explains every outlier.
 The caller now helps score routed pages. Each available lane claims at
 most four consecutive selected pages at a time. One positioned read
 serves the run and each page still needs its own digest check. Complete
-QZT blocks retain their buffers through verification. Potion runs small
-batches locally and sends larger batches through the tokenizer's parallel
-iterator. Its pinned uncased BERT tokenizer permits direct WordPiece
+QZT blocks retain their buffers through verification. In that comparison
+Potion ran small batches on the caller and sent larger batches through
+the tokenizer's parallel iterator. Its pinned uncased BERT tokenizer permits direct WordPiece
 lookup on simple ASCII spans. Special-token candidates, control bytes
 and Unicode still use full normalization. The token order, cap and
 pooling are unchanged. To compare against the pinned tokenizer, run
@@ -958,13 +1177,17 @@ still defaults to ruri-v3-130m.
   inverse block frequency votes for words and pairs with a bonus for
   high vector rank.
 - Semantic search plans the union of the selected blocks and context.
-  It starts jobs in descending order of estimated payload. For a single
+  After trimming, two adjacent ranges contained in the same source block
+  form one job. Ranges separated by even one byte stay separate.
+  Jobs start in descending order of estimated payload. For a single
   chunk, charge compressed input, the complete decoded chunk and the
   trimmed output. For a crossing range, charge the conservative estimate
   used by literal search. A single decoder runs on the caller.
   Otherwise up to eight workers share a queue while the caller waits.
-  The cap is the smaller of available CPUs and one lane per MiB of
-  planned decoding rounded up. The largest simultaneous charges must fit
+  Start with one lane per MiB of planned decoding, rounded up. Above
+  one MiB, allow one more lane if each lane would have at least four
+  jobs on average. Available CPUs and the eight-worker cap still apply.
+  The largest simultaneous charges must fit
   48 MiB for parallel decoding. A single larger job runs alone.
   The trace reports this estimate as `decode.planned_payload_bytes`.
   It excludes saved fragments, allocator overhead, stacks and decoder
@@ -981,22 +1204,34 @@ still defaults to ruri-v3-130m.
   bytes again. For routed archives of at most 8 MiB of source, the
   reader also retains word offsets and a rejection key derived from
   the first and last folded ASCII bytes and length. Non-ASCII words
-  always go through Unicode case folding. Slots belong to a block and
-  section ordinal in one pinned snapshot. Every query checks center
-  blocks, compares tokens in the current verified text and recomputes
-  BM25 using the selected sections. Closing the reader frees both caches.
+  always go through Unicode case folding. Section slots belong to a
+  block and section ordinal. Passage slots use the block, stride and
+  whether the start is inside the stride. These keys use coordinates
+  before UTF-8 trimming in a single pinned snapshot. Each query checks
+  center blocks, compares tokens in the current verified text and
+  recomputes BM25 for its selections. Closing the reader frees the tables.
   Local ranking checks block starts and the original grid.
   Within a stride it also tries a long line start or a half-stride
   offset to keep a subject with its explanation. Blank spans are skipped.
   Up to 64 passages join the dense shortlist by local relevance. The
   encoder rescores the union at full precision. Only positive cosines qualify.
+  For multi-document batches of at most 64 KiB, Potion sizes the team
+  by complete groups of 16 texts and 8 KiB of input. The smaller count
+  applies, capped by four and available parallelism. Below two lanes the
+  caller runs the entire batch. Otherwise it processes the first slice
+  while scoped workers process the others. Results keep input order.
+  Query embeddings and larger batches keep their original path.
 - Local relevance starts at 0.03 times neighborhood BM25. Add 0.45
   for a line opening with a strong subject in Markdown (`**`) or
   wikitext (`'''`) if the complete token sequence inside the delimiters
   appears in the query. This requires at least three bytes between the
   markers on the same line of verified text. The `bm25` field keeps the
   original BM25 value.
-- The score adds local relevance to cosine, plus 0.05 per distinct
+- Build sets of query words and qualifying pairs once. Scan each
+  passage in order using the same ASCII rejection keys as BM25.
+  Every rejected token advances the opening position and breaks
+  adjacency. A key match still requires exact folded text equality.
+  The score adds local relevance to cosine, plus 0.05 per distinct
   shared token (at least three bytes), 0.11 per distinct shared adjacent
   pair (at least six token bytes) and 0.22 if a line starts the passage
   and its first four tokens include a qualifying shared token. A passage
