@@ -109,6 +109,173 @@ rank. The additional requests count toward process peak RSS but do not
 enter the panel's timing, vector read or decode statistics. These are
 known regression cases, not a new independent sample.
 
+### Decoder scheduling under CPU contention
+
+The control is `4369ca9`, the first revision of PR #37. Both binaries were
+built with Rust 1.96 in release mode with Accelerate, six Rayon threads
+and the same Potion model. The host was a ten-core Apple M4. For the
+loaded comparison, six single-process CPU loops repeatedly hashed a
+private 64 KiB buffer with SHA-256. The loops started before the readers
+and stopped after each pair, with a 180 s safety limit. We sampled host
+CPU ticks before and during the run. Other applications continued to run.
+This controls added demand without isolating the cores or the filesystem.
+We did not change scheduling priority.
+
+Separate diagnostic sessions used `MEMORY_PAGER_TRACE_SEARCH=1` with one
+warm-up followed by both Wikipedia panels (80 questions) or SciFact
+(300 questions). On macOS we sampled `proc_pid_rusage` v4 before sending
+each question and after reading its reply. We converted Mach ticks to
+microseconds. Runnable time minus user and system time estimates time
+ready for CPU across the process. It can exceed elapsed time because
+threads overlap. The last lane is the one with the largest
+`start_us + wall_us`. Its off-CPU time outside reads includes synchronization.
+Physical reads are process counters and can differ from file bytes requested.
+
+The revised parallel reader lets the caller wait after vector scoring.
+It launches one more thread but keeps the same number of concurrent
+decodes and the same payload bound. Workers verify whole blocks as they
+finish. The caller assembles and authenticates only split blocks. Short
+single-lane reads stay inline. We also skip column counts that cannot
+affect a later stripe, check empty intersections in 16-byte groups with
+a byte tail and reject impossible ASCII tokens before BM25 lookup.
+
+#### Identifying the queueing delay
+
+We first ran the control with 0, 6, 6 and 0 extra CPU tasks. The
+Wikipedia caller finished last in 44/160 decodes without added work
+and 94/160 with six extra tasks. The median last-lane time off CPU
+outside reads rose from 10.78 to 31.21 ms. SciFact's corresponding p99
+rose from 2.74 to 28.61 ms. We also saw storage stalls.
+One 643.91 ms Wikipedia response without added work spent 523.43 ms on
+candidates and recorded 77,024 KiB of physical reads.
+
+To check the caller specifically we sampled its Darwin thread state and
+priority approximately every millisecond while awaiting replies in
+separate loaded sessions (control, revised, revised, control). We used
+the interior of the estimated parallel interval, excluding 750 µs at
+both ends. The process start of each query is approximate because the
+parent timestamps the pipe write. Of 6,020 Wikipedia control samples
+in the running/runnable state, 4,760 showed a current priority below the
+base of 31. The control caller was last in 124/160 decodes. In the
+revised sessions it was sleeping in 2,549/3,639 interior samples.
+The busiest thread could previously claim a chunk and then wait for CPU
+while other workers exhausted the queue. The revision removes that
+dependency. A priority sample alone cannot distinguish waiting from
+execution or prove the cause of an individual deadline miss.
+
+Physical read traffic differed between diagnostic sessions. Restricting
+to matched questions with zero physical bytes read by **both** processes
+gave the following results in ms. These are secondary diagnostics.
+The end-to-end results below retain every query.
+
+| Diagnostic | Wikipedia, 80 pairs | SciFact, 589 pairs |
+| --- | ---: | ---: |
+| Parallel decode median | 55.07 → 36.29 | 2.26 → 2.26 |
+| Parallel decode p99 | 123.95 → 92.68 | 34.53 → 15.30 |
+| Last lane off CPU outside reads, p95 | 60.29 → 7.44 | 0.76 → 0.21 |
+| Process runnable minus CPU, median | 95.11 → 66.14 | 0.89 → 0.72 |
+| Process CPU, median | 306.48 → 310.31 | 18.35 → 17.97 |
+
+Wikipedia CPU time rose slightly even as parallel elapsed time fell.
+The sampled SciFact end-to-end maximum rose from 78.20 to 89.88 ms.
+Session order, scheduling, sampling and page cache state can affect the
+tails. The paired builds also differ in bitmap and token filtering.
+
+#### Paired measurements with six extra CPU tasks
+
+Both versions opened the same 282-chunk Wikipedia archive (1,181,167,547
+source bytes), hybrid QZI, clustered vectors and hierarchical routes.
+Use `scripts/bench-semantic.py` with `--compare-lexical`, both hierarchical
+options and each scored panel. For `scripts/bench-scifact.py` use
+`--hierarchical --compare-lexical` with the same comparison binary.
+We rotated reader order within each question and reversed panel order
+on the second run. Each Wikipedia run timed 120 requests per reader
+(40 questions in forward, reverse and forward order). SciFact used 300
+questions per run. The first replication comparison also checked 167
+historical questions outside the timing window. Tracing was off.
+Host CPU busy time rounded to 100% for each loaded pair.
+
+| Run | Median ms | p95 ms | p99 ms | Maximum ms |
+| --- | ---: | ---: | ---: | ---: |
+| scored 1 | 154.98 → 92.77 | 358.83 → 294.62 | 524.83 → 368.50 | 535.48 → 384.83 |
+| scored 2 | 149.29 → 95.43 | 313.06 → 273.84 | 482.98 → 409.43 | 1326.52 → 491.34 |
+| scored 3 | 166.23 → 100.44 | 328.38 → 212.86 | 423.93 → 237.00 | 715.93 → 254.53 |
+| scored-replication 1 | 141.53 → 84.95 | 279.99 → 184.21 | 468.25 → 212.54 | 500.51 → 277.28 |
+| scored-replication 2 | 191.85 → 97.36 | 394.66 → 265.45 | 464.65 → 403.51 | 703.63 → 607.67 |
+| scored-replication 3 | 145.28 → 84.87 | 270.83 → 160.56 | 354.17 → 242.36 | 420.26 → 262.07 |
+| sci 1 | 10.56 → 10.37 | 18.26 → 17.23 | 32.51 → 29.70 | 85.21 → 38.61 |
+| sci 2 | 11.53 → 10.97 | 53.76 → 22.42 | 223.92 → 82.06 | 239.21 → 122.05 |
+| sci 3 | 9.83 → 9.20 | 12.72 → 11.87 | 16.51 → 13.89 | 50.01 → 27.16 |
+
+All nine comparisons improved all four warm latency statistics. The
+largest observation over the three runs fell from 1,326.52 to 491.34 ms
+on scored and from 703.63 to 607.67 ms on replication. SciFact p99 had
+a median of 32.51 → 29.70 ms across runs. These are observations under
+contention. The wide run-to-run ranges preclude a latency guarantee.
+The largest Wikipedia RSS increased from 221,741,056 to 234,274,816
+bytes and stayed under 256 MiB.
+
+The paired harnesses required identical JSON replies including QZT
+work and checked citations against source bytes. Scored passage recall@5
+was 38/40 and 40/40. SciFact recall@5 was 0.7065 and nDCG@10 was
+0.64524 with 866,716,489 decoded bytes. All three SciFact gates passed.
+The original Wikipedia layout still decoded 3,911,058,210 and
+3,757,418,926 bytes per panel. All six original-layout reports failed
+the separate compact decode limits. No gate was relaxed.
+
+One additional paired comparison per panel used the same source in
+512 KiB chunks with its own pins under the same added load. Both passed
+all gates with identical replies and 692,872,938 and 637,578,619 decoded
+bytes. The 82.3% and 83.0% reductions come from the existing layout.
+
+| Compact panel | Median ms | p95 ms | p99 ms | Maximum ms |
+| --- | ---: | ---: | ---: | ---: |
+| scored | 76.80 → 54.50 | 156.34 → 129.21 | 206.01 → 172.14 | 266.92 → 175.41 |
+| scored-replication | 77.95 → 53.78 | 181.51 → 162.47 | 246.17 → 214.84 | 420.75 → 243.96 |
+
+#### Cross-check against main without injected load
+
+This separate comparison against `f27196f` includes all of PR #37.
+Ambient CPU utilization was still 97.9–99.6%. We repeated SciFact twice
+after the first p99 regression. The paired replies and decode volumes
+matched throughout. All five medians and p95s improved. **SciFact p99
+improved twice out of three and its maximum regressed twice.** Only
+SciFact run 2 passed the full gate in this cross-check. The loaded
+results do not demonstrate stable tail improvement across environments.
+
+| Run | Median ms | p95 ms | p99 ms | Maximum ms |
+| --- | ---: | ---: | ---: | ---: |
+| scored | 75.01 → 67.02 | 112.39 → 107.56 | 122.49 → 120.03 | 198.41 → 125.01 |
+| scored-replication | 73.50 → 67.15 | 103.04 → 94.01 | 117.08 → 107.75 | 118.39 → 110.23 |
+| SciFact 1 | 10.18 → 9.67 | 12.99 → 12.29 | 15.24 → 16.02 | 59.64 → 81.43 |
+| SciFact 2 | 10.59 → 10.30 | 13.59 → 13.15 | 18.69 → 15.25 | 50.36 → 20.14 |
+| SciFact 3 | 10.63 → 10.25 | 14.47 → 13.29 | 18.41 → 16.55 | 28.55 → 37.21 |
+
+#### AArch64 kernel experiment
+
+The release build already emitted NEON `and.16b` and `cnt.16b` for bitmap
+intersection and column popcount. The empty test still branched per byte.
+An isolated AArch64 experiment compared equivalent results against
+handwritten instructions, including fused AND, CNT, UADALP and a nonzero
+reduction. Times are median thread CPU ns over nine rotating trials after
+warm-up. Each trial used 300,000 bitmap calls per variant or 60 scans of
+8,192 packed 64-byte rows with a 64 KiB lookup table. Inputs were
+deterministic synthetic data. Bitmap counts, emptiness, output bytes and
+every row score were checked before timing.
+
+| Operation | Original Rust | Rust, 16-byte zero test | Handwritten AArch64 |
+| --- | ---: | ---: | ---: |
+| 512-byte bitmap, empty | 188.01 | 19.74 | 13.83 |
+| 512-byte bitmap, first byte survives | 12.23 | 17.68 | 14.71 |
+| Packed lookup score, per row | 19.08 | — | 17.61 |
+
+The handwritten score used four indexed loads and two accumulators.
+Neither the score nor the nonempty test consistently beat the compiler
+across trials. The empty case benefits substantially from wide comparisons
+in safe Rust. These isolated times exclude authentication, decompression,
+I/O and top-k selection. They do not establish an end-to-end benefit from
+assembly. The product retains its unsafe-code prohibition.
+
 ### Reducing repeated work in semantic search
 
 Against `f27196f`, the reader moves a QZT output buffer directly into
@@ -527,9 +694,12 @@ stderr containing timings and physical work counts without the query
 or evidence. `semantic.total_us` includes query embedding through ranking,
 excluding serialization. `vector_us` and `lexical_us` overlap within
 `candidates_us`. Within `neighborhood_us`, `decode.parallel_us` covers
-worker creation through completion, `join_us` measures the caller's
-remaining wait after its own jobs, and `verify_us` includes reassembly
-and block verification. `decoder_sum_us` sums elapsed QZT call durations
+worker creation through completion, including checks of whole blocks.
+`join_us` measures the caller's wait for parallel workers after launch.
+`verify_us` covers reassembly and checks of split blocks. In the historical
+measurements below the caller also decoded in parallel, so join measured
+its residual wait and all block checks ran during reassembly.
+`decoder_sum_us` sums elapsed QZT call durations
 across workers. It can exceed wall time. `slowest_job_us` measures the
 longest individual call. Timed comparisons leave tracing off.
 
@@ -587,7 +757,7 @@ trace still spent 130.0 ms probing lexical indexes.
 On the original Wikipedia layout the ordered reader spent a median
 37.79 ms waiting for lane results within 41.54 ms of neighborhood
 work. Producers spent a combined 11.24 ms waiting to send. These
-overlap. The caller now decodes too, so join time measures only its
+overlap. The caller also decoded in that comparison, so join measured its
 residual wait. The scheduling change alone did not shorten overall
 neighborhood time on wide chunks. For SciFact the ordered path used
 4.12 ms for neighborhoods, including 2.06 ms waiting for lanes. Ranking
@@ -791,24 +961,27 @@ still defaults to ruri-v3-130m.
   It starts jobs in descending order of estimated payload. For a single
   chunk, charge compressed input, the complete decoded chunk and the
   trimmed output. For a crossing range, charge the conservative estimate
-  used by literal search. Up to eight decoders including the caller
-  share a queue, capped by available CPUs and one lane per MiB of
+  used by literal search. A single decoder runs on the caller.
+  Otherwise up to eight workers share a queue while the caller waits.
+  The cap is the smaller of available CPUs and one lane per MiB of
   planned decoding rounded up. The largest simultaneous charges must fit
   48 MiB for parallel decoding. A single larger job runs alone.
   The trace reports this estimate as `decode.planned_payload_bytes`.
   It excludes saved fragments, allocator overhead, stacks and decoder
   scratch. QZT authenticates whole chunks even when the output range
   is trimmed. Only fragments of requested blocks
-  are retained. The reader reassembles and verifies each block against
-  the catalog before ranking. Literal lookahead remains conditional.
+  are retained. Workers check complete blocks against the catalog.
+  The caller checks split blocks after reassembly, before ranking.
+  Literal lookahead remains conditional.
   When all context edges fit in 4 MiB, the same pinned reader can reuse
   verified prefixes (up to 1,248 bytes) and suffixes (up to 768 bytes).
   Center blocks are always read again. This can change per-query work
   counters on repeated requests. A cached edge reflects the immutable
   snapshot at verification time. Use `archive read` to check the current
   bytes again. For routed archives of at most 8 MiB of source, the
-  reader also retains word offsets and the lowercase ASCII initial
-  (zero for Unicode) per verified section. Slots belong to a block and
+  reader also retains word offsets and a rejection key derived from
+  the first and last folded ASCII bytes and length. Non-ASCII words
+  always go through Unicode case folding. Slots belong to a block and
   section ordinal in one pinned snapshot. Every query checks center
   blocks, compares tokens in the current verified text and recomputes
   BM25 using the selected sections. Closing the reader frees both caches.
