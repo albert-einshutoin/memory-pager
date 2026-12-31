@@ -1308,7 +1308,7 @@ fn section_positions_follow_source_blocks_across_queries() {
     for query in ["風見鶏", "ROSE"] {
         let score = |slots| section_scores(query, &[BLOCK], &pages[1..], slots).unwrap();
         let fresh = score(&[]);
-        assert!(!fresh.is_empty());
+        assert_ne!(fresh, [] as [(Range<usize>, f64); 0]);
         assert_eq!(score(&cache), fresh);
     }
 }

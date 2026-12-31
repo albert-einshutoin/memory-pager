@@ -400,5 +400,5 @@ fn packed_hybrid_intersects_dense_and_sparse_lists_across_a_boundary() {
     assert_eq!(hints.version, 2);
     assert_eq!(hints.blocks("xxx").unwrap(), (0..25).collect::<Vec<_>>());
     assert_eq!(hints.blocks("xxxy").unwrap(), [24]);
-    assert!(hints.blocks("xxxa").unwrap().is_empty());
+    assert_eq!(hints.blocks("xxxa").unwrap(), [] as [usize; 0]);
 }
