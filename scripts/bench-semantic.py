@@ -150,6 +150,7 @@ def session(args, source, binary, sets, summary, root):
                 for key in ("vector_pages", "vector_pages_read", "vector_pages_considered", "routes_open_bytes"):
                     reply.pop(key, None)
                 return reply
+            return line
 
         try:
             send(probe, False)
@@ -205,16 +206,17 @@ def run(args, source, sets, *binaries, history=None):
         for order in (cases, reversed(cases), cases):
             for case in order:
                 replies = [send(case, True) for send in clients]
-                if args.compare_index_blake3:
-                    require(replies[0] == replies[1], "search result changed after repacking")
+                if args.compare_index_blake3 or args.compare_lexical:
+                    require(replies[0] == replies[1], "paired search responses differ")
                 clients.reverse()
         # Check earlier questions once, outside the timed panel. Keep the
         # same reader processes, pins, byte oracle and peak RSS limit.
         if history:
             for group in history.values():
                 for case in group:
-                    for send in clients:
-                        send(case, False)
+                    replies = [send(case, False) for send in clients]
+                    if args.compare_lexical:
+                        require(replies[0] == replies[1], "historical search responses differ")
     return summaries
 
 
@@ -285,12 +287,17 @@ def benchmark(args, source):
         passed &= candidate["max_vector_read_bytes"] + candidate["routes_open_bytes"] < baseline["vector_bytes"]
     if panel in SCORED_PANELS:
         passed &= scored_gate(candidate, baseline, panel, args.hierarchical and not args.compare_hierarchical)
-    if args.compare_hierarchical:
+    if args.compare_lexical:
+        # Exact response equality above includes physical QZT work.
+        limit = {"scored-replication": 637_578_619, "scored": 692_872_938}
+        passed &= candidate[panel]["total_decoded_bytes"] <= limit[panel]
+        passed &= candidate["warm"]["max_ms"] < baseline["warm"]["max_ms"]
+    elif args.compare_hierarchical:
         passed &= decode_gate(candidate, baseline, panel)
         passed &= all(preserves_ranks(candidate[key], baseline[key]) for key in history)
         if args.compare_snapshot:
             passed &= 5 * candidate[panel]["total_decoded_bytes"] <= 4 * baseline[panel]["total_decoded_bytes"]
-    return dict(panel_sha256=digest, hierarchical=args.hierarchical,
+    return dict(panel_sha256=digest, hierarchical=args.hierarchical, compare_lexical=args.compare_lexical,
                 compare_hierarchical=args.compare_hierarchical, baseline=baseline,
                 candidate=candidate, passed=passed)
 
@@ -311,9 +318,15 @@ if __name__ == "__main__":
                         help="also use hierarchy on baseline and require less decoding and lower maximum latency")
     parser.add_argument("--check-history", action="store_true",
                         help="also require no citation or scored rank loss on the 167 earlier questions")
+    parser.add_argument("--compare-lexical", action="store_true",
+                        help="compare identical hierarchical responses on the same compact archive")
     parser.add_argument("--compare-snapshot", nargs=5, metavar=("STORE", "CATALOG", "INDEX", "QZI", "ROUTES"),
                         help="compare with a separately pinned layout and require at least 20%% less decoding")
     arguments = parser.parse_args()
+    if arguments.compare_lexical:
+        if arguments.compare_snapshot or arguments.compare_hierarchical:
+            parser.error("--compare-lexical is a separate same-layout comparison")
+        arguments.compare_hierarchical = True
     if arguments.compare_snapshot:
         if not arguments.compare_hierarchical:
             parser.error("--compare-snapshot requires --compare-hierarchical")

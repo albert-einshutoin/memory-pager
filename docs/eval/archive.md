@@ -109,6 +109,140 @@ rank. The additional requests count toward process peak RSS but do not
 enter the panel's timing, vector read or decode statistics. These are
 known regression cases, not a new independent sample.
 
+### Lexical probe comparison
+
+Use the same compact Wikipedia archive, Potion weights and trusted
+pins for both binaries. Build `PREVIOUS` from `12073ad` and `mp` from
+the candidate with `cargo build --release --locked --features accelerate
+--bin memory-pager` on Apple Silicon. Set `RAYON_NUM_THREADS=6`.
+
+```sh
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$PREVIOUS" \
+  --panel scored-replication --hierarchical --compare-lexical --check-history
+python3 -B scripts/bench-semantic.py "$mp" "$CORPUS" "$STORE" "$PIN" "$VECTOR" \
+  --qzi-root-blake3 "$ROOT" --routes-blake3 "$ROUTES" --compare "$PREVIOUS" \
+  --panel scored --hierarchical --compare-lexical
+python3 -B scripts/bench-scifact.py "$mp" "$SCIFACT_ZIP" "$WORK" \
+  --compare "$PREVIOUS" --hierarchical --compare-lexical
+```
+
+This comparison requires byte-identical JSON responses, including every
+score, span, citation, digest, vector page count and QZT work counter.
+It also enforces the previous compact QZT budgets of 637,578,619 and
+692,872,938 decoded bytes for the two Wikipedia panels and 866,716,489
+for SciFact. The warm median, p95 and maximum must each decrease. Use
+the separate layout comparison below when changing QZT chunk sizes.
+
+Workers share decoded frames for the duration of a query. The bitmap
+table holds at most 16 MiB of page data and the packed QZI table at most
+8 MiB. Slot metadata and temporary worker buffers are separate. Once the
+budget is exhausted, subsequent misses still read and check the required
+frames. Concurrent misses can duplicate a read. QZT continues to check
+the logical bucket digest and posting bounds. The next query must read
+and authenticate its own frames. No sidecar rebuild is required.
+
+For an independent trace, set `MEMORY_PAGER_TRACE_SEARCH=1` as described
+below. Under `semantic.lexical`, `qzi_sum_ns` and `bitmap_sum_ns` sum
+probe durations across workers. Each table reports frame reads, reuse
+hits, stored bytes, and elapsed nanoseconds for reading, checking the
+stored frame hash and decoding. These counters describe the Memory Pager
+wrapper. Native `QZIDSK01` reads contribute to QZI probe time but bypass
+the packed frame counters. QZT's logical hash checks, posting decode and
+intersection are included in QZI probe time. `queue_sum_us` counts time
+obtaining jobs and `slowest_worker_us` is the longest worker duration.
+These overlapping durations do not add up to `semantic.lexical_us`.
+
+#### What made the probes slow
+
+An instrumented build of `12073ad` reproduced the earlier 130 ms
+lexical tail. The slowest of 80 Wikipedia probes took 155.05 ms.
+Four workers spent 601 ms combined on 80 terms. Reading the bitmap
+frames accounted for 306 ms of that sum, checking them for 21 ms and
+decoding them for 42 ms. The corresponding QZI figures were 97, 11
+and 32 ms. Another 88 ms covered the rest of QZI probing, including
+logical verification and posting processing. Taking jobs cost under
+0.02 ms combined. Elapsed read time also includes scheduling delays.
+That request loaded 858 buckets for 211 distinct bucket IDs and
+2,101 bitmap frames for 883 distinct IDs.
+
+The revised reader starts the bitmap intersection with only the owners
+returned by QZI and can stop once no eligible bit remains. It also skips
+looking for a second passage start when no midpoint can belong to a
+retained section and there is no dense grid row. ASCII-only passages
+count the same alphanumeric runs with a byte scan. Mixed text still uses
+the Unicode tokenizer.
+
+| Independent trace | Packed QZI reads | Bitmap reads | Combined stored bytes requested |
+| --- | ---: | ---: | ---: |
+| Wikipedia, 80 questions | 61,161 → 16,835 | 155,549 → 63,156 | 2,146,406,219 → 787,891,750 |
+| SciFact, 300 questions | 61,273 → 25,445 | 41,285 → 19,458 | 22,030,935 → 10,136,416 |
+
+These are application reads, including filesystem cache hits. The trace
+passes ran separately under different host loads. During a high-load
+candidate trace both lexical and vector work took about 229 ms on one
+request. Fewer page reads cannot bound scheduler or storage delays.
+
+#### Paired results against 12073ad
+
+Three runs used the 1,181,167,547-byte Wikipedia corpus and BEIR
+SciFact on a 10-core Apple Silicon host. Each row shows warm end-to-end
+milliseconds before → after, with tracing off. The second run reversed
+the dataset order. Only the first replication run checked history.
+This first series used the initial implementation of slot reservation,
+as did the independent diagnostic traces above.
+
+| Panel and run | Median | p95 | Maximum | All gates |
+| --- | ---: | ---: | ---: | --- |
+| Wikipedia replication 1 | 93.19 → 72.97 | 169.89 → 128.59 | 291.17 → 191.80 | pass |
+| Wikipedia replication 2 | 78.13 → 63.56 | 136.62 → 105.07 | 186.07 → 377.74 | fail |
+| Wikipedia replication 3 | 75.51 → 57.61 | 117.09 → 91.32 | 316.08 → 298.80 | pass |
+| Wikipedia scored 1 | 76.66 → 58.36 | 105.31 → 88.13 | 124.41 → 132.16 | fail |
+| Wikipedia scored 2 | 74.43 → 57.66 | 109.13 → 91.41 | 163.01 → 148.34 | pass |
+| Wikipedia scored 3 | 67.93 → 53.50 | 108.13 → 81.02 | 126.04 → 165.69 | fail |
+| SciFact 1 | 17.47 → 14.29 | 48.11 → 47.24 | 64.61 → 62.53 | pass |
+| SciFact 2 | 16.06 → 12.74 | 44.64 → 41.41 | 58.85 → 62.08 | fail |
+| SciFact 3 | 14.62 → 11.93 | 29.07 → 26.94 | 76.80 → 82.10 | fail |
+
+The maximum latency target failed in five comparisons. All nine
+improved median and p95. One-minute load averages ranged from 42 to 57
+at the start of the comparisons. These observations cannot isolate the
+effect of contention on individual outliers. Peak Wikipedia warm RSS
+increased from 141.56 to 163.94 MiB.
+
+Responses matched byte for byte, including the 167 earlier Wikipedia
+cases. Scored Recall@5 stayed at 40/40 and 38/40 respectively. SciFact
+Recall@5 stayed at 70.65% and nDCG@10 at 0.64524. Both readers decoded
+exactly the QZT volumes listed above.
+
+#### Final Rust 1.94-compatible reader
+
+The stable CI compiler deprecated `fetch_update`. To keep supporting
+Rust 1.94 the final build reserves the same capacity with a checked
+compare-and-exchange loop. The following series repeated the protocol
+against the original baseline with this build. Starting one-minute
+load averages were 19–30. Compare each row within its own run.
+
+| Panel and run | Median | p95 | Maximum | All gates |
+| --- | ---: | ---: | ---: | --- |
+| Wikipedia replication 1 | 70.83 → 55.48 | 110.60 → 96.07 | 140.40 → 204.55 | fail |
+| Wikipedia replication 2 | 71.24 → 54.63 | 196.70 → 127.19 | 871.90 → 476.08 | pass |
+| Wikipedia replication 3 | 77.44 → 57.12 | 135.08 → 107.32 | 433.39 → 231.36 | pass |
+| Wikipedia scored 1 | 60.80 → 46.99 | 91.93 → 70.10 | 111.64 → 133.95 | fail |
+| Wikipedia scored 2 | 54.98 → 42.21 | 72.22 → 55.22 | 82.80 → 74.61 | pass |
+| Wikipedia scored 3 | 74.10 → 55.50 | 97.95 → 79.55 | 146.28 → 194.69 | fail |
+| SciFact 1 | 11.49 → 9.14 | 22.60 → 20.16 | 56.03 → 38.69 | pass |
+| SciFact 2 | 10.93 → 8.75 | 19.81 → 18.99 | 32.39 → 39.09 | fail |
+| SciFact 3 | 15.81 → 12.86 | 25.05 → 21.81 | 149.34 → 97.33 | pass |
+
+All responses, recall scores and QZT volumes again matched the
+baseline. Median and p95 fell in all nine comparisons. Four failed
+the maximum latency gate, including two of three scored runs. The
+worst observed replication latency fell from 871.90 to 476.08 ms, but
+replication p99 rose in all three runs. Peak Wikipedia warm RSS rose
+from 143.16 to 165.89 MiB. The reader does not reliably reduce tail
+latency.
+
 ### Parallel QZT decoding
 
 To compare a multi-MiB QZT with a new layout, keep the original archive
@@ -120,8 +254,9 @@ original QZT layout. Save the new catalog and QZT pins separately,
 then run `index-semantic`, `index-qzi` and `index-routes` as described
 below. Never copy the old sidecars to the new directory.
 
-Use the two paired Wikipedia commands above with the new archive and
-pins, appending this option to each command:
+Use the two Wikipedia commands under “Compare QZT work with the previous
+hierarchical reader” with the new archive and pins. Append this option
+to each `--compare-hierarchical` command:
 
 ```sh
 --compare-snapshot "$OLD_STORE" "$OLD_PIN" "$OLD_VECTOR" "$OLD_ROOT" "$OLD_ROUTES"

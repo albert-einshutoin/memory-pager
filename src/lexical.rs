@@ -242,12 +242,13 @@ impl<'a> Bm25<'a> {
         }
         let mut word = String::new();
         for (i, text) in passages.iter().enumerate() {
-            for term in token_slices(text) {
-                lengths[i] += 1.;
+            let mut count = 0_u32;
+            let mut record = |term: &str| {
+                count += 1;
                 if term.is_ascii() {
                     let first = usize::from(term.as_bytes()[0].to_ascii_lowercase());
                     if lengths_by_initial[first] & (1 << (term.len() % 64)) == 0 {
-                        continue;
+                        return;
                     }
                     word.clear();
                     word.push_str(term);
@@ -262,7 +263,25 @@ impl<'a> Bm25<'a> {
                         list.push((base + i, 1));
                     }
                 }
+            };
+            if text.is_ascii() {
+                let bytes = text.as_bytes();
+                let mut start = 0;
+                for (end, b) in bytes.iter().enumerate() {
+                    if !b.is_ascii_alphanumeric() {
+                        if end > start {
+                            record(&text[start..end]);
+                        }
+                        start = end + 1;
+                    }
+                }
+                if start < bytes.len() {
+                    record(&text[start..]);
+                }
+            } else {
+                token_slices(text).for_each(record);
             }
+            lengths[i] = f64::from(count);
         }
         Self {
             postings,
@@ -387,7 +406,16 @@ mod tests {
 
     #[test]
     fn neighborhood_matches_indexed_scores_across_scripts() {
-        let docs = ["CAR car 車庫には猫", "ΟΔΟΣ İSTANBUL 車庫", "", "other 車"];
+        let docs = [
+            "CAR car 車庫には猫",
+            "ΟΔΟΣ İSTANBUL 車庫",
+            "",
+            "other 車",
+            "CAR, car_Car!7",
+            "  ;;car\nCAR",
+            "one-12/TWO",
+            "CAR\0car",
+        ];
         let counts = docs.map(|text| counts(tokenize(text)));
         let query = "Car 車庫 猫 ΟΔΟΣ İSTANBUL";
         assert_eq!(

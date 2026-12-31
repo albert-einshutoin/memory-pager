@@ -89,7 +89,7 @@ def no_regression(current, previous):
                 "median_decoded_bytes", "max_decoded_bytes", "total_decoded_bytes")))
 
 
-def benchmark(binary, dataset, work, compare=None, hierarchical=False):
+def benchmark(binary, dataset, work, compare=None, hierarchical=False, compare_lexical=False):
     source = work / "corpus.txt"
     starts, ids, cases = prepare(dataset, source)
     cmd = [binary, "--store", work / "archive"]
@@ -110,6 +110,8 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False):
         commands["previous"] = [compare, *commands["selective"][1:]]
     if hierarchical:
         commands["selective"].append("--hierarchical")
+        if compare_lexical:
+            commands["previous"].append("--hierarchical")
     results = {key: [] for key in commands}
     budgets = {key: [] for key in commands}
     totals = {}
@@ -121,6 +123,7 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False):
         try:
             for i, (text, gold) in enumerate([cases[0], *cases]):
                 request = json.dumps(text).encode() + b"\n"
+                paired = []
                 for key in order:
                     selective = key != "full"
                     child = children[key]
@@ -129,6 +132,8 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False):
                     child.stdin.flush()
                     line = child.stdout.readline(256 * 1024)
                     ms = (time.perf_counter_ns() - t0) / 1e6
+                    if compare_lexical and selective:
+                        paired.append(line)
                     reply = json.loads(line)
                     total = routes["pages"] if selective else math.ceil(reply["rows"] / 8192)
                     count = reply["vector_pages_read"]
@@ -151,6 +156,8 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False):
                         volume = reply["work"]["decoded_bytes"]
                         require(0 < volume <= starts[-1], "invalid QZT decode volume")
                         results[key].append((ranked, gold, ms, reply["vector_read_bytes"], volume))
+                if compare_lexical:
+                    require(paired[0] == paired[1], "paired search responses differ")
                 order.append(order.pop(0))
             for child in children.values():
                 child.stdin.close()
@@ -174,13 +181,16 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False):
     stored = sum(path.stat().st_size for path in (work / "archive").iterdir() if path.is_file())
     passed &= stored <= 8_597_220
     result = dict(dataset_sha256=SHA256, documents=len(ids), source_bytes=starts[-1], store_bytes=stored,
-                  hierarchical=hierarchical,
+                  hierarchical=hierarchical, compare_lexical=compare_lexical,
                   routes=routes, full=full, selective=selective)
     if compare:
         previous = result["previous"] = report("previous")
         passed &= no_regression(selective, previous)
         if hierarchical:
-            passed &= 5 * selective["total_decoded_bytes"] <= 4 * previous["total_decoded_bytes"]
+            if compare_lexical:
+                passed &= selective["total_decoded_bytes"] <= 866_716_489
+            else:
+                passed &= 5 * selective["total_decoded_bytes"] <= 4 * previous["total_decoded_bytes"]
             passed &= all(selective[key] < previous[key] for key in ("median_ms", "p95_ms", "max_ms"))
     return dict(**result, passed=passed)
 
@@ -192,9 +202,14 @@ if __name__ == "__main__":
     parser.add_argument("work_dir", type=Path)
     parser.add_argument("--compare", help="also time the previous clustered reader against the same store")
     parser.add_argument("--hierarchical", action="store_true", help="exercise the small-index boundary")
+    parser.add_argument("--compare-lexical", action="store_true",
+                        help="require identical responses and preserve the PR #33 QZT budget")
     args = parser.parse_args()
+    if args.compare_lexical and not (args.compare and args.hierarchical):
+        parser.error("--compare-lexical requires --compare and --hierarchical")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as tmp:
-        result = benchmark(args.binary, args.dataset, Path(tmp), args.compare, args.hierarchical)
+        result = benchmark(args.binary, args.dataset, Path(tmp), args.compare, args.hierarchical,
+                           args.compare_lexical)
         print(json.dumps(result, indent=2))
         if not result["passed"]:
             raise SystemExit("adaptive retrieval target missed")
