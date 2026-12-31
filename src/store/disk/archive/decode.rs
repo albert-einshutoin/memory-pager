@@ -1,12 +1,14 @@
 //! Decode only chunks required by the candidate bitmap. The search thread
 //! still owns block verification, optional lookahead and ordered delivery.
-use super::{Archive, BLOCK, Error, Result, io_at, position};
+use super::{Archive, BLOCK, Error, Result, Work, io_at, position};
 use qzt::RangeReadReport;
 use std::{
     collections::VecDeque,
     ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
     sync::mpsc::{Receiver, sync_channel},
     thread,
+    time::Instant,
 };
 
 const MIN_CANDIDATES: usize = 32;
@@ -31,7 +33,7 @@ fn wide_chunks_limit_parallel_payloads() {
 impl Archive {
     // pre.9 exposes the validated chunk table. Keep decoding and payload
     // verification inside QZT, even when we need only part of a chunk.
-    fn chunk(&self, pos: usize) -> Result<Range<usize>> {
+    pub(super) fn chunk(&self, pos: usize) -> Result<Range<usize>> {
         let chunks = &self.source.skeleton_details().chunk_entries;
         let n = chunks.partition_point(|c| c.logical_offset <= pos as u64);
         let c = chunks[..n]
@@ -55,7 +57,6 @@ impl Archive {
 pub(super) enum Prefetch {
     Off,
     Literal,
-    Neighborhood { max_workers: usize },
 }
 
 // The semantic caller has already included both context edges. Unlike a
@@ -94,7 +95,7 @@ impl Reads<'_> {
     pub(super) fn stripe(
         archive: &Archive,
         offsets: &[usize],
-        mut covered: usize,
+        covered: usize,
         prefetch: Prefetch,
         visit: impl FnOnce(&mut Reads<'_>) -> Result<()>,
     ) -> Result<()> {
@@ -103,7 +104,6 @@ impl Reads<'_> {
         let limit = match prefetch {
             Prefetch::Off => 1,
             Prefetch::Literal => archive.worker_limit,
-            Prefetch::Neighborhood { max_workers } => archive.worker_limit.min(max_workers),
         };
         let workers = if limit > 1 && offsets.len() >= MIN_CANDIDATES {
             thread::available_parallelism().map_or(1, |n| n.get().min(limit))
@@ -111,32 +111,9 @@ impl Reads<'_> {
             1
         };
         if workers > 1 {
-            let size = position(archive.source_bytes())?;
-            for &offset in offsets {
-                if covered < offset {
-                    // A crossing read from before a gap may need just this
-                    // leading chunk. Keep it separate so the window never
-                    // retains more than one chunk past the requested end.
-                    let head = archive.chunk(offset)?;
-                    covered = offset;
-                    if head.start < offset {
-                        covered = head.end;
-                        plan.push(head);
-                    }
-                }
-                let end = (offset + BLOCK).min(size);
-                if covered < end {
-                    let last = archive.chunk(end - 1)?.end;
-                    plan.push(covered..last);
-                    covered = last;
-                }
-            }
+            plan = ranges(archive, offsets, covered)?;
             if plan.len() == 1 {
                 plan.clear();
-            } else if matches!(prefetch, Prefetch::Neighborhood { .. }) {
-                for range in &mut plan {
-                    trim_to_blocks(range, offsets)?;
-                }
             }
         }
         thread::scope(|scope| {
@@ -193,4 +170,147 @@ impl Reads<'_> {
         }
         Ok((0, self.archive.decode(&(start..stop))?))
     }
+}
+
+fn ranges(archive: &Archive, offsets: &[usize], mut covered: usize) -> Result<Vec<Range<usize>>> {
+    let mut plan = Vec::new();
+    let size = position(archive.source_bytes())?;
+    for &offset in offsets {
+        if covered < offset {
+            // A crossing read from before a gap may need just this
+            // leading chunk. Keep it separate so the window never
+            // retains more than one chunk past the requested end.
+            let head = archive.chunk(offset)?;
+            covered = offset;
+            if head.start < offset {
+                covered = head.end;
+                plan.push(head);
+            }
+        }
+        let end = (offset + BLOCK).min(size);
+        if covered < end {
+            let last = archive.chunk(end - 1)?.end;
+            plan.push(covered..last);
+            covered = last;
+        }
+    }
+
+    Ok(plan)
+}
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct DecodeTiming {
+    jobs: usize,
+    workers: usize,
+    parallel_us: u128,
+    decoder_sum_us: u128,
+    slowest_job_us: u128,
+    join_us: u128,
+    verify_us: u128,
+}
+
+// A semantic query knows the exact verification set. Keep only requested
+// block fragments so a worker can start its next job immediately, even if
+// an earlier job is still running. The caller participates in the pool.
+pub(super) fn neighborhood(
+    archive: &Archive,
+    offsets: &[usize],
+    timing: &mut DecodeTiming,
+) -> Result<(Vec<Vec<u8>>, Work)> {
+    let mut jobs = ranges(archive, offsets, 0)?;
+    jobs.sort_unstable_by_key(|r| std::cmp::Reverse(r.len()));
+    for span in &mut jobs {
+        trim_to_blocks(span, offsets)?;
+    }
+    let next = AtomicUsize::new(0);
+    timing.jobs = jobs.len();
+    timing.workers = thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(archive.worker_limit)
+        .min(jobs.len());
+    let run = || -> Result<_> {
+        let mut pieces = Vec::new();
+        let mut work = Work::default();
+        let (mut active, mut largest) = (0, 0);
+        while let Some(range) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let now = Instant::now();
+            let report = archive.decode(range)?;
+            let elapsed = now.elapsed().as_micros();
+            active += elapsed;
+            largest = largest.max(elapsed);
+            work.record(report.metrics);
+            let first = offsets.partition_point(|&b| b + BLOCK <= range.start);
+            for &block in &offsets[first..] {
+                if block >= range.end {
+                    break;
+                }
+                let start = range.start.max(block);
+                let end = range.end.min(block + BLOCK);
+                pieces.push((
+                    start,
+                    report.bytes[start - range.start..end - range.start].to_vec(),
+                ));
+            }
+        }
+        Ok((pieces, work, active, largest))
+    };
+    let mut pieces = Vec::new();
+    let mut work = Work::default();
+    let parallel = Instant::now();
+    thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::new();
+        for _ in 1..timing.workers {
+            handles.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, run)
+                    .map_err(io_at("semantic decode"))?,
+            );
+        }
+        let here = run();
+        let wait = Instant::now();
+        let others = handles
+            .into_iter()
+            .map(thread::ScopedJoinHandle::join)
+            .collect::<Vec<_>>();
+        if timing.workers > 1 {
+            timing.join_us = wait.elapsed().as_micros();
+        }
+        for result in std::iter::once(Ok(here)).chain(others) {
+            let (parts, stats, active, largest) =
+                result.map_err(|_| Error::Invalid("semantic decoder failed".into()))??;
+            pieces.extend(parts);
+            work.decoded_bytes += stats.decoded_bytes;
+            work.compressed_bytes += stats.compressed_bytes;
+            work.decoded_chunks += stats.decoded_chunks;
+            timing.decoder_sum_us += active;
+            timing.slowest_job_us = timing.slowest_job_us.max(largest);
+        }
+        Ok(())
+    })?;
+    timing.parallel_us = parallel.elapsed().as_micros();
+    let start = Instant::now();
+    pieces.sort_unstable_by_key(|(start, _)| *start);
+    let mut pieces = pieces.into_iter();
+    let size = position(archive.source_bytes())?;
+    let mut data = Vec::with_capacity(offsets.len());
+    for &block in offsets {
+        let len = BLOCK.min(size - block);
+        let mut bytes = Vec::with_capacity(len);
+        while bytes.len() < len {
+            let (at, part) = pieces
+                .next()
+                .ok_or_else(|| Error::Invalid("incomplete semantic block".into()))?;
+            if at != block + bytes.len() || part.len() > len - bytes.len() {
+                return Err(Error::Invalid("invalid semantic fragment".into()));
+            }
+            bytes.extend_from_slice(&part);
+        }
+        archive.check_blocks(block, &bytes)?;
+        data.push(bytes);
+    }
+    if pieces.next().is_some() {
+        return Err(Error::Invalid("unexpected semantic fragment".into()));
+    }
+    timing.verify_us = start.elapsed().as_micros();
+    Ok((data, work))
 }

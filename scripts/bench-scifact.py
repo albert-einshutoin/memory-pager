@@ -72,10 +72,12 @@ def metrics(results):
         latencies.append(ms)
         reads.append(size)
         decoded.append(volume)
+    latencies.sort()
     return dict(queries=len(results), recall_at_5=statistics.mean(recall),
                 ndcg_at_10=statistics.mean(ndcg), median_ms=statistics.median(latencies),
-                p95_ms=sorted(latencies)[math.ceil(len(results) * .95) - 1],
-                max_ms=max(latencies), median_vector_read_bytes=statistics.median(reads),
+                p95_ms=latencies[math.ceil(len(results) * .95) - 1],
+                p99_ms=latencies[math.ceil(len(results) * .99) - 1],
+                max_ms=latencies[-1], median_vector_read_bytes=statistics.median(reads),
                 median_decoded_bytes=statistics.median(decoded), max_decoded_bytes=max(decoded),
                 total_decoded_bytes=sum(decoded))
 
@@ -177,6 +179,9 @@ def benchmark(binary, dataset, work, compare=None, hierarchical=False):
     if compare:
         previous = result["previous"] = report("previous")
         passed &= no_regression(selective, previous)
+        if hierarchical:
+            passed &= 5 * selective["total_decoded_bytes"] <= 4 * previous["total_decoded_bytes"]
+            passed &= all(selective[key] < previous[key] for key in ("median_ms", "p95_ms", "max_ms"))
     return dict(**result, passed=passed)
 
 

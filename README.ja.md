@@ -72,6 +72,11 @@ printf 'cache ready\nworker finished\n' > "$archive/log.txt"
 作成時の `catalog_blake3` を別に保管し、
 検索・復元時に `--expected-catalog-blake3 HEX` で指定できます。
 新しいアーカイブは索引をページ単位で圧縮します。既存の v1 はそのまま検索・復元できます。
+大きなファイルでは `archive build --compact FILE` で圧縮を強め、チャンクの目標を
+512 KiB にできます。標準の 64 KiB より部分復元の展開量が増える場合があります。
+既存の大きなチャンクを細かくするには、検証済みの原文から別のディレクトリに作成し、
+索引と検証用ハッシュを更新します。[計測方法と制約](docs/eval/archive.md#parallel-qzt-decoding)も参照してください。
+
 作成時の `catalog_blake3` と原本全体の `qzt_blake3` を別に保管します。前者を `catalog_pin`、後者を `qzt_pin` に設定すると、次の1行目で v2 索引を復旧できます。カタログも失った場合は2行目で QZT 原本から別の保存先を作成し、新しいカタログのハッシュを保管してください。
 
 ```sh

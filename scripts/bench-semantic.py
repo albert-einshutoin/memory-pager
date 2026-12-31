@@ -175,11 +175,13 @@ def session(args, source, binary, sets, summary, root):
                    cold=archive["summary"](cold), warm=dict(
                        count=len(latencies), max_rss_bytes=rss, min_ms=latencies[0],
                        median_ms=statistics.median(latencies), max_ms=latencies[-1],
-                       p95_ms=latencies[math.ceil(0.95*len(latencies))-1]))
+                       p95_ms=latencies[math.ceil(0.95*len(latencies))-1],
+                       p99_ms=latencies[math.ceil(0.99*len(latencies))-1]))
 
 
-def run(args, source, sets, *binaries):
+def run(args, source, sets, *binaries, history=None):
     cases = [case for group in sets.values() for case in group]
+    reports = sets | (history or {})
     summaries = [{} for _ in binaries]
     with ExitStack() as stack:
         # A format comparison pins both stores' sidecars. The earlier QZI
@@ -190,11 +192,14 @@ def run(args, source, sets, *binaries):
             if len(binaries) == 2 and not clients:
                 cfg.hierarchical = args.compare_hierarchical
                 cfg.index = args.compare_index_blake3 or args.index
+                if args.compare_snapshot:
+                    (cfg.store, cfg.catalog, cfg.index, cfg.qzi_root_blake3,
+                     cfg.routes_blake3) = args.compare_snapshot
                 if not args.routes_blake3:
                     cfg.qzi_root_blake3 = args.compare_qzi_root_blake3
                 if args.panel not in SCORED_PANELS:
                     cfg.routes_blake3 = None
-            clients.append(stack.enter_context(session(cfg, source, binary, sets, summary, cfg.qzi_root_blake3)))
+            clients.append(stack.enter_context(session(cfg, source, binary, reports, summary, cfg.qzi_root_blake3)))
         # Pair each question on the same host without overlapping work.
         # Balance first access to cached files across the two processes.
         for order in (cases, reversed(cases), cases):
@@ -203,11 +208,18 @@ def run(args, source, sets, *binaries):
                 if args.compare_index_blake3:
                     require(replies[0] == replies[1], "search result changed after repacking")
                 clients.reverse()
+        # Check earlier questions once, outside the timed panel. Keep the
+        # same reader processes, pins, byte oracle and peak RSS limit.
+        if history:
+            for group in history.values():
+                for case in group:
+                    for send in clients:
+                        send(case, False)
     return summaries
 
 
 def scored_gate(candidate, baseline, panel, hierarchical):
-    # Both readers share the same files. Compare sizes with the measured
+    # Even when rebuilding from identical source blocks, compare against the
     # PR #30 footprint so that a larger repack cannot pass by construction.
     group = candidate[panel]
     return (group["scored_top5"] * 100 >= 95 * group["questions"]
@@ -220,13 +232,17 @@ def scored_gate(candidate, baseline, panel, hierarchical):
                  <= 7 * baseline["median_vector_read_bytes"]))
 
 
+def preserves_ranks(new, old):
+    return all(all(not before or 0 < after <= before for before, after in zip(old[k], new[k], strict=True))
+               for k in ("ranks", "scored_ranks"))
+
+
 def decode_gate(candidate, baseline, panel):
     new, old = candidate[panel], baseline[panel]
     return (all(new[key] < old[key] for key in (
                 "median_decoded_bytes", "max_decoded_bytes", "total_decoded_bytes"))
             and candidate["warm"]["max_ms"] < baseline["warm"]["max_ms"]
-            and all(all(not before or 0 < after <= before for before, after in zip(old[k], new[k], strict=True))
-                    for k in ("ranks", "scored_ranks")))
+            and preserves_ranks(new, old))
 
 
 def benchmark(args, source):
@@ -251,7 +267,10 @@ def benchmark(args, source):
             seen.update(blocks)
         if name == panel:
             break
-    baseline, candidate = run(args, source, {panel: cases}, args.compare, args.binary)
+        if name not in SCORED_PANELS:
+            previous[name] = cases
+    history = previous if args.check_history else {}
+    baseline, candidate = run(args, source, {panel: cases}, args.compare, args.binary, history=history)
     passed = (candidate[panel]["top5"] * 100 >= 95 * len(cases)
               and all(candidate["warm"][key] <= baseline["warm"][key]
                       for key in ("median_ms", "p95_ms")))
@@ -268,6 +287,9 @@ def benchmark(args, source):
         passed &= scored_gate(candidate, baseline, panel, args.hierarchical and not args.compare_hierarchical)
     if args.compare_hierarchical:
         passed &= decode_gate(candidate, baseline, panel)
+        passed &= all(preserves_ranks(candidate[key], baseline[key]) for key in history)
+        if args.compare_snapshot:
+            passed &= 5 * candidate[panel]["total_decoded_bytes"] <= 4 * baseline[panel]["total_decoded_bytes"]
     return dict(panel_sha256=digest, hierarchical=args.hierarchical,
                 compare_hierarchical=args.compare_hierarchical, baseline=baseline,
                 candidate=candidate, passed=passed)
@@ -287,7 +309,23 @@ if __name__ == "__main__":
     parser.add_argument("--hierarchical", action="store_true", help="require 30% lower median vector reads against clustered baseline")
     parser.add_argument("--compare-hierarchical", action="store_true",
                         help="also use hierarchy on baseline and require less decoding and lower maximum latency")
+    parser.add_argument("--check-history", action="store_true",
+                        help="also require no citation or scored rank loss on the 167 earlier questions")
+    parser.add_argument("--compare-snapshot", nargs=5, metavar=("STORE", "CATALOG", "INDEX", "QZI", "ROUTES"),
+                        help="compare with a separately pinned layout and require at least 20%% less decoding")
     arguments = parser.parse_args()
+    if arguments.compare_snapshot:
+        if not arguments.compare_hierarchical:
+            parser.error("--compare-snapshot requires --compare-hierarchical")
+        # Includes the digest of each original 64 KiB block and the search bitmap.
+        def fingerprint(store):
+            with (Path(store) / "blocks.bin").open("rb") as f:
+                return hashlib.file_digest(f, "sha256").digest()
+
+        require(fingerprint(arguments.store) == fingerprint(arguments.compare_snapshot[0]),
+                "different source blocks or bitmap")
+    if arguments.check_history and not arguments.compare_hierarchical:
+        parser.error("--check-history requires --compare-hierarchical")
     if arguments.compare_hierarchical and not (arguments.compare and arguments.hierarchical):
         parser.error("--compare-hierarchical requires --compare and --hierarchical")
     if arguments.hierarchical and arguments.panel not in SCORED_PANELS:

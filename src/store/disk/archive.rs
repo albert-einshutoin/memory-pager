@@ -57,6 +57,7 @@ struct Manifest {
 pub struct Archive {
     source: QztFileReader<Source>,
     worker_limit: usize,
+
     index: Index,
     manifest: Manifest,
     digest: [u8; 32],
@@ -217,20 +218,6 @@ fn regular(path: &Path) -> Result<(File, u64)> {
     Ok((f, size))
 }
 
-fn pack(input: &mut File, size: u64, source: &mut File, index: &mut File) -> Result<[u8; 32]> {
-    let options = qzt::WriterOptions {
-        chunker: qzt::ChunkerOptions {
-            target_chunk_size: BLOCK,
-            max_chunk_size: BLOCK * 2,
-        },
-        ..Default::default()
-    };
-    let mut writer = QztFileWriter::new(source, options)?;
-    let digest = index_stream(input, size, index, |buf| writer.push(buf))?;
-    writer.finish()?;
-    Ok(digest)
-}
-
 fn index_stream(
     mut input: impl Read,
     size: u64,
@@ -285,12 +272,38 @@ impl Archive {
 
     /// Also return the whole-file QZT digest checked under the publication lock.
     pub fn build_with_digest(input: &Path, dir: &Path) -> Result<(Self, [u8; 32])> {
+        Self::build_chunked(input, dir, BLOCK, 0)
+    }
+
+    /// Trade more encoding time and wider literal reads for better compression
+    /// than the default layout. The catalog and derived indexes need fresh pins.
+    pub fn build_compact(input: &Path, dir: &Path) -> Result<(Self, [u8; 32])> {
+        Self::build_chunked(input, dir, 8 * BLOCK, 10)
+    }
+
+    fn build_chunked(
+        input: &Path,
+        dir: &Path,
+        target: usize,
+        zstd_level: i32,
+    ) -> Result<(Self, [u8; 32])> {
         let (mut file, bytes) = regular(input)?;
         blocks(bytes)?;
         let mut tx = Publication::new(dir, true)?;
         let mut qzt = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
         let mut index = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
-        let hashes = pack(&mut file, bytes, qzt.as_file_mut(), index.as_file_mut())?;
+        let options = qzt::WriterOptions {
+            chunker: qzt::ChunkerOptions {
+                target_chunk_size: target,
+                max_chunk_size: target * 2,
+            },
+            zstd_level,
+        };
+        let mut writer = QztFileWriter::new(qzt.as_file_mut(), options)?;
+        let hashes = index_stream(&mut file, bytes, index.as_file_mut(), |buf| {
+            writer.push(buf)
+        })?;
+        writer.finish()?;
         let expected = recovery::digest(qzt.as_file())?;
         tx.publish(QZT_FILE, qzt, false)?;
         Self::publish(tx, index, bytes, hashes, expected)

@@ -18,7 +18,12 @@ use memory_pager::{
 #[derive(Subcommand)]
 enum ArchiveAction {
     /// Create a new archive from one regular UTF-8 file (up to 2 GiB).
-    Build { input: PathBuf },
+    Build {
+        input: PathBuf,
+        /// Use 512 KiB target chunks and stronger compression for large archives.
+        #[arg(long)]
+        compact: bool,
+    },
     /// Index a byte-identical copy of a separately pinned QZT in a fresh directory.
     Import {
         input: PathBuf,
@@ -133,7 +138,11 @@ fn archive(
         }))
     };
     match action {
-        ArchiveAction::Build { input } => receipt(Archive::build_with_digest(&input, dir)?)?,
+        ArchiveAction::Build { input, compact } => receipt(if compact {
+            Archive::build_compact(&input, dir)?
+        } else {
+            Archive::build_with_digest(&input, dir)?
+        })?,
         ArchiveAction::Import { input, blake3 } => {
             receipt(Archive::import(&input, dir, from_hex(&blake3)?)?)?;
         }

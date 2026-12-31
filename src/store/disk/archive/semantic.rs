@@ -17,6 +17,8 @@ use std::{
     collections::{BinaryHeap, HashSet},
     ops::Range,
     path::PathBuf,
+    sync::OnceLock,
+    time::Instant,
 };
 
 const STEP: usize = 384;
@@ -122,14 +124,15 @@ fn quantize(vector: &[f32], bytes: &mut Vec<u8>) -> bool {
     true
 }
 
+fn verification_span(span: Range<usize>, size: usize) -> Range<usize> {
+    span.start / BLOCK * BLOCK..span.end.next_multiple_of(BLOCK).min(size)
+}
+
 impl Window {
     fn span<'a>(&'a mut self, reads: &mut Reads<'_>, start: usize, end: usize) -> Result<&'a [u8]> {
         let size = position(reads.archive.source_bytes())?;
-        self.cover(
-            reads,
-            start / BLOCK * BLOCK,
-            end.next_multiple_of(BLOCK).min(size),
-        )?;
+        let verified = verification_span(start..end, size);
+        self.cover(reads, verified.start, verified.end)?;
         Ok(&self.bytes[start - self.start..end - self.start])
     }
 }
@@ -204,6 +207,25 @@ const BM25_WEIGHT: f64 = 0.03;
 // The shorter scored span is reported separately from its citation.
 const CONTEXT: usize = 2 * STEP;
 
+fn neighborhood(block: usize, size: usize) -> Range<usize> {
+    block.saturating_sub(CONTEXT)..(block + BLOCK + WIDTH + CONTEXT).min(size)
+}
+
+// Covered spans are ordered by source offset and can overlap. Measure
+// their union without allocating an entry per (possibly tiny) QZT chunk.
+fn additional_bytes(span: &Range<usize>, covered: &[Range<usize>]) -> usize {
+    let mut cursor = span.start;
+    let mut bytes = 0;
+    for range in covered {
+        if range.start >= span.end {
+            break;
+        }
+        bytes += range.start.saturating_sub(cursor);
+        cursor = cursor.max(range.end);
+    }
+    bytes + span.end.saturating_sub(cursor)
+}
+
 /// A ranked candidate. Only the source bytes and range are verified.
 #[derive(Debug, Serialize)]
 pub struct SemanticHit {
@@ -243,6 +265,25 @@ pub struct SemanticSearch {
     pub work: Work,
 }
 
+// Never cache a center block or share text across pinned snapshots. On
+// small archives keep at most 4 MiB of verified context between queries.
+struct Edges {
+    prefix: Box<[u8]>,
+    suffix: Box<[u8]>,
+}
+
+#[derive(Default, Serialize)]
+struct SearchTiming {
+    total_us: u128,
+    candidates_us: u128,
+    vector_us: u128,
+    lexical_us: u128,
+    neighborhood_us: u128,
+    decode: super::decode::DecodeTiming,
+    cached_edges: usize,
+    rerank_us: u128,
+}
+
 /// A reusable archive snapshot and its independently pinned vector index.
 pub struct SemanticIndex<'a> {
     archive: Archive,
@@ -252,6 +293,7 @@ pub struct SemanticIndex<'a> {
     header: Vec<u8>,
     qzi: Option<Hints>,
     routes: Option<Routes>,
+    edges: Vec<OnceLock<Edges>>,
 }
 
 const LEVELS: [f32; 4] = [-3., -1., 1., 3.];
@@ -369,6 +411,14 @@ impl<'a> SemanticIndex<'a> {
         let archive = Archive::open(dir, Some(catalog))?;
         Ok(Self {
             header: header(&archive, model)?,
+            edges: {
+                let count = super::blocks(archive.source_bytes())?;
+                if count > 1 && count * (WIDTH + 2 * CONTEXT) <= 4 << 20 {
+                    (0..count).map(|_| OnceLock::new()).collect()
+                } else {
+                    Vec::new()
+                }
+            },
             archive,
             model,
             path: dir.join(name(&digest)),
@@ -542,7 +592,7 @@ impl<'a> SemanticIndex<'a> {
         mut selected: Vec<usize>,
         peaks: &[i32],
         dense_blocks: Option<&[usize]>,
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, Vec<usize>) {
         let count = peaks.len();
         // Use the peak vector rank to break near ties between similar
         // bitmap votes, independent of the scale of the encoder.
@@ -558,10 +608,11 @@ impl<'a> SemanticIndex<'a> {
         // signals agree, spend fewer slots on weaker votes. Without any
         // agreement, retain the wider search for ambiguous questions.
         let mut limit = LEXICAL_BLOCKS;
+        let mut agreement = 0;
         if let Some(blocks) = dense_blocks {
             let protected = selected.len();
             selected.retain(|i| blocks.binary_search(&(i * BLOCK)).is_err());
-            let agreement = protected - selected.len();
+            agreement = protected - selected.len();
             let extra = LEXICAL_BLOCKS / (1 + agreement);
             limit = (selected.len() + extra).min(DENSE + LEXICAL_BLOCKS - blocks.len());
             for &block in blocks {
@@ -571,8 +622,59 @@ impl<'a> SemanticIndex<'a> {
         for &i in &selected {
             votes[i] = 0.;
         }
-        selected.extend(strongest(&votes, limit - selected.len()));
-        selected.into_iter().map(|i| i * BLOCK).collect()
+        let mut extra = strongest(&votes, limit - selected.len());
+        if dense_blocks.is_some()
+            && let Some(&first) = extra.first()
+        {
+            // The entire peak-rank bonus can account for a near tie.
+            // Preserve those competing lexical leads before pricing the
+            // tail. Narrow the margin as independent signals agree.
+            let margin = 0.5 * (count as f64).ln() / (1 + agreement) as f64;
+            let keep = extra.partition_point(|&i| votes[first] - votes[i] <= margin);
+            selected.extend(extra.drain(..keep));
+        }
+        (selected, extra)
+    }
+
+    fn add_supplements(
+        blocks: &mut Vec<usize>,
+        extra: &[usize],
+        peaks: &[i32],
+        chunk_span: impl Fn(usize) -> Result<Range<usize>>,
+    ) -> Result<()> {
+        let mut covered = blocks
+            .iter()
+            .copied()
+            .map(&chunk_span)
+            .collect::<Result<Vec<_>>>()?;
+        covered.sort_unstable_by_key(|r| r.start);
+        let mut options = Vec::with_capacity(extra.len());
+        let mut best = None;
+        // Within the lexical shortlist, allow one additional neighborhood
+        // with the highest positive vector peak per extra decoded byte.
+        // Ties (including missing vector scores) retain vote order.
+        for &id in extra {
+            let span = chunk_span(id * BLOCK)?;
+            let cost = additional_bytes(&span, &covered);
+            if cost > 0 {
+                let value = f64::from(peaks[id].max(0)) / cost as f64;
+                if best.is_none_or(|(_, previous)| value > previous) {
+                    best = Some((options.len(), value));
+                }
+            }
+            options.push((id * BLOCK, span));
+        }
+        if let Some((index, _)) = best {
+            covered.push(options[index].1.clone());
+            covered.sort_unstable_by_key(|r| r.start);
+        }
+        // Revisit earlier votes too: the winning chunk can cover several.
+        for (block, span) in options {
+            if additional_bytes(&span, &covered) == 0 {
+                blocks.push(block);
+            }
+        }
+        Ok(())
     }
 
     fn candidates(
@@ -580,20 +682,28 @@ impl<'a> SemanticIndex<'a> {
         query: &str,
         vector: &[f32],
         size: usize,
+        timing: &mut SearchTiming,
     ) -> Result<(Vec<usize>, PageReads, Vec<usize>)> {
         let count = rows(size);
         let mut peaks = vec![i32::MIN; super::blocks(self.archive.source_bytes())?];
         // Both layouts score independently of the lexical probe.
-        // Join before decoding so only one QZT window is resident.
+        // Release probe and vector buffers before allocating decoder jobs.
         let index = &self.archive.index;
         let n = peaks.len();
         let qzi = self.qzi.as_ref();
         let hierarchical = self.routes.as_ref().is_some_and(Routes::is_hierarchical);
         let ((offsets, read), (votes, selected)) = std::thread::scope(|scope| -> Result<_> {
             let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, || hints(index, qzi, n, query, hierarchical))
+                .spawn_scoped(scope, || {
+                    let now = Instant::now();
+                    let result = hints(index, qzi, n, query, hierarchical);
+                    timing.lexical_us = now.elapsed().as_micros();
+                    result
+                })
                 .map_err(io_at("archive lexical probe"))?;
+            let now = Instant::now();
             let offsets = self.shortlist(vector, count, &mut peaks);
+            timing.vector_us = now.elapsed().as_micros();
             let hints = worker
                 .join()
                 .map_err(|_| Error::Invalid("lexical probe failed".into()))?;
@@ -617,11 +727,79 @@ impl<'a> SemanticIndex<'a> {
         blocks.sort_unstable();
         blocks.dedup();
         let dense = hierarchical.then_some(blocks.as_slice());
-        let lexical = Self::lexical_blocks(votes, selected, &peaks, dense);
-        blocks.extend(lexical);
+        let (protected, extra) = Self::lexical_blocks(votes, selected, &peaks, dense);
+        blocks.extend(protected.into_iter().map(|i| i * BLOCK));
+        if hierarchical && extra.len() > 1 {
+            Self::add_supplements(&mut blocks, &extra, &peaks, |block| {
+                // Charge every chunk touched by verification, including
+                // both context edges and the partial last block.
+                let span = verification_span(neighborhood(block, size), size);
+                Ok(self.archive.chunk(span.start)?.start..self.archive.chunk(span.end - 1)?.end)
+            })?;
+        } else {
+            blocks.extend(extra.into_iter().map(|i| i * BLOCK));
+        }
         blocks.sort_unstable();
         blocks.dedup();
         Ok((offsets, read, blocks))
+    }
+
+    fn neighborhoods(
+        &self,
+        blocks: &[usize],
+        size: usize,
+        timing: &mut SearchTiming,
+    ) -> Result<(Vec<Vec<u8>>, Work)> {
+        let mut required = Vec::new();
+        for &block in blocks {
+            required.extend(verification_span(neighborhood(block, size), size).step_by(BLOCK));
+        }
+        required.sort_unstable();
+        required.dedup();
+        let cached = |b: usize| self.edges.get(b / BLOCK).and_then(OnceLock::get);
+        let total = required.len();
+        required.retain(|&b| blocks.binary_search(&b).is_ok() || cached(b).is_none());
+        timing.cached_edges = total - required.len();
+        let (data, work) =
+            super::decode::neighborhood(&self.archive, &required, &mut timing.decode)?;
+        for (&offset, bytes) in required.iter().zip(&data) {
+            if let Some(slot) = self.edges.get(offset / BLOCK) {
+                slot.get_or_init(|| Edges {
+                    prefix: bytes[..bytes.len().min(WIDTH + CONTEXT)].into(),
+                    suffix: bytes[bytes.len().saturating_sub(CONTEXT)..].into(),
+                });
+            }
+        }
+        let get = |b| {
+            required
+                .binary_search(&b)
+                .map(|i| data[i].as_slice())
+                .map_err(|_| Error::Invalid("missing semantic block".into()))
+        };
+        let mut pages = Vec::with_capacity(blocks.len());
+        for &block in blocks {
+            let span = neighborhood(block, size);
+            let mut page = Vec::with_capacity(span.len());
+            if block > 0 {
+                let b = block - BLOCK;
+                page.extend_from_slice(if let Some(edge) = cached(b) {
+                    &edge.suffix
+                } else {
+                    &get(b)?[BLOCK - CONTEXT..]
+                });
+            }
+            page.extend_from_slice(get(block)?);
+            let next = block + BLOCK;
+            if next < size {
+                page.extend_from_slice(if let Some(edge) = cached(next) {
+                    &edge.prefix
+                } else {
+                    &get(next)?[..span.end - next]
+                });
+            }
+            pages.push(page);
+        }
+        Ok((pages, work))
     }
 
     /// Retrieve an approximate top-k. Rerank only against verified QZT bytes.
@@ -634,48 +812,32 @@ impl<'a> SemanticIndex<'a> {
                 "expected a nonempty question of up to 4096 bytes and limit 1..20".into(),
             ));
         }
+        let start = Instant::now();
+        let mut timing = SearchTiming::default();
         let q = crate::store::embed_checked(self.model, &[query], TextKind::Query)?;
         if q[0].iter().all(|v| *v == 0.) {
             return Err(Error::Embedding("question has no usable vector".into()));
         }
         let size = position(self.archive.source_bytes())?;
         let count = rows(size);
-        let (offsets, read, blocks) = self.candidates(query, &q[0], size)?;
-        // Scorers and lexical probes have already joined. The archive
-        // still enforces its chunk-dependent parallel memory ceiling.
-        let max_workers = if read.considered < read.total { 4 } else { 2 };
-        let mut window = Window::default();
-        let mut pages = Vec::new();
-        // Plan precisely the blocks that span() verifies, including both
-        // context edges. Share one ordered window across overlapping jobs.
-        let mut required = Vec::new();
-        for &block in &blocks {
-            let start = block.saturating_sub(CONTEXT) / BLOCK * BLOCK;
-            let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
-            required.extend((start..end).step_by(BLOCK));
-        }
-        required.sort_unstable();
-        required.dedup();
-        Reads::stripe(
-            &self.archive,
-            &required,
-            0,
-            Prefetch::Neighborhood { max_workers },
-            |reads| {
-                for &block in &blocks {
-                    let end = (block + BLOCK + WIDTH + CONTEXT).min(size);
-                    pages.push(
-                        window
-                            .span(reads, block.saturating_sub(CONTEXT), end)?
-                            .to_vec(),
-                    );
-                }
-                Ok(())
-            },
-        )?;
-        let Window { work, .. } = window;
-        drop(window.bytes);
+        let now = Instant::now();
+        let (offsets, read, blocks) = self.candidates(query, &q[0], size, &mut timing)?;
+        timing.candidates_us = now.elapsed().as_micros();
+        let now = Instant::now();
+        let (pages, work) = self.neighborhoods(&blocks, size, &mut timing)?;
+        timing.neighborhood_us = now.elapsed().as_micros();
+        let now = Instant::now();
         let (hits, candidates) = self.rerank(&blocks, &pages, &offsets, &q[0], query, limit)?;
+        if std::env::var_os("MEMORY_PAGER_TRACE_SEARCH").is_some_and(|v| v == "1") {
+            timing.rerank_us = now.elapsed().as_micros();
+            timing.total_us = start.elapsed().as_micros();
+            writeln!(
+                std::io::stderr().lock(),
+                "{}",
+                serde_json::json!({"semantic":timing,"work":work})
+            )
+            .map_err(io_at("semantic trace"))?;
+        }
         Ok(SemanticSearch {
             catalog_blake3: self.archive.catalog_digest(),
             index_blake3: to_hex(&self.digest),
@@ -815,25 +977,65 @@ impl<'a> SemanticIndex<'a> {
 }
 
 #[test]
+fn supplements_charge_only_new_chunks_and_revisit_earlier_votes() {
+    // Two protected neighborhoods overlap. Block 2 is already covered.
+    // Block 3 has a higher peak, but 5 adds only 20 bytes and covers 4.
+    let spans = [0..30, 20..40, 10..40, 70..110, 40..60, 30..60];
+    let mut blocks = vec![BLOCK, 0];
+    SemanticIndex::add_supplements(&mut blocks, &[2, 3, 4, 5], &[0, 0, 0, 9, 4, 6], |b| {
+        Ok(spans[b / BLOCK].clone())
+    })
+    .unwrap();
+    assert_eq!(blocks, [BLOCK, 0, 2 * BLOCK, 4 * BLOCK, 5 * BLOCK]);
+    assert_eq!(additional_bytes(&(10..90), &[0..30, 20..40, 60..80]), 30);
+
+    let mut tied = Vec::new();
+    SemanticIndex::add_supplements(&mut tied, &[3, 0], &[i32::MIN; 4], |b| {
+        Ok(spans[b / BLOCK].clone())
+    })
+    .unwrap();
+    assert_eq!(tied, [3 * BLOCK]);
+}
+
+#[test]
+fn planned_verification_covers_both_edges_and_stops_at_eof() {
+    let size = 5 * BLOCK + 13;
+    let verified = |block| verification_span(neighborhood(block, size), size);
+    assert_eq!(verified(0), 0..2 * BLOCK);
+    assert_eq!(verified(2 * BLOCK), BLOCK..4 * BLOCK);
+    assert_eq!(verified(5 * BLOCK), 4 * BLOCK..size);
+}
+
+#[test]
 fn pruned_routes_preserve_disputed_evidence_and_bound_agreeing_hints() {
     let peaks = [0; 64];
     let votes = vec![1.; peaks.len()];
     let shared = vec![0, 1, 2, 3];
     let dense: Vec<_> = (0..DENSE - 2).map(|i| i * BLOCK).collect();
-    let lexical =
+    let (protected, extra) =
         SemanticIndex::lexical_blocks(votes.clone(), shared.clone(), &peaks, Some(&dense));
-    assert_eq!(lexical, [18 * BLOCK, 19 * BLOCK, 20 * BLOCK]);
-    let disputed =
+    assert_eq!(protected, [18, 19, 20]);
+    assert_eq!(extra, Vec::<usize>::new());
+    let (protected, extra) =
         SemanticIndex::lexical_blocks(votes.clone(), vec![50, 51, 52, 53], &peaks, Some(&dense));
-    assert_eq!(disputed.len() + dense.len(), DENSE + LEXICAL_BLOCKS);
-    assert!(disputed.iter().all(|block| !dense.contains(block)));
-    assert!(disputed.contains(&(53 * BLOCK)));
-    assert!(disputed.contains(&(31 * BLOCK)));
-    let flat = SemanticIndex::lexical_blocks(votes, shared, &peaks, None);
-    assert_eq!(
-        flat,
-        (0..LEXICAL_BLOCKS).map(|i| i * BLOCK).collect::<Vec<_>>()
-    );
+    assert_eq!(&protected[..4], [50, 51, 52, 53]);
+    assert_eq!(protected[4..], (18..32).collect::<Vec<_>>());
+    assert_eq!(extra, Vec::<usize>::new());
+    let (protected, extra) = SemanticIndex::lexical_blocks(votes, shared, &peaks, None);
+    assert_eq!(protected, [0, 1, 2, 3]);
+    assert_eq!(extra, (4..LEXICAL_BLOCKS).collect::<Vec<_>>());
+}
+
+#[test]
+fn agreement_narrows_the_protected_vote_margin_without_losing_the_leader() {
+    let mut votes = vec![0.; 64];
+    votes[1..5].copy_from_slice(&[5., 4., 3., 2.]);
+    let peaks = [0; 64];
+    let choose = |dense: &[usize]| {
+        SemanticIndex::lexical_blocks(votes.clone(), vec![0], &peaks, Some(dense))
+    };
+    assert_eq!(choose(&[5 * BLOCK]), (vec![0, 1, 2, 3], vec![4]));
+    assert_eq!(choose(&[0]), (vec![1, 2], vec![3, 4]));
 }
 
 // Context is for reading. In clustered search a separate line may
@@ -1009,15 +1211,24 @@ fn matches(
         let mut matching = Vec::new();
         let mut read = 0;
         for base in (0..count).step_by(super::STRIPE) {
-            let bits = probe.candidates(base, &mut read)?;
-            for i in 0..(count - base).min(super::STRIPE) {
-                if bits[i / 8] & (1 << (i % 8)) != 0
-                    && possible
-                        .as_ref()
-                        .is_none_or(|ids| ids.binary_search(&(base + i)).is_ok())
-                {
-                    matching.push(base + i);
+            let end = (base + super::STRIPE).min(count);
+            if let Some(ids) = &possible {
+                let stripe =
+                    &ids[ids.partition_point(|&id| id < base)..ids.partition_point(|&id| id < end)];
+                if !stripe.is_empty() {
+                    let bits = probe.candidates(base, &mut read)?;
+                    matching.extend(stripe.iter().copied().filter(|id| {
+                        let i = id - base;
+                        bits[i / 8] & (1 << (i % 8)) != 0
+                    }));
                 }
+            } else {
+                let bits = probe.candidates(base, &mut read)?;
+                matching.extend(
+                    (0..end - base)
+                        .filter(|i| bits[i / 8] & (1 << (i % 8)) != 0)
+                        .map(|i| base + i),
+                );
             }
         }
         matching
@@ -1178,31 +1389,42 @@ fn hints(
     // These reads are independent of the vector layout. At most 96 lists
     // of half the block count survive. Reduce in the original order to
     // preserve floating-point scores, title priority and tie breaking.
-    // Bound concurrent QZI bucket buffers. A second probe lane shares
-    // the longer queries with the current lexical worker.
+    // Terms differ sharply in posting and decompression cost. Assign the
+    // next probe to the first available worker, keeping four buffers at most.
     let mut lists = vec![Vec::new(); terms.len()];
-    let parallel =
-        terms.len() > 8 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
-    let split = if parallel { terms.len() / 2 } else { 0 };
-    let probe = |terms: &[String], lists: &mut [Vec<usize>]| -> Result<()> {
-        for (term, list) in terms.iter().zip(lists) {
+    let lanes = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(terms.len().div_ceil(8))
+        .min(4);
+    let jobs = std::sync::Mutex::new(terms.iter().zip(&mut lists));
+    let probe = || -> Result<()> {
+        loop {
+            let job = jobs
+                .lock()
+                .map_err(|_| Error::Invalid("lexical probe failed".into()))?
+                .next();
+            let Some((term, list)) = job else {
+                return Ok(());
+            };
             *list = matches(index, qzi, count, term)?;
         }
-        Ok(())
     };
     std::thread::scope(|scope| -> Result<()> {
-        let (left, right) = lists.split_at_mut(split);
-        if left.is_empty() {
-            return probe(&terms, right);
+        let mut workers = Vec::new();
+        for _ in 1..lanes {
+            workers.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, probe)
+                    .map_err(io_at("archive lexical probe"))?,
+            );
         }
-        let worker = std::thread::Builder::new()
-            .spawn_scoped(scope, || probe(&terms[..split], left))
-            .map_err(io_at("archive lexical probe"))?;
-        let tail = probe(&terms[split..], right);
-        worker
-            .join()
-            .map_err(|_| Error::Invalid("lexical probe failed".into()))??;
-        tail
+        let here = probe();
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| Error::Invalid("lexical probe failed".into()))??;
+        }
+        here
     })?;
 
     let mut votes = vec![0.; count];

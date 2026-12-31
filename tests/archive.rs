@@ -12,6 +12,42 @@ use std::{
 const BLOCK: usize = 65536;
 
 #[test]
+fn compact_build_preserves_block_identity_and_utf8_across_chunk_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("source");
+    let compact = tmp.path().join("compact");
+    let normal = tmp.path().join("normal");
+    let text = format!("{}🌏東京{}", "a".repeat(16 * BLOCK - 1), "終".repeat(BLOCK));
+    fs::write(&input, &text).unwrap();
+    Archive::build(&input, &normal).unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_memory-pager"))
+        .arg("--store")
+        .arg(&compact)
+        .args(["archive", "build", "--compact"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
+    let pin = evidence::from_hex(reply["catalog_blake3"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        fs::read(normal.join("blocks.bin")).unwrap(),
+        fs::read(compact.join("blocks.bin")).unwrap()
+    );
+    let archive = Archive::open(&compact, Some(pin)).unwrap();
+    assert_eq!(
+        archive.read((16 * BLOCK - 1) as u64, 10).unwrap().0,
+        "🌏東京".as_bytes()
+    );
+    assert_eq!(archive.search_all("🌏東京", |_| Ok(())).unwrap().hits, 1);
+    assert!(Archive::build_compact(&input, &compact).is_err());
+}
+
+#[test]
 fn cross_block_utf8_overlap_and_exact_partial_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("source");
