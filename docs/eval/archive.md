@@ -189,6 +189,8 @@ Three runs used the 1,181,167,547-byte Wikipedia corpus and BEIR
 SciFact on a 10-core Apple Silicon host. Each row shows warm end-to-end
 milliseconds before → after, with tracing off. The second run reversed
 the dataset order. Only the first replication run checked history.
+This first series used the initial implementation of slot reservation,
+as did the independent diagnostic traces above.
 
 | Panel and run | Median | p95 | Maximum | All gates |
 | --- | ---: | ---: | ---: | --- |
@@ -212,6 +214,34 @@ Responses matched byte for byte, including the 167 earlier Wikipedia
 cases. Scored Recall@5 stayed at 40/40 and 38/40 respectively. SciFact
 Recall@5 stayed at 70.65% and nDCG@10 at 0.64524. Both readers decoded
 exactly the QZT volumes listed above.
+
+#### Final Rust 1.94-compatible reader
+
+The stable CI compiler deprecated `fetch_update`. To keep supporting
+Rust 1.94 the final build reserves the same capacity with a checked
+compare-and-exchange loop. The following series repeated the protocol
+against the original baseline with this build. Starting one-minute
+load averages were 19–30. Compare each row within its own run.
+
+| Panel and run | Median | p95 | Maximum | All gates |
+| --- | ---: | ---: | ---: | --- |
+| Wikipedia replication 1 | 70.83 → 55.48 | 110.60 → 96.07 | 140.40 → 204.55 | fail |
+| Wikipedia replication 2 | 71.24 → 54.63 | 196.70 → 127.19 | 871.90 → 476.08 | pass |
+| Wikipedia replication 3 | 77.44 → 57.12 | 135.08 → 107.32 | 433.39 → 231.36 | pass |
+| Wikipedia scored 1 | 60.80 → 46.99 | 91.93 → 70.10 | 111.64 → 133.95 | fail |
+| Wikipedia scored 2 | 54.98 → 42.21 | 72.22 → 55.22 | 82.80 → 74.61 | pass |
+| Wikipedia scored 3 | 74.10 → 55.50 | 97.95 → 79.55 | 146.28 → 194.69 | fail |
+| SciFact 1 | 11.49 → 9.14 | 22.60 → 20.16 | 56.03 → 38.69 | pass |
+| SciFact 2 | 10.93 → 8.75 | 19.81 → 18.99 | 32.39 → 39.09 | fail |
+| SciFact 3 | 15.81 → 12.86 | 25.05 → 21.81 | 149.34 → 97.33 | pass |
+
+All responses, recall scores and QZT volumes again matched the
+baseline. Median and p95 fell in all nine comparisons. Four failed
+the maximum latency gate, including two of three scored runs. The
+worst observed replication latency fell from 871.90 to 476.08 ms, but
+replication p99 rose in all three runs. Peak Wikipedia warm RSS rose
+from 143.16 to 165.89 MiB. The reader does not reliably reduce tail
+latency.
 
 ### Parallel QZT decoding
 

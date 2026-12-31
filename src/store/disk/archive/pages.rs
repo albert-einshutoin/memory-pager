@@ -59,15 +59,23 @@ impl QueryPages {
     // Only publish a fully checked frame. Concurrent misses may both read
     // it. Reserve before copying and refund the losing writer's allocation.
     pub fn remember(&self, id: usize, bytes: &[u8]) {
-        if self
-            .remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_sub(bytes.len())
-            })
-            .is_ok()
-            && self.entries[id].set(bytes.into()).is_err()
-        {
-            self.remaining.fetch_add(bytes.len(), Ordering::Relaxed);
+        // Use try_update once the minimum Rust version reaches 1.95.
+        let mut available = self.remaining.load(Ordering::Relaxed);
+        while let Some(left) = available.checked_sub(bytes.len()) {
+            match self.remaining.compare_exchange_weak(
+                available,
+                left,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if self.entries[id].set(bytes.into()).is_err() {
+                        self.remaining.fetch_add(bytes.len(), Ordering::Relaxed);
+                    }
+                    return;
+                }
+                Err(current) => available = current,
+            }
         }
     }
 
