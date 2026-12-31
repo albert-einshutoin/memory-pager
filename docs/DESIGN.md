@@ -19,7 +19,7 @@ The test-only hash embedder works in both. No subprocess is needed for
 verification. The [MIT license](../LICENSE) covers this project.
 
 Cargo pins `qzt` and `qzt-onecomp-conditions` to the same Git revision,
-`fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9` (QZT after 0.1.0-pre.9, disk QZI).
+`b5f94d4c401a54b9a33818f59dd44e15d5b25965` (QZT 0.1.0-pre.11).
 Update both pins together. Recheck the old-store migration, chunk crossings,
 verified reads and sampler outputs on a bump. The evaluation harness uses
 the shared corpus loader, sampler and SHA-256 implementation.
@@ -95,6 +95,8 @@ the bounded QZT reads. Only the ordinary document store uses the ruri-specific C
 
 `Archive::index_qzi` optionally adds a disk QZI with its own trusted
 directory digest. The directory binds both stored and decoded bucket bytes.
+New builds use hybrid `QZIDSK02` postings. The reader accepts both
+`QZIDSK01` and `QZIDSK02`, native or inside the `MPQZI001` wrapper.
 `SemanticIndex::with_qzi` checks the pinned directory
 and QZT binding before enabling trigram hints. Index hits only guide
 candidate selection. The same verification and ranking code handles

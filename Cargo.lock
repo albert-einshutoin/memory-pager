@@ -1156,8 +1156,8 @@ dependencies = [
 
 [[package]]
 name = "qzt"
-version = "0.1.0-pre.9"
-source = "git+https://github.com/albert-einshutoin/qzt?rev=fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9#fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9"
+version = "0.1.0-pre.11"
+source = "git+https://github.com/albert-einshutoin/qzt?rev=b5f94d4c401a54b9a33818f59dd44e15d5b25965#b5f94d4c401a54b9a33818f59dd44e15d5b25965"
 dependencies = [
  "blake3",
  "libc",
@@ -1170,7 +1170,7 @@ dependencies = [
 [[package]]
 name = "qzt-onecomp-conditions"
 version = "0.0.0"
-source = "git+https://github.com/albert-einshutoin/qzt?rev=fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9#fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9"
+source = "git+https://github.com/albert-einshutoin/qzt?rev=b5f94d4c401a54b9a33818f59dd44e15d5b25965#b5f94d4c401a54b9a33818f59dd44e15d5b25965"
 
 [[package]]
 name = "r-efi"

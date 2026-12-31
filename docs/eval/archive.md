@@ -109,6 +109,77 @@ rank. The additional requests count toward process peak RSS but do not
 enter the panel's timing, vector read or decode statistics. These are
 known regression cases, not a new independent sample.
 
+### Hybrid QZI and semantic worker budgets
+
+We compared the pre.11 integration at `4a5c2d1` with the worker and
+section changes on a 10-core Apple M4, Rust 1.96.0 release, Accelerate,
+six Rayon threads and Potion. Both readers used the same packed
+`QZIDSK02`, vectors and routing directory. The original Wikipedia
+archive contains 1,181,167,547 source bytes in 282 chunks. Its QZT
+BLAKE3 is `22ca3e0f1096c89693300dd8be9c3a7653331ee859a445d7b000fc70b6dadbf1`.
+This is the original layout used for the pre.11 comparison. Its decode
+volumes exceed the separate 512 KiB layout limits in `--compare-lexical`.
+We did not apply those compact-layout thresholds to this measurement or
+change the regression gates.
+
+For Wikipedia use `bench-semantic.py`'s paired sessions with both readers
+in hierarchical mode, alternating first access on each question. Compare
+the entire JSON line including work. Each panel has 40 questions, timed
+forward, backward and forward again. Check the earlier 167 questions
+once outside timing. For SciFact use `bench-scifact.py` with
+`--hierarchical --compare PREVIOUS --compare-lexical` (300 timed queries).
+Run replication, scored and SciFact in that order, reversing the order
+on the second of three runs. Warm JSON requests in ms, tracing off.
+Each p99 is the second slowest Wikipedia request or the fourth slowest
+SciFact request in that run.
+
+| Run | Median | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| scored 1 | 75.21 → 64.09 | 109.10 → 97.55 | 162.01 → 148.18 | 175.27 → 200.58 |
+| scored 2 | 86.85 → 75.03 | 138.90 → 115.21 | 179.64 → 150.41 | 234.17 → 275.88 |
+| scored 3 | 70.09 → 58.77 | 94.62 → 87.85 | 105.54 → 122.03 | 106.20 → 135.67 |
+| scored-replication 1 | 84.48 → 68.27 | 131.85 → 126.52 | 192.62 → 165.98 | 220.49 → 182.78 |
+| scored-replication 2 | 73.89 → 61.60 | 105.55 → 85.75 | 114.20 → 89.61 | 117.41 → 94.44 |
+| scored-replication 3 | 66.65 → 56.18 | 91.86 → 76.08 | 96.14 → 82.77 | 109.53 → 151.07 |
+| SciFact 1 | 8.09 → 7.06 | 29.64 → 24.37 | 34.99 → 30.23 | 44.56 → 33.04 |
+| SciFact 2 | 10.47 → 8.99 | 23.33 → 20.91 | 29.82 → 30.78 | 34.96 → 42.68 |
+| SciFact 3 | 7.90 → 6.89 | 9.35 → 8.06 | 10.72 → 9.52 | 30.08 → 38.00 |
+
+All nine comparisons preserved responses and QZT work. Scored passage
+recall@5 was 38/40 and 40/40. SciFact recall@5 was 0.7065 and nDCG@10
+was 0.64524. Every median and p95 improved. Seven p99s and three maxima
+improved. Only three runs met all latency targets. The scored maximum
+regressed in all three runs. Peak Wikipedia process RSS across both
+panels increased from 197,033,984 to 228,311,040 bytes, below 256 MiB.
+
+For a separate comparison of the entire change against `8c9788f`, we
+switched only the reader and corresponding QZI pin. We validated each
+pin before excluding it from the response comparison. A single paired
+run per panel gave the following times in ms. This check does not replace
+the three same-format comparisons above.
+
+| Panel | Median | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| scored | 85.58 → 63.14 | 134.29 → 97.67 | 184.00 → 152.17 | 218.60 → 176.72 |
+| scored-replication | 77.40 → 57.70 | 107.06 → 76.96 | 119.82 → 97.12 | 126.95 → 99.24 |
+
+**Independent traces.** In an initial pre.11 run the slowest request
+took 246 ms. Its last lexical lane spent 135 ms off CPU in positioned
+reads. The last vector lane spent 89 ms there concurrently. The old
+QZI reader also showed this effect. These measurements cannot attribute
+the outlier to hybrid posting decode alone.
+
+In a separate interleaved trace of 240 requests per reader, median
+Wikipedia lexical time fell from 13.0 to 10.5 ms and neighborhood
+decoding and assembly from 45.7 to 32.9 ms. In the slowest revised
+trace (233 ms), the last decoding lane spent 56.9 ms on CPU and 87.9 ms
+off CPU outside reads. The last vector lane spent 39.1 ms off CPU
+outside reads. On SciFact, separate 300-query traces showed median
+section scoring falling from 2.2 to 0.9 ms. Worker starts, scheduling
+and synchronization can all affect elapsed times on a shared host.
+These diagnostic samples do not identify the cause of any particular
+untraced maximum.
+
 ### Worker and read waits
 
 Use the three `--compare-lexical` commands below with `PREVIOUS` built
@@ -252,7 +323,8 @@ below. Under `semantic.lexical`, `qzi_sum_ns` and `bitmap_sum_ns` sum
 probe durations across workers. Each table reports frame reads, reuse
 hits, stored bytes, and elapsed nanoseconds for reading, checking the
 stored frame hash and decoding. These counters describe the Memory Pager
-wrapper. Native `QZIDSK01` reads contribute to QZI probe time but bypass
+wrapper. `qzi_version` identifies the pinned payload (1 for delta lists,
+2 for hybrid lists, null without QZI). Native reads contribute to QZI probe time but bypass
 the packed frame counters. QZT's logical hash checks, posting decode and
 intersection are included in QZI probe time. `queue_sum_us` counts time
 obtaining jobs and `slowest_worker_us` is the longest worker duration.
@@ -624,9 +696,13 @@ still defaults to ruri-v3-130m.
   block. Up to four workers decompress and score one page each, plus
   one page in the reader. They merge by score and then by source order.
   `vector_read_bytes` counts bytes read from the file including framing.
-  OS cache hits count too. Up to four additional workers probe the
+  OS cache hits count too. At most two vector workers score up to 32,768
+  rows. Up to eight additional workers probe the
   authenticated lexical indexes for up to 16 more slots in single-level
-  search. The hierarchy adjusts this budget as described below. Each probe
+  search. The lexical limit is two through 256 blocks. Larger indexes
+  use up to four lanes plus spare cores beyond eight, capped by available
+  parallelism and one lane per eight terms rounded up. The hierarchy
+  adjusts the slot budget as described below. Each probe
   contributes at most half the archive block count rounded up. At most
   96 such lists are reduced in the original term order to preserve scores
   and ties. All workers finish before QZT decoding. Without disk QZI, probes use the longest 16 distinct alphanumeric runs of at least four
@@ -639,11 +715,18 @@ still defaults to ruri-v3-130m.
   Up to four slots go to rare word matches. Remaining slots combine
   inverse block frequency votes for words and pairs with a bonus for
   high vector rank.
-- Semantic search plans the union of the selected blocks and context,
-  then starts the largest physical ranges first. Up to four decoders,
-  including the caller, take the next available job subject to the chunk
-  memory budget and available CPUs. QZT authenticates whole chunks even
-  when the output range is trimmed. Only fragments of requested blocks
+- Semantic search plans the union of the selected blocks and context.
+  It starts jobs in descending order of estimated payload. For a single
+  chunk, charge compressed input, the complete decoded chunk and the
+  trimmed output. For a crossing range, charge the conservative estimate
+  used by literal search. Up to eight decoders including the caller
+  share a queue, capped by available CPUs and one lane per MiB of
+  planned decoding rounded up. The largest simultaneous charges must fit
+  48 MiB for parallel decoding. A single larger job runs alone.
+  The trace reports this estimate as `decode.planned_payload_bytes`.
+  It excludes saved fragments, allocator overhead, stacks and decoder
+  scratch. QZT authenticates whole chunks even when the output range
+  is trimmed. Only fragments of requested blocks
   are retained. The reader reassembles and verifies each block against
   the catalog before ranking. Literal lookahead remains conditional.
   When all context edges fit in 4 MiB, the same pinned reader can reuse
@@ -651,7 +734,12 @@ still defaults to ruri-v3-130m.
   Center blocks are always read again. This can change per-query work
   counters on repeated requests. A cached edge reflects the immutable
   snapshot at verification time. Use `archive read` to check the current
-  bytes again. Closing the reader discards this cache.
+  bytes again. For routed archives of at most 8 MiB of source, the
+  reader also retains word offsets and the lowercase ASCII initial
+  (zero for Unicode) per verified section. Slots belong to a block and
+  section ordinal in one pinned snapshot. Every query checks center
+  blocks, compares tokens in the current verified text and recomputes
+  BM25 using the selected sections. Closing the reader frees both caches.
   Local ranking checks block starts and the original grid.
   Within a stride it also tries a long line start or a half-stride
   offset to keep a subject with its explanation. Blank spans are skipped.
@@ -716,8 +804,8 @@ file the same protection as the original vectors.
   `mean + (best - mean) / 12`. A high peak raises the bar, and more
   pages can qualify for a broad query. Clamp this count between one
   third and one half of the pages, rounding each bound up. A single
-  page is always read. Up to four workers each read an ordered
-  slice of the selected pages. Each worker authenticates the stored frame
+  page is always read. Up to four workers take runs of at most four
+  adjacent selected pages from a shared queue. Each worker authenticates each stored frame
   before scoring. Check original row IDs for range and strict order
   within the page. Use those IDs to recover source offsets and break ties.
   The same scorer keeps the top 20 dense rows. When a majority comes from
@@ -775,9 +863,15 @@ separate. The build receipt's `routes_bytes` includes the directory.
 
 ## Disk QZI
 
-QZT revision `fdb9aeb` adds the [disk QZI API](https://github.com/albert-einshutoin/qzt/blob/fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9/docs/disk-qzi.md)
-after pre.9. It can add lexical hints to a semantic archive without
+The [disk QZI API](https://github.com/albert-einshutoin/qzt/blob/b5f94d4c401a54b9a33818f59dd44e15d5b25965/docs/disk-qzi.md)
+adds lexical hints to a semantic archive without
 rebuilding vectors, migrating the catalog or changing exact searches.
+
+Upgrade readers first. Memory Pager with QZT pre.11 reads native and packed
+payloads for both `QZIDSK01` and `QZIDSK02`. Pre.10 and earlier
+cannot read the new format. Keep the previous file and pin for rollback.
+New builds use `build_disk_qzi` to choose a delta list or bitmap per trigram.
+The new prefix changes the root and therefore the published filename.
 
 1. Run `memory-pager --store DIR --expected-catalog-blake3 PIN archive index-qzi`
    in a private stable directory. QZT checks the original stream while
@@ -789,7 +883,7 @@ rebuilding vectors, migrating the catalog or changing exact searches.
    `MPQZI001` followed by the footer. The file starts with that marker,
    followed by the bucket payloads and then the footer. Each bucket is a
    zstd frame or the original bytes when compression saves no space.
-   The footer contains the 655,456-byte QZT `QZIDSK01` prefix and 16,384
+   The footer contains the 655,456-byte QZT prefix (`QZIDSK02` on new builds) and 16,384
    pairs of little-endian u32 stored length and 32-byte BLAKE3 of the stored
    bucket. This wrapper is specific to Memory Pager. The receipt reports
    `index_bytes` on disk and `unpacked_bytes` for QZT's intermediate file. A trusted
@@ -823,6 +917,26 @@ catalog pin and encoder. Verify the new pins before switching. The old
 files stay in place. Retire the old readers at the next archive major
 format change once the published fixtures and supported stores have
 migrated and the migration check has verified matching results.
+
+To compare packed lookups, build the ignored `qzi::bench` test on both
+revisions with `cargo test --locked --release --lib --no-run` and identical
+features (including `candle`). For a baseline predating that test, copy only
+the test module and its test-only declaration. Keep separate executables
+and QZI pins for the same catalog. Run on a private Wikipedia fixture:
+
+```sh
+python3 scripts/bench-hybrid.py CORPUS CATALOG_PIN \
+  --old OLD_TEST_BINARY OLD_STORE OLD_QZI_PIN \
+  --new NEW_TEST_BINARY NEW_STORE NEW_QZI_PIN
+```
+
+Each run measures ten passes after one warm-up with a fresh page cache per
+probe, excluding allocation. Separate traced processes account for packed
+reads and verify hits. The streaming byte oracle checks every candidate's
+extent, coverage of each match start and the ordered digest of all verified
+offsets. The report follows the 13-query order in `bench-archive.py` and
+omits source text. For end-to-end timing, use the semantic CLI with the
+corresponding root. Literal `archive search` uses the block bitmap alone.
 
 With QZI the minimum word length is three bytes. The additional probes
 cover up to 16 consecutive CJK triples and 24 possible subjects marked

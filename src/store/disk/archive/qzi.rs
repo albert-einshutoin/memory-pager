@@ -7,9 +7,13 @@ use qzt::{DiskQzi, ReadAt};
 use serde::Serialize;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
-// QZIDSK01 fixes the identity, bucket directory and its checksum in this
-// prefix. Pin exactly the bytes the upstream reader will parse. The reader
-// then authenticates individual buckets against the in-memory directory.
+#[cfg(all(test, feature = "candle"))]
+mod bench;
+
+// Both disk formats share the prefix layout. Its authenticated magic
+// selects delta-only (01) or hybrid (02) postings inside QZT.
+const DELTA: &[u8; 8] = b"QZIDSK01";
+const HYBRID: &[u8; 8] = b"QZIDSK02";
 const BUCKETS: usize = 16_384;
 const PREFIX: usize = 64 + BUCKETS * 40 + 32;
 const _: () = assert!(DiskQzi::<Source>::BLOCK_BYTES == BLOCK as u64);
@@ -187,6 +191,9 @@ fn pack(
     }
     let source = Source::from(file.try_clone().map_err(io())?);
     let header = prefix(&source)?;
+    if !header.starts_with(HYBRID) {
+        return Err(Error::Invalid("expected a hybrid QZI build".into()));
+    }
     let pinned = Pinned {
         active: Active::default(),
         file: source,
@@ -250,6 +257,7 @@ impl Archive {
 
 pub(super) struct Hints {
     pub root: [u8; 32],
+    pub version: u8,
     active: Active,
     buckets: usize,
     index: DiskQzi<Pinned>,
@@ -267,7 +275,7 @@ impl Hints {
             .map_err(io_at("disk QZI format"))?;
         let (source, logical) = match &magic {
             MAGIC => packed(file, len, root)?,
-            b"QZIDSK01" => {
+            DELTA | HYBRID => {
                 let prefix = prefix(&file)?;
                 check_hash(&prefix, root)?;
                 (
@@ -282,11 +290,17 @@ impl Hints {
             }
             _ => return Err(Error::Invalid("unknown disk QZI format".into())),
         };
+        let version = match &source.prefix[..8] {
+            b"QZIDSK01" => 1,
+            b"QZIDSK02" => 2,
+            _ => return Err(Error::Invalid("unknown QZI payload format".into())),
+        };
         let active = source.active.clone();
         let buckets = source.buckets.as_ref().map_or(0, Vec::len);
         let index = DiskQzi::open_read_at(source, logical, &archive.source)?;
         Ok(Self {
             root,
+            version,
             active,
             buckets,
             index,
@@ -335,15 +349,24 @@ fn verify_all_buckets_before_publication() {
         .unwrap()
         .index_bytes;
     let raw = std::fs::read(&path).unwrap();
+    assert!(raw.starts_with(HYBRID));
     let pin = blake3(&raw[..PREFIX]);
     std::fs::copy(&path, temp.path().join(name(&pin))).unwrap();
-    assert_eq!(
-        Hints::open(temp.path(), &archive, pin)
-            .unwrap()
-            .blocks("test")
-            .unwrap(),
-        [0]
-    );
+    let current = Hints::open(temp.path(), &archive, pin).unwrap();
+    assert_eq!(current.version, 2);
+    assert_eq!(current.blocks("test").unwrap(), [0]);
+
+    // A single block uses only delta lists. These buckets are valid in
+    // both versions, but the directory checksum and its pin must change.
+    let mut old = raw.clone();
+    old[..8].copy_from_slice(DELTA);
+    let checksum = blake3(&old[..PREFIX - 32]);
+    old[PREFIX - 32..PREFIX].copy_from_slice(&checksum);
+    let old_pin = blake3(&old[..PREFIX]);
+    std::fs::write(temp.path().join(name(&old_pin)), &old).unwrap();
+    let previous = Hints::open(temp.path(), &archive, old_pin).unwrap();
+    assert_eq!(previous.version, 1);
+    assert_eq!(previous.blocks("test").unwrap(), [0]);
     let verify = || {
         let mut out = tempfile::tempfile().unwrap();
         let (_, digest) = pack(&File::open(&path).unwrap(), len, &archive, &mut out)?;
@@ -351,7 +374,9 @@ fn verify_all_buckets_before_publication() {
         Ok::<_, Error>(())
     };
     verify().unwrap();
-    let mut bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, old).unwrap();
+    assert!(verify().is_err());
+    let mut bytes = raw;
     bytes.push(0);
     std::fs::write(&path, &bytes).unwrap();
     assert!(verify().is_err());
@@ -359,4 +384,21 @@ fn verify_all_buckets_before_publication() {
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&path, bytes).unwrap();
     assert!(verify().is_err());
+}
+
+#[test]
+fn packed_hybrid_intersects_dense_and_sparse_lists_across_a_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("store");
+    let src = temp.path().join("text");
+    // 25 block IDs beat a 24-byte bitmap. The final 'y' is in block 25.
+    std::fs::write(&src, "x".repeat(25 * BLOCK) + "y").unwrap();
+    let archive = Archive::build(&src, &dir).unwrap();
+    let receipt = Archive::index_qzi(&dir, archive.pin()).unwrap();
+    let root = crate::evidence::from_hex(&receipt.qzi_root_blake3).unwrap();
+    let hints = Hints::open(&dir, &archive, root).unwrap();
+    assert_eq!(hints.version, 2);
+    assert_eq!(hints.blocks("xxx").unwrap(), (0..25).collect::<Vec<_>>());
+    assert_eq!(hints.blocks("xxxy").unwrap(), [24]);
+    assert_eq!(hints.blocks("xxxa").unwrap(), [] as [usize; 0]);
 }
