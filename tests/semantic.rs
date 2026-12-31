@@ -91,6 +91,12 @@ fn cross_block_paraphrase_reads_only_selected_evidence() {
         .unwrap()
         .0;
     assert!(String::from_utf8(scored).unwrap().contains("自動車"));
+    let warm = index.search(q, 5).unwrap();
+    assert_eq!(
+        serde_json::to_value(&warm.hits).unwrap(),
+        serde_json::to_value(&report.hits).unwrap()
+    );
+    assert!(warm.work.decoded_bytes > 0 && warm.work.decoded_bytes <= report.work.decoded_bytes);
     for (question, k) in [("", 1), ("  !", 1), (&"a".repeat(4097), 1), (q, 0), (q, 21)] {
         assert!(index.search(question, k).is_err());
     }
@@ -211,7 +217,7 @@ fn routes_seek_past_unselected_pages_and_authenticate_selected_frames() {
 }
 
 #[test]
-fn ordered_decoders_share_overlapping_contexts() {
+fn concurrent_decoders_share_overlapping_contexts() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("archive");
     let src = tmp.path().join("source");
@@ -227,13 +233,17 @@ fn ordered_decoders_share_overlapping_contexts() {
     let model = model();
     let receipt = Archive::index_semantic(&dir, pin, &model).unwrap();
     let digest = evidence::from_hex(&receipt.index_blake3).unwrap();
-    let report = SemanticIndex::open(&dir, pin, digest, &model)
-        .unwrap()
-        .search("automobile", 20)
-        .unwrap();
+    let index = SemanticIndex::open(&dir, pin, digest, &model).unwrap();
+    let report = index.search("automobile", 20).unwrap();
     assert_eq!(report.hits.len(), 14);
     assert_eq!(report.work.decoded_bytes, raw.len() as u64);
     assert_eq!(report.work.decoded_chunks, receipt.work.decoded_chunks);
+    let warm = index.search("automobile", 20).unwrap();
+    assert!(warm.work.decoded_bytes < report.work.decoded_bytes);
+    assert_eq!(
+        serde_json::to_value(warm.hits).unwrap(),
+        serde_json::to_value(report.hits).unwrap()
+    );
 }
 
 #[test]
@@ -310,6 +320,19 @@ fn model_catalog_and_full_index_must_match_before_delivery() {
     );
 }
 
+fn check_traces(stderr: Vec<u8>) {
+    let traces = String::from_utf8(stderr).unwrap();
+    assert!(!traces.contains("検索"));
+    assert_eq!(traces.lines().count(), 2);
+    for line in traces.lines() {
+        let trace: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(trace["semantic"]["decode"]["jobs"], 1);
+        assert_eq!(trace["semantic"]["decode"]["workers"], 1);
+        assert!(trace["semantic"]["decode"]["join_us"].is_u64());
+        assert_eq!(trace["work"]["decoded_chunks"], 1);
+    }
+}
+
 #[test]
 fn cli_pinned_json_lines_and_empty_index() {
     let tmp = tempfile::tempdir().unwrap();
@@ -362,6 +385,7 @@ fn cli_pinned_json_lines_and_empty_index() {
     );
     let routes: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     let mut child = command()
+        .env("MEMORY_PAGER_TRACE_SEARCH", "1")
         .args([
             "semantic",
             "--expected-catalog-blake3",
@@ -375,6 +399,7 @@ fn cli_pinned_json_lines_and_empty_index() {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     child
@@ -385,6 +410,7 @@ fn cli_pinned_json_lines_and_empty_index() {
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
+    check_traces(result.stderr);
     let raw = String::from_utf8(result.stdout).unwrap();
     assert_eq!(raw.lines().count(), 2);
     for line in raw.lines() {
