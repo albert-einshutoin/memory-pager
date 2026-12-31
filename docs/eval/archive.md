@@ -252,7 +252,8 @@ below. Under `semantic.lexical`, `qzi_sum_ns` and `bitmap_sum_ns` sum
 probe durations across workers. Each table reports frame reads, reuse
 hits, stored bytes, and elapsed nanoseconds for reading, checking the
 stored frame hash and decoding. These counters describe the Memory Pager
-wrapper. Native `QZIDSK01` reads contribute to QZI probe time but bypass
+wrapper. `qzi_version` identifies the pinned payload (1 for delta lists,
+2 for hybrid lists, null without QZI). Native reads contribute to QZI probe time but bypass
 the packed frame counters. QZT's logical hash checks, posting decode and
 intersection are included in QZI probe time. `queue_sum_us` counts time
 obtaining jobs and `slowest_worker_us` is the longest worker duration.
@@ -775,9 +776,15 @@ separate. The build receipt's `routes_bytes` includes the directory.
 
 ## Disk QZI
 
-QZT revision `fdb9aeb` adds the [disk QZI API](https://github.com/albert-einshutoin/qzt/blob/fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9/docs/disk-qzi.md)
-after pre.9. It can add lexical hints to a semantic archive without
+The [disk QZI API](https://github.com/albert-einshutoin/qzt/blob/b5f94d4c401a54b9a33818f59dd44e15d5b25965/docs/disk-qzi.md)
+adds lexical hints to a semantic archive without
 rebuilding vectors, migrating the catalog or changing exact searches.
+
+Upgrade readers first. Memory Pager with QZT pre.11 reads native and packed
+payloads for both `QZIDSK01` and `QZIDSK02`. Pre.10 and earlier
+cannot read the new format. Keep the previous file and pin for rollback.
+New builds use `build_disk_qzi` to choose a delta list or bitmap per trigram.
+The new prefix changes the root and therefore the published filename.
 
 1. Run `memory-pager --store DIR --expected-catalog-blake3 PIN archive index-qzi`
    in a private stable directory. QZT checks the original stream while
@@ -789,7 +796,7 @@ rebuilding vectors, migrating the catalog or changing exact searches.
    `MPQZI001` followed by the footer. The file starts with that marker,
    followed by the bucket payloads and then the footer. Each bucket is a
    zstd frame or the original bytes when compression saves no space.
-   The footer contains the 655,456-byte QZT `QZIDSK01` prefix and 16,384
+   The footer contains the 655,456-byte QZT prefix (`QZIDSK02` on new builds) and 16,384
    pairs of little-endian u32 stored length and 32-byte BLAKE3 of the stored
    bucket. This wrapper is specific to Memory Pager. The receipt reports
    `index_bytes` on disk and `unpacked_bytes` for QZT's intermediate file. A trusted
@@ -823,6 +830,26 @@ catalog pin and encoder. Verify the new pins before switching. The old
 files stay in place. Retire the old readers at the next archive major
 format change once the published fixtures and supported stores have
 migrated and the migration check has verified matching results.
+
+To compare packed lookups, build the ignored `qzi::bench` test on both
+revisions with `cargo test --locked --release --lib --no-run` and identical
+features (including `candle`). For a baseline predating that test, copy only
+the test module and its test-only declaration. Keep separate executables
+and QZI pins for the same catalog. Run on a private Wikipedia fixture:
+
+```sh
+python3 scripts/bench-hybrid.py CORPUS CATALOG_PIN \
+  --old OLD_TEST_BINARY OLD_STORE OLD_QZI_PIN \
+  --new NEW_TEST_BINARY NEW_STORE NEW_QZI_PIN
+```
+
+Each run measures ten passes after one warm-up with a fresh page cache per
+probe, excluding allocation. Separate traced processes account for packed
+reads and verify hits. The streaming byte oracle checks every candidate's
+extent, coverage of each match start and the ordered digest of all verified
+offsets. The report follows the 13-query order in `bench-archive.py` and
+omits source text. For end-to-end timing, use the semantic CLI with the
+corresponding root. Literal `archive search` uses the block bitmap alone.
 
 With QZI the minimum word length is three bytes. The additional probes
 cover up to 16 consecutive CJK triples and 24 possible subjects marked

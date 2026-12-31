@@ -10,10 +10,10 @@ publish = false
 default-run = "memory-pager"
 
 [dependencies]
-# Pinned to an exact commit of the public qzt repository (v0.1 technical
-# preview, post-pre.9 disk QZI). Bump deliberately; see docs/DESIGN.md.
-qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9" }
-qzt-onecomp-conditions = { git = "https://github.com/albert-einshutoin/qzt", rev = "fdb9aeb0b9730fbced55d3bb68bd6d9719709fe9" }
+# QZT v0.1.0-pre.11 writes hybrid disk QZI. Keep the two crates on the
+# same release commit. See docs/DESIGN.md for reader compatibility.
+qzt = { git = "https://github.com/albert-einshutoin/qzt", rev = "b5f94d4c401a54b9a33818f59dd44e15d5b25965" }
+qzt-onecomp-conditions = { git = "https://github.com/albert-einshutoin/qzt", rev = "b5f94d4c401a54b9a33818f59dd44e15d5b25965" }
 memchr = "2"
 blake3 = "1"
 same-file = "1"

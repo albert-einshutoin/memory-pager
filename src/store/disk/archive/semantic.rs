@@ -302,6 +302,7 @@ struct RankSteps {
 
 #[derive(Default, Serialize)]
 struct LexicalTiming {
+    qzi_version: Option<u8>,
     lanes: Vec<timing::Lane>,
     terms: usize,
     workers: usize,
@@ -1621,6 +1622,7 @@ fn hints(
     // preserve floating-point scores, title priority and tie breaking.
     let mut lists = vec![Vec::new(); terms.len()];
     probe_terms(index, qzi, count, &terms, &mut lists, timing)?;
+    timing.qzi_version = qzi.map(|h| h.version);
     let mut votes = vec![0.; count];
     for list in &lists[..titles] {
         vote(&mut votes, list, std::ops::Add::add);

@@ -1,10 +1,27 @@
 """Small contract checks independent of the downloaded evaluation corpora."""
+import hashlib
+import io
 from pathlib import Path
 import runpy
 import unittest
 
 
 class RegressionGate(unittest.TestCase):
+    def test_hybrid_requires_the_owning_block_and_exact_verified_offsets(self):
+        verify = runpy.run_path(str(Path(__file__).with_name("bench-hybrid.py")))["verify"]
+        # The second window includes the tail but cannot own this match.
+        expected = (65535).to_bytes(8, "little")
+        row = dict(ranges=[[0, 65538], [65536, 65538]], verified_count=1,
+                   offset_sha256=hashlib.sha256(expected).hexdigest(),
+                   candidate_body_bytes=0, index_reads=1)
+        checked = row.copy()
+        verify(checked, b"xyz", io.BytesIO(expected))
+        self.assertEqual((checked["candidates"], checked["matching_blocks"], checked["crossings"]), (2, 1, 1))
+        for change in (dict(ranges=row["ranges"][1:]), dict(offset_sha256="0"*64),
+                       dict(candidate_body_bytes=1), dict(verified_count=2)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify(row | change, b"xyz", io.BytesIO(expected))
+
     def test_scored_gates_preserve_accuracy_and_bound_space_and_reads(self):
         gate = runpy.run_path(str(Path(__file__).with_name("bench-semantic.py")))["scored_gate"]
         base = dict(scored=dict(questions=40, scored_top5=39), active_bytes=801_379_076,
