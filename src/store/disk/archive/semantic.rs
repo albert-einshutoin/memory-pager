@@ -1015,12 +1015,12 @@ fn pruned_routes_preserve_disputed_evidence_and_bound_agreeing_hints() {
     let (protected, extra) =
         SemanticIndex::lexical_blocks(votes.clone(), shared.clone(), &peaks, Some(&dense));
     assert_eq!(protected, [18, 19, 20]);
-    assert!(extra.is_empty());
+    assert_eq!(extra, Vec::<usize>::new());
     let (protected, extra) =
         SemanticIndex::lexical_blocks(votes.clone(), vec![50, 51, 52, 53], &peaks, Some(&dense));
     assert_eq!(&protected[..4], [50, 51, 52, 53]);
     assert_eq!(protected[4..], (18..32).collect::<Vec<_>>());
-    assert!(extra.is_empty());
+    assert_eq!(extra, Vec::<usize>::new());
     let (protected, extra) = SemanticIndex::lexical_blocks(votes, shared, &peaks, None);
     assert_eq!(protected, [0, 1, 2, 3]);
     assert_eq!(extra, (4..LEXICAL_BLOCKS).collect::<Vec<_>>());
