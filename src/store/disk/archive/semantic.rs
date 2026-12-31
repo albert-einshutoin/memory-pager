@@ -278,10 +278,23 @@ struct SearchTiming {
     candidates_us: u128,
     vector_us: u128,
     lexical_us: u128,
+    lexical: LexicalTiming,
     neighborhood_us: u128,
     decode: super::decode::DecodeTiming,
     cached_edges: usize,
     rerank_us: u128,
+}
+
+#[derive(Default, Serialize)]
+struct LexicalTiming {
+    terms: usize,
+    workers: usize,
+    qzi_sum_ns: u128,
+    bitmap_sum_ns: u128,
+    queue_sum_us: u128,
+    slowest_worker_us: u128,
+    qzi: pages::PageStats,
+    bitmap: pages::PageStats,
 }
 
 /// A reusable archive snapshot and its independently pinned vector index.
@@ -696,7 +709,7 @@ impl<'a> SemanticIndex<'a> {
             let worker = std::thread::Builder::new()
                 .spawn_scoped(scope, || {
                     let now = Instant::now();
-                    let result = hints(index, qzi, n, query, hierarchical);
+                    let result = hints(index, qzi, n, query, hierarchical, &mut timing.lexical);
                     timing.lexical_us = now.elapsed().as_micros();
                     result
                 })
@@ -869,11 +882,11 @@ impl<'a> SemanticIndex<'a> {
         query: &str,
         limit: usize,
     ) -> Result<(Vec<SemanticHit>, usize)> {
-        let sections = if self.routes.is_some() {
-            Some(section_scores(query, blocks, pages)?)
-        } else {
-            None
-        };
+        let sections = self
+            .routes
+            .as_ref()
+            .map(|_| section_scores(query, blocks, pages))
+            .transpose()?;
         let mut texts = Vec::new();
         let mut ranges = Vec::new();
         let mut relevance = Vec::new();
@@ -881,45 +894,34 @@ impl<'a> SemanticIndex<'a> {
         let mut shortlist = Vec::new();
         for (&block, bytes) in blocks.iter().zip(pages) {
             let base = block.saturating_sub(CONTEXT);
-            // The row covering the prefix can start in an unselected block.
-            // Include the prefix even when no grid row starts in this block.
-            let first = (block + 1).next_multiple_of(STEP);
-            let grid = (first..(block + BLOCK).min(count * STEP)).step_by(STEP);
-            for offset in std::iter::once(block).chain(grid) {
-                let end = (offset + 1)
-                    .next_multiple_of(STEP)
-                    .min(block + BLOCK)
-                    .min(base + bytes.len());
-                let extra = aligned(&bytes[offset - base..], end - offset).map(|n| offset + n);
-                for offset in std::iter::once(offset).chain(extra) {
-                    let at = offset - base;
-                    let is_dense = dense.binary_search(&offset).is_ok();
-                    let len = WIDTH.min(bytes.len() - at);
-                    let mid = (offset + len / 2).min(block + BLOCK - 1);
-                    // Keep every dense candidate, including paraphrases
-                    // that share no terms with the question.
-                    let support = sections
-                        .as_ref()
-                        .map_or(Some(0.), |scores| section_at(scores, mid));
-                    if !is_dense && support.is_none() {
-                        continue;
-                    }
-                    let (trim, passage) = text(&bytes[at..at + len])?;
-                    // Empty padding would skew both IDF and length normalization.
-                    if passage.trim().is_empty() {
-                        continue;
-                    }
-                    let start = (at + trim).saturating_sub(CONTEXT);
-                    let stop = (at + trim + passage.len() + CONTEXT).min(bytes.len());
-                    let (skip, body) = text(&bytes[start..stop])?;
-                    if is_dense {
-                        shortlist.push(texts.len());
-                    }
-                    relevance.push(BM25_WEIGHT * support.unwrap_or(0.));
-                    texts.push(passage);
-                    let line_start = offset == 0 || bytes[at - 1] == b'\n';
-                    ranges.push((base + start + skip, body, offset + trim, line_start));
+            for offset in passage_starts(block, count, bytes, dense, sections.as_deref()) {
+                let at = offset - base;
+                let is_dense = dense.binary_search(&offset).is_ok();
+                let len = WIDTH.min(bytes.len() - at);
+                let mid = (offset + len / 2).min(block + BLOCK - 1);
+                // Keep every dense candidate, including paraphrases
+                // that share no terms with the question.
+                let support = sections
+                    .as_ref()
+                    .map_or(Some(0.), |scores| section_at(scores, mid));
+                if !is_dense && support.is_none() {
+                    continue;
                 }
+                let (trim, passage) = text(&bytes[at..at + len])?;
+                // Empty padding would skew both IDF and length normalization.
+                if passage.trim().is_empty() {
+                    continue;
+                }
+                let start = (at + trim).saturating_sub(CONTEXT);
+                let stop = (at + trim + passage.len() + CONTEXT).min(bytes.len());
+                let (skip, body) = text(&bytes[start..stop])?;
+                if is_dense {
+                    shortlist.push(texts.len());
+                }
+                relevance.push(BM25_WEIGHT * support.unwrap_or(0.));
+                texts.push(passage);
+                let line_start = offset == 0 || bytes[at - 1] == b'\n';
+                ranges.push((base + start + skip, body, offset + trim, line_start));
             }
         }
         let words = tokenize(query).collect::<Vec<_>>();
@@ -1106,10 +1108,100 @@ fn section_scores(
         .collect())
 }
 
+// The row covering the prefix can start in an unselected block. Include
+// that prefix even when no grid row starts in this block.
+fn strides(block: usize, count: usize, stop: usize) -> impl Iterator<Item = Range<usize>> {
+    let first = (block + 1).next_multiple_of(STEP);
+    let grid = (first..(block + BLOCK).min(count * STEP)).step_by(STEP);
+    std::iter::once(block).chain(grid).map(move |offset| {
+        offset
+            ..(offset + 1)
+                .next_multiple_of(STEP)
+                .min(block + BLOCK)
+                .min(stop)
+    })
+}
+
+fn passage_starts(
+    block: usize,
+    count: usize,
+    bytes: &[u8],
+    dense: &[usize],
+    mut sections: Option<&[(Range<usize>, f64)]>,
+) -> impl Iterator<Item = usize> {
+    let base = block.saturating_sub(CONTEXT);
+    strides(block, count, base + bytes.len())
+        .filter(move |stride| {
+            sections
+                .as_mut()
+                .is_none_or(|scores| can_score(scores, stride.clone()))
+                || dense.binary_search(&stride.start).is_ok()
+        })
+        .flat_map(move |stride| {
+            let offset = stride.start;
+            let extra = aligned(&bytes[offset - base..], stride.len()).map(|n| offset + n);
+            std::iter::once(offset).chain(extra)
+        })
+}
+
+// Strides arrive in source order. Every passage midpoint is at least
+// the stride start and strictly below end + WIDTH/2, even after clamping
+// at a block boundary or EOF. Dense grid rows bypass this lexical filter.
+fn can_score(sections: &mut &[(Range<usize>, f64)], stride: Range<usize>) -> bool {
+    while sections.first().is_some_and(|(r, _)| r.end <= stride.start) {
+        *sections = &sections[1..];
+    }
+    sections
+        .first()
+        .is_some_and(|(r, _)| r.start < stride.end + WIDTH / 2)
+}
+
 fn section_at(sections: &[(Range<usize>, f64)], position: usize) -> Option<f64> {
     let pos = sections.partition_point(|(range, _)| range.end <= position);
     let (range, score) = sections.get(pos)?;
     range.contains(&position).then_some(*score)
+}
+
+#[test]
+fn filtered_starts_match_exhaustive_grid_at_block_cuts_and_eof() {
+    for (block, size) in [
+        (0, BLOCK + WIDTH),
+        (BLOCK, 2 * BLOCK + WIDTH),
+        (2 * BLOCK, 2 * BLOCK + 713),
+    ] {
+        let base = block.saturating_sub(CONTEXT);
+        let mut bytes = vec![b'x'; size - base];
+        for i in (7..bytes.len()).step_by(211) {
+            bytes[i] = b'\n';
+        }
+        let dense = [block.next_multiple_of(STEP)];
+        let sections = [(block + 91..block + 135, 1.), (size - WIDTH - 3..size, 2.)];
+        let eligible = |offset: &usize| {
+            let mid = (*offset + WIDTH.min(size - *offset) / 2).min(block + BLOCK - 1);
+            dense.contains(offset) || section_at(&sections, mid).is_some()
+        };
+        let starts = |support| {
+            passage_starts(block, rows(size), &bytes, &dense, support)
+                .filter(eligible)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(starts(Some(&sections)), starts(None));
+    }
+}
+
+#[test]
+fn stride_filter_covers_every_eligible_midpoint() {
+    let cuts = [
+        (STEP + WIDTH / 2 - 1..STEP + WIDTH / 2, 1.),
+        (BLOCK - 1..BLOCK + 1, 1.),
+    ];
+    let mut sections = cuts.as_slice();
+    assert!(can_score(&mut sections, 0..STEP));
+    assert!(can_score(&mut sections, STEP..STEP * 2));
+    assert!(!can_score(&mut sections, STEP * 2..STEP * 3));
+    assert!(can_score(&mut sections, BLOCK - 1..BLOCK));
+    assert!(can_score(&mut sections, BLOCK..BLOCK + 1));
+    assert!(!can_score(&mut sections, BLOCK + 1..BLOCK + 2));
 }
 
 #[test]
@@ -1186,19 +1278,24 @@ fn subject_requires_a_complete_ordered_phrase() {
 fn matches(
     index: &super::Index,
     qzi: Option<&Hints>,
+    shared: &pages::QueryPages,
     count: usize,
     term: &str,
+    timing: &mut LexicalTiming,
 ) -> Result<Vec<usize>> {
     // Four-byte signatures and collision-free trigrams have different
     // false positives. Intersect them at the owning start block. Three
     // ASCII bytes can only use QZI, long and two-scalar terms only bitmap.
+    let start = Instant::now();
     let possible = qzi
         .filter(|_| term.len() <= 256 && term.chars().nth(2).is_some())
         .map(|h| h.blocks(term))
         .transpose()?;
+    timing.qzi_sum_ns += start.elapsed().as_nanos();
     if possible.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
+    let start = Instant::now();
     let matching = if term.len() < 4 {
         let Some(ids) = possible else {
             // A single three-byte character is too short for either index.
@@ -1216,14 +1313,14 @@ fn matches(
                 let stripe =
                     &ids[ids.partition_point(|&id| id < base)..ids.partition_point(|&id| id < end)];
                 if !stripe.is_empty() {
-                    let bits = probe.candidates(base, &mut read)?;
+                    let bits = probe.intersect(base, &mut read, Some(stripe), Some(shared))?;
                     matching.extend(stripe.iter().copied().filter(|id| {
                         let i = id - base;
                         bits[i / 8] & (1 << (i % 8)) != 0
                     }));
                 }
             } else {
-                let bits = probe.candidates(base, &mut read)?;
+                let bits = probe.intersect(base, &mut read, None, Some(shared))?;
                 matching.extend(
                     (0..end - base)
                         .filter(|i| bits[i / 8] & (1 << (i % 8)) != 0)
@@ -1233,6 +1330,7 @@ fn matches(
         }
         matching
     };
+    timing.bitmap_sum_ns += start.elapsed().as_nanos();
     Ok(if matching.len() > count.div_ceil(2) {
         Vec::new()
     } else {
@@ -1343,14 +1441,79 @@ fn literal_pairs_preserve_internal_separators() {
     );
 }
 
-// Keep some single-word hints even if an incidental phrase dominates.
-// Case-sensitive probes can miss punctuation, variant casing or inflections.
+// Keep only numeric diagnostics. The term text never enters the trace.
+fn probe_terms(
+    index: &super::Index,
+    qzi: Option<&Hints>,
+    count: usize,
+    terms: &[String],
+    lists: &mut [Vec<usize>],
+    timing: &mut LexicalTiming,
+) -> Result<()> {
+    let buckets = qzi.map(Hints::batch).transpose()?;
+    let bitmap = index.query_pages();
+    let lanes = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(terms.len().div_ceil(8))
+        .min(4);
+    let jobs = std::sync::Mutex::new(terms.iter().zip(lists));
+    let probe = || -> Result<LexicalTiming> {
+        let begin = Instant::now();
+        let mut stats = LexicalTiming::default();
+        let mut wait = std::time::Duration::ZERO;
+        loop {
+            let now = Instant::now();
+            let job = jobs
+                .lock()
+                .map_err(|_| Error::Invalid("lexical probe failed".into()))?
+                .next();
+            wait += now.elapsed();
+            let Some((term, list)) = job else {
+                stats.slowest_worker_us = begin.elapsed().as_micros();
+                stats.queue_sum_us = wait.as_micros();
+                return Ok(stats);
+            };
+            *list = matches(index, qzi, &bitmap, count, term, &mut stats)?;
+        }
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
+        for _ in 1..lanes {
+            workers.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, probe)
+                    .map_err(io_at("archive lexical probe"))?,
+            );
+        }
+        *timing = probe()?;
+        for worker in workers {
+            let t = worker
+                .join()
+                .map_err(|_| Error::Invalid("lexical probe failed".into()))??;
+            timing.qzi_sum_ns += t.qzi_sum_ns;
+            timing.bitmap_sum_ns += t.bitmap_sum_ns;
+            timing.queue_sum_us += t.queue_sum_us;
+            timing.slowest_worker_us = timing.slowest_worker_us.max(t.slowest_worker_us);
+        }
+        Ok(())
+    })?;
+    if let Some(buckets) = buckets {
+        timing.qzi = buckets.stats();
+    }
+    timing.bitmap = bitmap.stats();
+    timing.workers = lanes;
+    timing.terms = terms.len();
+    Ok(())
+}
+
+// Keep single-word hints even if an incidental phrase dominates.
 fn hints(
     index: &super::Index,
     qzi: Option<&Hints>,
     count: usize,
     query: &str,
     hierarchical: bool,
+    timing: &mut LexicalTiming,
 ) -> Result<(Vec<f64>, Vec<usize>)> {
     let (words, word_pairs) = probe_words(query, hierarchical);
     let phrases = |mut terms: Vec<String>, min_bytes| {
@@ -1389,44 +1552,8 @@ fn hints(
     // These reads are independent of the vector layout. At most 96 lists
     // of half the block count survive. Reduce in the original order to
     // preserve floating-point scores, title priority and tie breaking.
-    // Terms differ sharply in posting and decompression cost. Assign the
-    // next probe to the first available worker, keeping four buffers at most.
     let mut lists = vec![Vec::new(); terms.len()];
-    let lanes = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(terms.len().div_ceil(8))
-        .min(4);
-    let jobs = std::sync::Mutex::new(terms.iter().zip(&mut lists));
-    let probe = || -> Result<()> {
-        loop {
-            let job = jobs
-                .lock()
-                .map_err(|_| Error::Invalid("lexical probe failed".into()))?
-                .next();
-            let Some((term, list)) = job else {
-                return Ok(());
-            };
-            *list = matches(index, qzi, count, term)?;
-        }
-    };
-    std::thread::scope(|scope| -> Result<()> {
-        let mut workers = Vec::new();
-        for _ in 1..lanes {
-            workers.push(
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, probe)
-                    .map_err(io_at("archive lexical probe"))?,
-            );
-        }
-        let here = probe();
-        for worker in workers {
-            worker
-                .join()
-                .map_err(|_| Error::Invalid("lexical probe failed".into()))??;
-        }
-        here
-    })?;
-
+    probe_terms(index, qzi, count, &terms, &mut lists, timing)?;
     let mut votes = vec![0.; count];
     for list in &lists[..titles] {
         vote(&mut votes, list, std::ops::Add::add);

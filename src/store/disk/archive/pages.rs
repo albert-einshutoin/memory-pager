@@ -1,6 +1,115 @@
 //! One bounded zstd frame per logical page. Equal lengths denote raw bytes.
 use super::{Error, Result, io_at};
 
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct PageStats {
+    reads: usize,
+    hits: usize,
+    stored_bytes: usize,
+    io_ns: u64,
+    verify_ns: u64,
+    decode_ns: u64,
+}
+
+#[derive(Default)]
+struct Durations {
+    io: std::sync::atomic::AtomicU64,
+    verify: std::sync::atomic::AtomicU64,
+    decode: std::sync::atomic::AtomicU64,
+    stored: AtomicUsize,
+}
+
+// Bound each table independently. A query owns the table, so a later
+// request must read and authenticate its own pages even on the same handle.
+pub(super) struct QueryPages {
+    entries: Vec<OnceLock<Box<[u8]>>>,
+    remaining: AtomicUsize,
+    reads: AtomicUsize,
+    hits: AtomicUsize,
+    times: Option<Durations>,
+}
+
+impl QueryPages {
+    pub fn new(count: usize, bytes: usize) -> Self {
+        Self {
+            entries: (0..count).map(|_| OnceLock::new()).collect(),
+            remaining: AtomicUsize::new(bytes),
+            reads: AtomicUsize::new(0),
+            hits: AtomicUsize::new(0),
+            times: std::env::var_os("MEMORY_PAGER_TRACE_SEARCH")
+                .is_some_and(|v| v == "1")
+                .then(Durations::default),
+        }
+    }
+    pub fn get(&self, id: usize) -> Option<&[u8]> {
+        let data = self.entries[id].get();
+        if data.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        data.map(AsRef::as_ref)
+    }
+
+    // Only publish a fully checked frame. Concurrent misses may both read
+    // it. Reserve before copying and refund the losing writer's allocation.
+    pub fn remember(&self, id: usize, bytes: &[u8]) {
+        if self
+            .remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_sub(bytes.len())
+            })
+            .is_ok()
+            && self.entries[id].set(bytes.into()).is_err()
+        {
+            self.remaining.fetch_add(bytes.len(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn start(&self) -> Option<std::time::Instant> {
+        self.times.as_ref().map(|_| std::time::Instant::now())
+    }
+    pub fn recorded(
+        &self,
+        start: std::time::Instant,
+        read: std::time::Instant,
+        verified: std::time::Instant,
+        len: usize,
+    ) {
+        if let Some(t) = &self.times {
+            let add = |counter: &std::sync::atomic::AtomicU64, d: std::time::Duration| {
+                counter.fetch_add(
+                    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            };
+            add(&t.decode, verified.elapsed());
+            add(&t.verify, verified.duration_since(read));
+            add(&t.io, read.duration_since(start));
+            t.stored.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+    pub fn stats(&self) -> PageStats {
+        let mut stats = PageStats {
+            reads: self.reads.load(Ordering::Relaxed),
+            hits: self.hits.load(Ordering::Relaxed),
+            ..PageStats::default()
+        };
+        if let Some(t) = &self.times {
+            stats.io_ns = t.io.load(Ordering::Relaxed);
+            stats.verify_ns = t.verify.load(Ordering::Relaxed);
+            stats.decode_ns = t.decode.load(Ordering::Relaxed);
+            stats.stored_bytes = t.stored.load(Ordering::Relaxed);
+        }
+        stats
+    }
+}
+
 pub(super) fn encode(
     encoder: &mut zstd::bulk::Compressor<'_>,
     raw: &[u8],
@@ -69,6 +178,20 @@ pub(super) fn length(size: usize) -> Result<[u8; 4]> {
     Ok(u32::try_from(size)
         .map_err(|_| Error::Invalid("oversized index page".into()))?
         .to_le_bytes())
+}
+
+#[test]
+fn query_pages_respect_budget_and_keep_the_first_published_frame() {
+    let cache = QueryPages::new(3, 7);
+    cache.remember(0, b"one");
+    cache.remember(0, b"two");
+    cache.remember(1, b"over!");
+    cache.remember(2, b"four");
+    assert_eq!(cache.get(0), Some(&b"one"[..]));
+    assert_eq!(cache.get(1), None);
+    assert_eq!(cache.get(2), Some(&b"four"[..]));
+    let stats = cache.stats();
+    assert_eq!((stats.reads, stats.hits), (1, 2));
 }
 
 #[test]

@@ -329,6 +329,12 @@ fn check_traces(stderr: Vec<u8>) {
         assert_eq!(trace["semantic"]["decode"]["jobs"], 1);
         assert_eq!(trace["semantic"]["decode"]["workers"], 1);
         assert!(trace["semantic"]["decode"]["join_us"].is_u64());
+        let lexical = &trace["semantic"]["lexical"];
+        assert!(lexical["slowest_worker_us"].is_u64());
+        assert_eq!(lexical["qzi"]["reads"], 0);
+        assert!(lexical["bitmap"]["io_ns"].is_u64());
+        assert!(lexical["bitmap"]["verify_ns"].is_u64());
+        assert!(lexical["bitmap"]["decode_ns"].is_u64());
         assert_eq!(trace["work"]["decoded_chunks"], 1);
     }
 }

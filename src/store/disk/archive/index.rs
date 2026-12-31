@@ -189,6 +189,10 @@ impl Index {
         })
     }
 
+    pub(super) fn query_pages(&self) -> super::pages::QueryPages {
+        super::pages::QueryPages::new(self.pages.len(), 16 << 20)
+    }
+
     pub(super) fn probe<'a>(&'a self, keys: &'a [usize]) -> Probe<'a> {
         let (per_page, _, _, _) = self.format.layout();
         let groups = keys
@@ -216,17 +220,26 @@ pub(super) struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    fn read_page(&mut self, id: usize, size: usize, read: &mut usize) -> Result<&[u8]> {
+    fn read_page(
+        &mut self,
+        id: usize,
+        size: usize,
+        read: &mut usize,
+        shared: Option<&super::pages::QueryPages>,
+    ) -> Result<&[u8]> {
         let page = &self.index.pages[id];
         self.frame.resize(page.len, 0);
+        let start = shared.and_then(super::pages::QueryPages::start);
         self.index
             .file
             .read_exact_at(page.offset, &mut self.frame)
             .map_err(io_at(&self.index.path))?;
+        let got = start.map(|_| std::time::Instant::now());
         *read += self.frame.len();
         check_hash(&self.frame, page.digest)?;
-        match self.index.format {
-            Format::V1 => Ok(&self.frame),
+        let verified = start.map(|_| std::time::Instant::now());
+        let data = match self.index.format {
+            Format::V1 => &self.frame,
             Format::V2 => {
                 if zstd::zstd_safe::find_frame_compressed_size(&self.frame) != Ok(self.frame.len())
                     || zstd::zstd_safe::get_frame_content_size(&self.frame)
@@ -244,15 +257,37 @@ impl Probe<'_> {
                 if n != size {
                     return Err(Error::Invalid("wrong decoded archive page length".into()));
                 }
-                Ok(&self.decoded)
+                &self.decoded
             }
+        };
+        if let (Some(p), Some(start), Some(got), Some(verified)) = (shared, start, got, verified) {
+            p.recorded(start, got, verified, page.len);
         }
+        Ok(data)
     }
 
     pub(super) fn candidates(&mut self, base: usize, read: &mut usize) -> Result<Vec<u8>> {
+        self.intersect(base, read, None, None)
+    }
+    pub(super) fn intersect(
+        &mut self,
+        base: usize,
+        read: &mut usize,
+        possible: Option<&[usize]>,
+        shared: Option<&super::pages::QueryPages>,
+    ) -> Result<Vec<u8>> {
         let (per_page, per_stripe, _, _) = self.index.format.layout();
         let width = (self.index.hashes.len() - base).min(STRIPE).div_ceil(8);
-        let mut bits = vec![0xff; width];
+        let mut bits = if let Some(ids) = possible {
+            let mut bits = vec![0; width];
+            for &id in ids {
+                let i = id - base;
+                bits[i / 8] |= 1 << (i % 8);
+            }
+            bits
+        } else {
+            vec![0xff; width]
+        };
         // Try the sparsest previously observed columns first. Only an empty
         // intersection proves that the remaining pages can be skipped.
         if base != 0 {
@@ -261,7 +296,15 @@ impl Probe<'_> {
         for i in 0..self.groups.len() {
             let group = self.groups[i].0;
             let id = base / STRIPE * per_stripe + group[0] / per_page;
-            let page = self.read_page(id, per_page * width, read)?;
+            let page = if let Some(page) = shared.and_then(|p| p.get(id)) {
+                page
+            } else {
+                let page = self.read_page(id, per_page * width, read, shared)?;
+                if let Some(shared) = shared {
+                    shared.remember(id, page);
+                }
+                page
+            };
             let mut score = u32::MAX;
             for &key in group {
                 let start = key % per_page * width;
@@ -328,4 +371,26 @@ fn sparse_page_can_eliminate_the_next_stripe_before_a_dense_read() {
     read = 0;
     assert_eq!(probe.candidates(STRIPE, &mut read).unwrap(), [0]);
     assert_eq!(read, index.pages[stride + 1].len);
+
+    let shared = index.query_pages();
+    let mut read = 0;
+    for _ in 0..2 {
+        let mut probe = index.probe(&[0, PER_PAGE]);
+        // The last stripe cannot match the single QZI owner once its
+        // sparse column is checked. Both readers use the same pages.
+        let bits = probe
+            .intersect(0, &mut read, Some(&[1, 8, 16]), Some(&shared))
+            .unwrap();
+        assert_eq!(&bits[..4], &[0, 1, 1, 0]);
+        assert_eq!(
+            probe
+                .intersect(STRIPE, &mut read, Some(&[STRIPE]), Some(&shared))
+                .unwrap(),
+            [0]
+        );
+    }
+    assert_eq!(
+        read,
+        index.pages[0].len + index.pages[1].len + index.pages[stride + 1].len
+    );
 }

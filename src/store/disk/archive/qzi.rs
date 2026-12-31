@@ -25,7 +25,12 @@ struct Bucket {
     hash: [u8; 32],
 }
 
+// The QZT reader owns its ReadAt source. Keep only a weak reference here
+// so the last probe drops every decoded bucket, even on query failure.
+type Active = std::sync::Arc<std::sync::Mutex<std::sync::Weak<pages::QueryPages>>>;
+
 struct Pinned {
+    active: Active,
     file: Source,
     prefix: Vec<u8>,
     buckets: Option<Vec<Bucket>>,
@@ -48,15 +53,35 @@ impl ReadAt for Pinned {
         if buf.len() != bucket.raw {
             return Err(io::Error::other("unexpected QZI bucket size"));
         }
+        let cache = self
+            .active
+            .lock()
+            .map_err(|_| io::Error::other("QZI batch poisoned"))?
+            .upgrade();
+        if let Some(data) = cache.as_ref().and_then(|p| p.get(i)) {
+            buf.copy_from_slice(data);
+            return Ok(());
+        }
         let mut frame = vec![0; bucket.stored];
+        let start = cache.as_ref().and_then(|p| p.start());
         self.file.read_exact_at(bucket.physical, &mut frame)?;
+        let read = start.map(|_| std::time::Instant::now());
         if blake3(&frame) != bucket.hash {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "packed QZI checksum mismatch",
             ));
         }
-        pages::decode(&frame, buf, 0)
+        let verified = start.map(|_| std::time::Instant::now());
+        pages::decode(&frame, buf, 0)?;
+        if let (Some(p), Some(start), Some(read), Some(verified)) = (&cache, start, read, verified)
+        {
+            p.recorded(start, read, verified, frame.len());
+        }
+        if let Some(cache) = cache {
+            cache.remember(i, buf);
+        }
+        Ok(())
     }
 }
 
@@ -108,6 +133,7 @@ fn packed(file: Source, len: u64, root: [u8; 32]) -> Result<(Pinned, u64)> {
     }
     Ok((
         Pinned {
+            active: Active::default(),
             file,
             prefix: header.to_vec(),
             buckets: Some(buckets),
@@ -162,6 +188,7 @@ fn pack(
     let source = Source::from(file.try_clone().map_err(io())?);
     let header = prefix(&source)?;
     let pinned = Pinned {
+        active: Active::default(),
         file: source,
         prefix: header.clone(),
         buckets: None,
@@ -223,6 +250,8 @@ impl Archive {
 
 pub(super) struct Hints {
     pub root: [u8; 32],
+    active: Active,
+    buckets: usize,
     index: DiskQzi<Pinned>,
 }
 
@@ -243,6 +272,7 @@ impl Hints {
                 check_hash(&prefix, root)?;
                 (
                     Pinned {
+                        active: Active::default(),
                         file,
                         prefix,
                         buckets: None,
@@ -252,8 +282,28 @@ impl Hints {
             }
             _ => return Err(Error::Invalid("unknown disk QZI format".into())),
         };
+        let active = source.active.clone();
+        let buckets = source.buckets.as_ref().map_or(0, Vec::len);
         let index = DiskQzi::open_read_at(source, logical, &archive.source)?;
-        Ok(Self { root, index })
+        Ok(Self {
+            root,
+            active,
+            buckets,
+            index,
+        })
+    }
+
+    pub fn batch(&self) -> Result<std::sync::Arc<pages::QueryPages>> {
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| Error::Invalid("QZI batch poisoned".into()))?;
+        if let Some(cache) = active.upgrade() {
+            return Ok(cache);
+        }
+        let cache = std::sync::Arc::new(pages::QueryPages::new(self.buckets, 8 << 20));
+        *active = std::sync::Arc::downgrade(&cache);
+        Ok(cache)
     }
 
     pub fn blocks(&self, term: &str) -> Result<Vec<usize>> {
