@@ -355,6 +355,44 @@ impl Potion {
         Ok(vector)
     }
 
+    // A short batch of passages can still contain thousands of WordPieces.
+    // Bound parallelism independently of the shared inference pool and join
+    // contiguous slices in input order, including on a cache collision.
+    fn documents(&self, texts: &[&str], bytes: usize) -> Result<Vec<Vec<f32>>> {
+        let encode = |part: &[&str]| {
+            part.iter()
+                .map(|s| self.document(s))
+                .collect::<Result<Vec<_>>>()
+        };
+        let lanes = (bytes / (8 << 10)).min(texts.len() / 16).min(4);
+        if lanes < 2 {
+            return encode(texts);
+        }
+        let lanes = std::thread::available_parallelism().map_or(1, |n| lanes.min(n.get()));
+        let width = texts.len().div_ceil(lanes);
+        std::thread::scope(|scope| {
+            let (first, rest) = texts.split_at(width);
+            let mut handles = Vec::new();
+            for part in rest.chunks(width) {
+                handles.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || encode(part))
+                        .map_err(model_error)?,
+                );
+            }
+            let first = encode(first);
+            let others: Vec<_> = handles
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect();
+            let mut vectors = first?;
+            for result in others {
+                vectors.extend(result.map_err(|_| model_error("document worker failed"))??);
+            }
+            Ok(vectors)
+        })
+    }
+
     // The pinned Potion tokenizer uses uncased BERT with no padding or
     // truncation. These four separators cannot occur inside its five
     // added tokens. Preserve full normalization for Unicode, controls and
@@ -411,18 +449,14 @@ impl Embedder for Potion {
         &self.info
     }
     fn embed(&self, texts: &[&str], kind: TextKind) -> Result<Vec<Vec<f32>>> {
-        // Keep a short rerank batch on the caller. Waiting for Rayon under
-        // contention can cost more than tokenizing these passages locally.
-        let parallel = texts.iter().map(|s| s.len()).sum::<usize>() > 64 << 10;
+        let bytes = texts.iter().map(|s| s.len()).sum::<usize>();
+        let parallel = bytes > 64 << 10;
+        if !parallel && kind == TextKind::Document && texts.len() > 1 {
+            return self.documents(texts, bytes);
+        }
         texts
             .into_maybe_par_iter_cond(parallel)
-            .map(|text| {
-                if !parallel && kind == TextKind::Document && texts.len() > 1 {
-                    self.document(text)
-                } else {
-                    self.vector(text, kind)
-                }
-            })
+            .map(|text| self.vector(text, kind))
             .collect()
     }
 }
@@ -449,6 +483,21 @@ fn potion_reuses_only_exact_documents() {
     assert_eq!(model.embed(&texts, TextKind::Document).unwrap(), expected);
     let oversized = "a ".repeat(model.info.max_tokens + 1);
     assert!(model.embed(&[a, &oversized], TextKind::Document).is_err());
+    // Enough distinct passages to exercise all four slices, with the
+    // same two colliding entries assigned to different slices.
+    let passages: Vec<_> = (0..67)
+        .map(|i| format!("{i} {}", "green river ".repeat(45)))
+        .collect();
+    let mut batch: Vec<_> = passages.iter().map(String::as_str).collect();
+    batch[0] = a;
+    batch[35] = &b;
+    batch[66] = a;
+    assert_eq!(
+        model.embed(&batch, TextKind::Document).unwrap(),
+        model.embed(&batch, TextKind::Query).unwrap()
+    );
+    batch[66] = &oversized;
+    assert!(model.embed(&batch, TextKind::Document).is_err());
 }
 
 #[test]

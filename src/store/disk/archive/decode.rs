@@ -252,6 +252,27 @@ impl Fragment {
     }
 }
 
+fn semantic_ranges(archive: &Archive, offsets: &[usize]) -> Result<(usize, Vec<Range<usize>>)> {
+    let mut decoded = 0;
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for mut span in ranges(archive, offsets, 0)? {
+        decoded += span.len();
+        trim_to_blocks(&mut span, offsets)?;
+        // A sparse block often owns two adjacent reads, one on each
+        // side of a chunk cut. Join only those parts of the same block.
+        // QZT still authenticates both chunks, with no gap or extra work.
+        if let Some(head) = spans.last_mut()
+            && head.end == span.start
+            && head.start / BLOCK == (span.end - 1) / BLOCK
+        {
+            head.end = span.end;
+        } else {
+            spans.push(span);
+        }
+    }
+    Ok((decoded, spans))
+}
+
 // A semantic query knows the exact verification set. Keep only requested
 // fragments so a worker can start its next job immediately.
 pub(super) fn neighborhood(
@@ -264,14 +285,9 @@ pub(super) fn neighborhood(
     }
     let chunks = &archive.source.skeleton_details().chunk_entries;
     let size = position(archive.source_bytes())?;
-    let mut lanes = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    // Small chunks finish quickly. Extra threads cost more to start than
-    // they save when the whole request fits in a few MiB.
-    let mut decoded = 0;
-    let mut jobs = Vec::new();
-    for mut span in ranges(archive, offsets, 0)? {
-        decoded += span.len();
-        trim_to_blocks(&mut span, offsets)?;
+    let (decoded, spans) = semantic_ranges(archive, offsets)?;
+    let mut jobs = Vec::with_capacity(spans.len());
+    for span in spans {
         let n = chunks.partition_point(|c| c.logical_offset <= span.start as u64);
         let chunk = chunks[..n]
             .last()
@@ -288,11 +304,16 @@ pub(super) fn neighborhood(
         jobs.push((cost, span));
     }
     jobs.sort_unstable_by_key(|&(cost, _)| std::cmp::Reverse(cost));
-    lanes = lanes.min(decoded.div_ceil(1 << 20));
+    // With many small reads the CPU cost per MiB includes many separate
+    // frame checks and decoder setups. Additional lanes increase runnable
+    // time under load. Allow one more only when it has enough work.
+    let lanes = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let budget = decoded.div_ceil(1 << 20);
+    let extra = usize::from(jobs.len() >= (budget + 1) * 4 && decoded > 1 << 20);
     let next = AtomicUsize::new(0);
     timing.jobs = jobs.len();
     (timing.workers, timing.planned_payload_bytes) =
-        decoder_budget(jobs.iter().map(|job| job.0), lanes);
+        decoder_budget(jobs.iter().map(|job| job.0), lanes.min(budget + extra));
     let run = || -> Result<_> {
         let mut pieces = Vec::new();
         let mut work = Work::default();
@@ -411,6 +432,31 @@ fn assemble(
         return Err(Error::Invalid("unexpected semantic fragment".into()));
     }
     Ok(data)
+}
+
+#[test]
+fn semantic_lanes_join_sparse_reads_without_decoding_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let bytes: Vec<u8> = (0_u8..=127).cycle().take(7 * BLOCK).collect();
+    std::fs::write(&input, bytes).unwrap();
+    let (archive, _) =
+        Archive::build_chunked(&input, &dir.path().join("store"), BLOCK / 3, 0).unwrap();
+    let offsets = [BLOCK, 3 * BLOCK, 5 * BLOCK];
+    let mut timing = DecodeTiming::default();
+    let (data, work) = neighborhood(&archive, &offsets, &mut timing).unwrap();
+    let mut expected = Work::default();
+    for (block, got) in offsets.into_iter().zip(data) {
+        let (wanted, cost) = archive.read(block as u64, BLOCK).unwrap();
+        assert_eq!(got, wanted);
+        expected.decoded_bytes += cost.decoded_bytes;
+        expected.decoded_chunks += cost.decoded_chunks;
+        expected.compressed_bytes += cost.compressed_bytes;
+    }
+    assert_eq!(timing.jobs, offsets.len());
+    assert_eq!(work.decoded_chunks, expected.decoded_chunks);
+    assert_eq!(work.decoded_bytes, expected.decoded_bytes);
+    assert_eq!(work.compressed_bytes, expected.compressed_bytes);
 }
 
 #[test]
